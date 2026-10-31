@@ -1,0 +1,829 @@
+# ADR 0001: Architecture of oxijolt-bevy
+
+- **Status:** Accepted
+- **Date:** 2026-10-31
+- **Targets:** Bevy 0.20.1, oxijolt 1.4.0+jolt-5.6.0, rustc 1.97.1
+
+How sources are cited. Bevy links point at tag `v0.20.1` on GitHub with line anchors. oxijolt and
+oxijolt-sys links point at the docs.rs source view of version 1.4.0, with the line numbers in the text (the
+reference links at the end of this document list every file). The vendored Jolt 5.6.0 sources are cited
+through the oxijolt-sys 1.4.0 source view. Nothing here cites an unreleased oxijolt change as available.
+
+## 1. Context
+
+The crate has two consumers: Bevy users who get it from crates.io, and a showcase game (destructible
+block-built buildings, breakable constraints, ragdolls, a soft-body cape) that depends on this crate like any
+other user. The game gets no special API; whatever it needs is a general feature or an escape hatch.
+
+The owner fixed these decisions before this ADR; they are inputs, not choices made here:
+
+- **Determinism.** Same binary and same inputs give bit-identical results for any worker count.
+  Cross-platform determinism exists only through the forwarded oxijolt `cross-platform-deterministic`
+  feature, never as a default promise.
+- **Gravity** is Jolt's own (`WorldSettings`); the plugin adds no gravity of its own.
+- **Frame.** The physics frame equals Bevy's frame: Y-up, right-handed, metres, seconds. No axis flips.
+- **Ownership.** The plugin is the single owner of every Jolt object (body, constraint, soft body, character).
+- **Errors** are typed; runtime physics errors never panic.
+
+Resolved questions, also owner decisions, and not reopened anywhere below:
+
+1. MSRV: `rust-version = "1.97.1"` in `Cargo.toml`, CI pinned to exactly 1.97.1, no `rust-toolchain.toml`.
+2. Bodies are root-only in 0.1 (bodies under a non-body parent such as a glTF scene node are revisited with M10).
+3. The M8 joint set is six kinds (fixed, point, hinge, slider, distance, six-DOF) plus three couplings (gear,
+   rack and pinion, pulley); other oxijolt kinds are additive later.
+4. `max_breaks_per_step` defaults to `u32::MAX` (no hidden cap), documented.
+5. `substeps` defaults to 1.
+
+Inputs weighed below: an API-style survey of Avian and bevy_rapier done for this crate (its open questions are
+mapped in section 5), and destruction measurements the showcase game made on oxijolt 1.4.0 (five points,
+also mapped in section 5). The measurements are workload evidence, not universal bounds.
+
+## 2. Decisions D1-D16
+
+### D1. Crate layout
+
+**Context.** Ordering, cleanup and digest logic must be testable without building an `App`, and the
+ownership rules need one place that holds every native handle.
+
+**Decision.** One published crate, `oxijolt-bevy`. The module `src/engine/` is Bevy-free: it owns the
+`PhysicsWorld`, the body and constraint tables, the ordered create and remove queues, the constraint reference
+graph, the removal-closure computation, step facts, the digest and the orphan report. It is keyed by opaque
+`u64` owner keys; the ECS side passes `Entity::to_bits()` and the engine never converts back. Everything that
+touches `bevy_*` lives outside `src/engine/`. Optional modules (character, ragdoll, soft body, vehicle) start as
+feature-gated modules of the same crate.
+
+**Alternatives.**
+- A second published engine crate. It gives a compiler-enforced boundary, but doubles semver and release work,
+  and a published crate cannot depend on an unpublished path crate. Reserved for a demonstrated need.
+- One crate without an engine module (the game's early physics draft). Ordering and cleanup logic would be
+  testable only through an `App`; it lost to the game's domain-split ownership rules, which ask for a
+  Bevy-free core.
+
+**Consequences.** Engine tests are plain unit tests. The boundary is held by a gate, not by the compiler.
+Splitting the engine into its own crate later is a mechanical move.
+
+**Gate.** Law 12 (`tests/gate_engine_bevy_free.rs`): `src/engine/**/*.rs` is non-empty and names no `bevy`
+path or alias. Laws 1 and 2 run in-crate against the engine alone.
+
+### D2. Schedule and sets
+
+**Context.** Physics must run on Bevy's fixed clock (D3), let gameplay read the last tick and write this
+tick's inputs, and expose stable ordering points to users.
+
+**Decision.** All physics systems run in `FixedPostUpdate`
+([main_schedule.rs#L141](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_app/src/main_schedule.rs#L141)),
+in one public chained set enum:
+
+```rust
+PhysicsSystems::{Prepare, SyncToPhysics, Step, SyncFromPhysics, Events, Breakables}
+```
+
+Users order against sets, never against plugin systems. The plugin runs no schedule of its own.
+
+1. `Prepare`: (a) compute the removal closure (D4) and remove natively, couplings, then other constraints,
+   then bodies; (b) create bodies, then non-coupling joints, then couplings; (c) apply ready compound rebuilds
+   and shape or motion-type changes whose activation tick is this tick (D6); (d) call `optimize_broad_phase`
+   once if statics changed (oxijolt `world.rs` line 584 [src][oj-world]). This is the only place native
+   objects are created or removed.
+2. `SyncToPhysics`: `Transform` teleports, kinematic targets, velocities, forces, impulses (D10).
+3. `Step`: `step_with_collision_steps(timestep, substeps)` (oxijolt `world.rs` line 667 [src][oj-world]), then
+   one `take_events` into tick-stamped internal step facts (D11), then the `StepReport` to diagnostics.
+4. `SyncFromPhysics`: poses and velocities of awake bodies, plus bodies named in this tick's `Deactivated`
+   facts.
+5. `Events`: publish this tick's facts as messages.
+6. `Breakables`: the break pass (D9).
+
+Flush rule. The queues fed by hooks are resources, so no `ApplyDeferred` is needed between a producer and
+`Prepare`. Commands queued by plugin systems inside the chain (a `JointDisabled` insert and the like) apply at
+the schedule's normal flush points; their component effects are visible from the next tick.
+
+Names follow Bevy's `*Systems` convention for set enums
+([0.16 to 0.17 migration guide](https://bevy.org/learn/migration-guides/0-16-to-0-17/)).
+
+**Alternatives.**
+- A custom `PhysicsSchedule` (Avian): indirection with no separate clock to justify it (D3).
+- `PostUpdate` with a variable dt (bevy_rapier's default): breaks replay determinism.
+- `FixedUpdate`: collides with gameplay. `FixedPostUpdate` lets gameplay in `FixedUpdate` read the last tick
+  and write this tick's inputs.
+- A per-frame native removal set in `Last`
+  ([main_schedule.rs#L196](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_app/src/main_schedule.rs#L196),
+  main order
+  [#L224-L232](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_app/src/main_schedule.rs#L224-L232)):
+  rejected, removal order would depend on the number of ticks per frame (D4, alternative e).
+
+**Consequences.** Interpolation lives outside the chain, in `RunFixedMainLoopSystems`
+([main_schedule.rs#L404-L492](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_app/src/main_schedule.rs#L404-L492)),
+see D7. Users who need to react to physics within the same tick order after `PhysicsSystems::Events` in
+`FixedPostUpdate`.
+
+**Gate.** Laws 3, 4 and 5 drive the chain end to end; law 4's mutation "move native removal out of `Prepare`"
+must turn it red.
+
+### D3. Time model, pause, catch-up
+
+**Context.** One physics clock avoids gameplay drifting from physics. Catch-up and pause must keep the
+determinism law.
+
+**Decision.** One physics step per `FixedMain` iteration; dt is `Time<Fixed>::timestep()`
+([fixed.rs#L114](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/fixed.rs#L114)). No
+physics clock of its own; the plugin never changes the fixed rate (Bevy's default is 64 Hz,
+[fixed.rs#L76](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/fixed.rs#L76)). A
+`PhysicsStep(u64)` resource increments only when `Step` actually steps.
+
+Substeps: `JoltSettings::substeps`, default 1, validated to `1..=MAX_COLLISION_STEPS` (4, oxijolt `world.rs`
+line 382 [src][oj-world]) and against `MIN_DELTA_TIME` per collision step (`world.rs` line 374, errors at lines
+643-648 [src][oj-world]). An invalid value is a typed configuration error at construction (D15); at runtime
+the change is rejected, the previous value kept and a typed diagnostic emitted.
+
+Catch-up is Bevy's accumulator loop
+([fixed.rs#L243-L256](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/fixed.rs#L243-L256)),
+bounded by `Time<Virtual>::max_delta` (250 ms,
+[virt.rs#L86](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/virt.rs#L86)). No extra
+step cap: a cap makes physics skip ticks that gameplay runs
+([bevy_rapier #464](https://github.com/dimforge/bevy_rapier/issues/464)). `JoltDiagnostics` reports steps per
+frame and step time, so a spiral is visible.
+
+Two pauses:
+- `Time<Virtual>` paused: delta is 0
+  ([virt.rs#L244](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/virt.rs#L244)), no
+  `FixedMain` runs, nothing physics runs, interpolation is frozen. Removals queued meanwhile stay
+  `PendingRemoval` (D4, D5) until the next tick.
+- `PhysicsPaused` resource: `Prepare` and the teleport part of `SyncToPhysics` run; `Step`,
+  `SyncFromPhysics`, `Events` and `Breakables` skip; `PhysicsStep` does not advance; persistent forces are not
+  applied and queued impulses are kept (not consumed) until a step runs; interpolation is frozen. Removals and
+  creations in a paused `Prepare` can queue native activation events (constraint removal wakes bodies,
+  oxijolt `constraint/world.rs` lines 641-642 [src][oj-cworld]; body removal wakes overlapping bodies,
+  `body/access.rs` lines 167-170 [src][oj-access]). So a paused `Prepare` drains `take_events` into
+  maintenance facts stamped with the current `PhysicsStep`; they are published at the next `Events` run,
+  flagged as maintenance facts, and the native queue stays bounded.
+
+**Alternatives.**
+- An Avian-style `Time<Physics>`: two clocks, gameplay drifts from physics.
+- A per-frame step cap: physics skips ticks gameplay runs.
+- A variable dt: breaks replay determinism.
+
+The [Fix Your Timestep](https://gafferongames.com/post/fix_your_timestep/) article is cited only for the
+accumulator and interpolation pattern, not for this plugin's ownership or pause policy.
+
+**Consequences.** Physics time is exactly `Time<Fixed>`; a game that changes the fixed rate changes physics dt.
+Under load several ticks run per frame; that is visible, not hidden.
+
+**Gate.** Law 5 (`tests/law_time_and_sync.rs`): 0/1/N ticks, both pauses, substep and dt validation,
+impulses across a pause, `PhysicsStep` only on executed steps. Law 4 varies ticks per update.
+
+### D4. Body lifecycle and ordering
+
+**Context.** Native ids are deterministic state: bodies created in the same order get the same ids (oxijolt
+`body.rs` lines 38-45 [src][oj-body]). So creation and removal order must be a function of schedule and
+inputs only.
+
+**Decision.**
+- **Creation is batched in `Prepare`, never in a hook.** A hook does not see components inserted later in the
+  same bundle application, and asynchronous shapes are not ready yet.
+- **`OrderKey`** is a tagged enum: `Stable(StableId)` sorts before `Spawn(SpawnSeq)`. `SpawnSeq(u64)` comes
+  from a counter resource in the `on_add` hooks of `RigidBody`, of every joint component and of `Collider` (so
+  collider-only compound children have a key). Hooks run as command buffers apply, in ascending system index
+  ([multi_threaded.rs#L764-L782](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_ecs/src/schedule/executor/multi_threaded.rs#L764-L782)),
+  so `SpawnSeq` is a function of schedule and inputs. `Entity` is not: `Commands::spawn` allocates at call time
+  ([commands/mod.rs#L268-L269](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_ecs/src/system/commands/mod.rs#L268-L269)),
+  so the plugin never sorts by `Entity`.
+- **Determinism precondition** (stated, not promised beyond it): user producers whose order the schedule does
+  not fix (ambiguous systems, observers, asset or scene spawning on IO completion) must either be ordered by the
+  user or carry unique `StableId`s. Duplicate `StableId`s give a typed `DuplicateStableId` diagnostic; the
+  plugin falls back to `SpawnSeq` among them, and that tie-break is documented as no cross-run promise.
+- **Async results** (D6) carry the `PhysicsStep` at which they become eligible. An object not ready at a tick
+  is not ordered against objects created at that tick. Readiness is an input to determinism, so the gates
+  control it (law 4).
+- **Removal.** The `on_remove` hook of the plugin's `pub(crate)` `BodyHandle(BodyId)` / `JointHandle` fires on
+  component removal and on despawn, before the component is gone
+  ([lifecycle.rs#L26-L31](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_ecs/src/lifecycle.rs#L26-L31),
+  [#L235](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_ecs/src/lifecycle.rs#L235)). It pushes
+  `(id, OrderKey)` into an engine removal queue through `DeferredWorld::resource_mut`
+  ([deferred_world.rs#L469](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_ecs/src/world/deferred_world.rs#L469))
+  and marks the slot `PendingRemoval`. Removing `RigidBody` from a live entity queues
+  `try_remove::<BodyHandle>()` through the hook's `commands()`. Re-adding `RigidBody` later creates a new body
+  (a new `BodyId`) at the next `Prepare`; this is documented, not hidden.
+- **Removal closure in `Prepare`.** Start from the queued bodies and joints; add every constraint that
+  `constraints_of_body` reports for a queued body (oxijolt `constraint/world.rs` lines 747-759
+  [src][oj-cworld]); then add, transitively, every coupling that references a constraint in the set, using the
+  plugin's own reverse-reference table. A gear B-C referencing hinges A-B and A-C is not attached to A, and
+  `remove_constraint` on a referenced hinge fails with `UsedByConstraint` (`constraint/world.rs` lines 643-660
+  [src][oj-cworld]; gear references, `constraint/coupling.rs` lines 156-165 [src][oj-coupling]). Remove in
+  tiers, couplings, then constraints, then bodies, each tier ascending by raw id. A surviving joint entity
+  whose native constraint was removed gets a `JointOrphaned` message plus `JointDisabled`, and its handle is
+  cleared.
+- **Removal only in `Prepare`, before creation**, so freed indices are reused in a tick-determined order.
+  Jolt's body free list is LIFO (vendored Jolt `Jolt/Physics/Body/BodyManager.cpp` lines 241-247 and 357-358
+  [src][sys-bm]), so removal order decides the next `BodyId`s.
+- **Failure.** A `create_body` error gives a `BodyCreationFailed { entity, error }` message; the entity keeps
+  `RigidBody` without a handle and is retried only after a change of its creation inputs (no per-tick retry
+  spam). A removal error is a typed diagnostic and the ownership record is kept: a record is never dropped
+  while its native object exists.
+- **`StableId(u64)`**: public and optional, for runs whose spawn history differs (streaming, save and load).
+
+**Alternatives.**
+- (a) Create in `on_add` (the game's domain-split wording): components and async shapes are missing.
+- (b) Remove natively in the hook: `UsedByConstraint` when the joint despawns later in the same flush
+  (oxijolt `body/access.rs` lines 176-181 and 230 [src][oj-access]).
+- (c) `RemovedComponents<BodyHandle>`: gives only the `Entity`; the `BodyId` is gone.
+- (d) Sort by `Entity` (the game's early draft): `Entity` allocation is not a function of the schedule.
+- (e) Native removal also in `Last` each frame: a despawn queued after `Prepare` (for example by a user system
+  after `PhysicsSystems::Events`) would be removed alone in `Last`, or merged with the next tick's removals in
+  that tick's `Prepare`, depending on the number of ticks per frame. With the LIFO free list that gives
+  different `BodyId`s. Rejected.
+
+**Consequences.** A despawned body stays native until the next executed `Prepare`; D5 makes it invisible in
+the meantime. Re-adding `RigidBody` is a new body, not a revival.
+
+**Gate.** Law 1 (ordering), law 2 (removal closure), law 3 (no orphans), law 4 with chunk sizes 1 and 7.
+
+### D5. Body to entity map and the no-orphans contract
+
+**Context.** Hits and events carry `BodyId`s; users need entities. The map must be deterministic and must
+hide bodies whose owner is gone.
+
+**Decision.** Every body is created with `BodySettings::user_data(entity.to_bits())` (oxijolt `body.rs` lines
+486-497 [src][oj-body]). Beside it the plugin keeps a dense
+`Vec<Option<Slot { sequence: u8, owner: u64, key: OrderKey, state: Live | PendingRemoval }>>` indexed by
+`BodyId::index()` (`body.rs` lines 64-77 [src][oj-body]); a lookup with a mismatched sequence (8-bit wrap)
+reads `None`. Constraints use a `BTreeMap<u32, Slot>`, since constraint ids are never reused within a world
+(oxijolt `constraint/id.rs` line 14 [src][oj-cid]).
+
+A public read-only `JoltEntities` SystemParam offers `entity_of(BodyId) -> Option<Entity>` and
+`body_of(Entity) -> Option<BodyId>`; `PendingRemoval` and stale ids map to `None`. `user_data` and `Entity`
+bits never enter a digest (`Entity::to_bits` is valid only within one app instance,
+[entity/mod.rs#L559-L598](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_ecs/src/entity/mod.rs#L559-L598)).
+Root-shape revisions referenced by undecoded event batches are kept until decoded.
+
+**No-orphans law.** After every `App::update`:
+1. every native body and constraint has exactly one ownership record, and every record has its native object;
+2. every `Live` record's entity is alive and holds the matching handle;
+3. every `PendingRemoval` record's entity is dead or lacks the handle, and its native object is invisible
+   through `JoltEntities`, `SpatialQuery` and messages;
+4. after any executed `Prepare`, no record queued before that `Prepare` is still pending.
+
+The read-only `&PhysicsWorld` hatch (D14) can still see a pending body; its rustdoc says so.
+
+**Alternatives.**
+- A `HashMap`: iteration-order bugs against the determinism law.
+- `user_data` alone: a body lock per lookup and no pending state.
+- Native removal outside ticks: D4 alternative (e).
+
+**Consequences.** Lookups are O(1) and lock-free. Between a despawn and the next `Prepare` a body exists
+natively but is hidden from every plugin surface except the raw hatch.
+
+**Gate.** Law 3 (`tests/law_no_orphans.rs`) checks clauses (1)-(4) after every update, through read-only
+diagnostics.
+
+### D6. Hierarchy, compound colliders, detach
+
+**Context.** Buildings are compounds of many children; destruction needs a cheap transition from a static
+compound to separate bodies. Bevy's transform propagation does not run inside the fixed schedule.
+
+**Decision.**
+- **Roots only in 0.1.** A `RigidBody` with `ChildOf` is not created; it gets a `BodyNotRoot` diagnostic.
+  Reason: `GlobalTransform` propagates only in `PostStartup` and `PostUpdate`
+  ([plugins.rs#L27-L46](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_transform/src/plugins.rs#L27-L46)),
+  so it is stale inside `FixedMain`. glTF and other non-body parents are revisited with M10.
+- **Compound children.** A `Collider` without `RigidBody` whose `ChildOf` is a body is a compound child (direct
+  children only). Child order is `OrderKey`. `CompoundChild::user_data` holds the slot in the body's child table
+  (oxijolt `shape.rs` lines 82-91 [src][oj-shape]) and is decoded with `Shape::compound_sub_shape` (`shape.rs`
+  lines 106-111 and 828 [src][oj-shape]) against the root-shape revision the body had at step time. Children
+  have no properties of their own in 0.1: sensor, layer, material and group come from the root body; per-child
+  properties need contact hooks or separate bodies.
+- **Scale.** Compound roots are unit-scale in 0.1. A non-unit scale on a body with children is a typed
+  `UnsupportedScale` rejection, because `compound_sub_shape` returns `None` for a scaled compound
+  (`shape/scaled.rs` lines 39-41 [src][oj-scaled]). Leaf colliders may be scaled through `Shape::new_scaled`,
+  validated: mesh scaling reads every triangle and can fail with `ThinTriangles` (`scaled.rs` lines 23-30
+  [src][oj-scaled]). No shear and no arbitrary hierarchy scale.
+- **Shapes** are `Arc<Shape>` inside `Collider`, with a `ColliderDesc` kept beside it. `Shape` is not `Clone`,
+  is immutable and shareable (`shape.rs` lines 33-40 [src][oj-shape]).
+- **Bounded preparation.** Shape cooking, scaled-mesh validation and compound rebuilds run on
+  `AsyncComputeTaskPool`
+  ([usages.rs#L67](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs#L67))
+  through the states Requested, InFlight, Ready. A Ready result is applied in `Prepare` only if its
+  `(Entity, revision)` still matches; otherwise it is dropped. Results apply at the first tick at or after
+  their recorded eligibility tick, in `OrderKey` order, never in completion order. One committed rebuild per
+  changed parent per tick, from a full child list (`MutableCompound::from_children` then `to_shape`,
+  `shape/mutable.rs` lines 139-325 [src][oj-mutable], or `Shape::new_compound`), then `set_shape`
+  (`body/structure.rs` line 209 [src][oj-structure]). The game's measurement (1500 children rebuilt in 0.17 ms
+  with `from_children` against 2.4 ms removing them one by one) is workload evidence, not a bound.
+- **Detach** (static compound to bodies): an owner-side `DetachCollider` command. In one `Prepare`: snapshot
+  the parent's native pose and the child's local pose, validate, take the prepared replacement parent shape,
+  commit the parent rebuild, create the detached bodies at parent pose times local pose (not
+  `GlobalTransform`), then their joints, all before `Step`. Policy: a detached body gets the parent's linear
+  velocity plus angular velocity cross the offset `r` to the child; the parent's mass and inertia come from the
+  rebuilt shape. On any failure nothing is committed (the parent keeps its old shape, no new body) and a typed
+  `DetachFailed` is reported. The game decides what to detach.
+
+**Alternatives.**
+- (a) Avian-style descendants at any depth: needs transform propagation in the fixed schedule; later.
+- (b) One body per child joined by fixed constraints: the game's measured variant creeps above about ten
+  floors.
+- (c) Incremental `remove_shape`: O(n) per child; possible later as an internal optimisation.
+- (d) Synchronous rebuild in `Prepare`: an unbounded hot path.
+
+**Consequences.** Async readiness becomes an input the determinism harness must control. Scaled compound
+roots and nested hierarchies wait for later milestones.
+
+**Gate.** Law 8 (`tests/law_compounds.rs`); law 4's corpus includes compound children, detach and controlled
+async readiness.
+
+### D7. Interpolation
+
+**Context.** At 64 Hz physics and a higher render rate, rendered poses must be blended without blended values
+flowing back into Jolt, and `Transform` stays the only pose component (D10).
+
+**Decision.** An own opt-in module, enabled per entity with `PhysicsInterpolation`.
+- `SyncFromPhysics` shifts the history `(prev, curr)` for every executed tick, including bodies that did not
+  move (a sleeper's `prev` becomes `curr`, so a stale `prev` is never blended again).
+- In `RunFixedMainLoopSystems::AfterFixedMainLoop`: write `lerp`/`slerp(prev, curr,
+  Time<Fixed>::overstep_fraction())`
+  ([fixed.rs#L205](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/fixed.rs#L205)) and
+  record the written bits.
+- In `BeforeFixedMainLoop` (once per frame,
+  [main_schedule.rs#L404-L492](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_app/src/main_schedule.rs#L404-L492)):
+  restore a `Transform` that still equals those bits to `curr`. A different `Transform` is a user teleport:
+  history reset, then the D10 teleport path.
+- Creation and an explicit teleport reset the history. Both pauses freeze it (no history shift without a
+  tick). Translation and rotation only; scale is left alone.
+- Limitation: a user write of exactly the rendered bits cannot be told apart from no write; the explicit
+  `Teleport` command covers that case.
+
+**Alternatives.**
+- `bevy_transform_interpolation` 0.6 (the survey's first pick). It resets only easing state in `FixedFirst`
+  (`src/lib.rs` lines 547-568 [src][bti-lib]) and eases after `FixedMain` (lines 104-114 [src][bti-lib]). With
+  `Transform` authoritative, every eased frame would read as a teleport; avoiding that needs separate pose
+  components or coupling to that crate's internal ticks.
+- That crate plus `Position`/`Rotation` components: a duplicate pose authority.
+- Extrapolation: later, opt-in.
+
+**Consequences.** One extra system pair per frame for opted-in entities. The survey's interpolation choice is
+overturned for the reason above.
+
+**Gate.** Law 9 (`tests/law_interpolation.rs`).
+
+### D8. Job system
+
+**Context.** Jolt needs a job system; Bevy has its own thread pools. Determinism must hold for any worker
+count and any pool.
+
+**Decision.** `JoltSettings::jobs: JobSystemChoice { JoltPool { workers }, BevyCompute, SingleThreaded }`.
+Default `JoltPool` with `workers = available_parallelism - 1`, clamped to `1..=MAX_WORKER_THREADS`
+(`MAX_CONCURRENCY = MAX_WORKER_THREADS + 1`, oxijolt `world/settings.rs` line 102; setters at lines 174, 190
+and 205 [src][oj-settings]).
+
+The `BevyCompute` adapter:
+- resolves the pool with `ComputeTaskPool::try_get()` at construction
+  ([usages.rs#L21](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs#L21);
+  `get()` panics when uninitialised,
+  [#L29-L36](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs#L29-L36)) and
+  reports a typed error if it is absent;
+- reports `max_concurrency = min(thread_num + 1, MAX_CONCURRENCY)`
+  ([task_pool.rs#L232](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/task_pool.rs#L232));
+  oxijolt rejects values outside `1..=MAX_CONCURRENCY` (`job_system.rs` lines 91-100 [src][oj-jobs]);
+- implements `queue_job` by spawning a detached task that calls `job.run()` and never blocks
+  (`job_system.rs` lines 101-113 [src][oj-jobs]); spawned tasks run without being polled
+  ([task_pool.rs#L559-L566](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/task_pool.rs#L559-L566)).
+
+It is correct with every pool thread busy, because the stepping thread runs unstarted jobs at Jolt's barrier
+and a job the pool has not run is handed back to the step (`job_system.rs` lines 104-108 [src][oj-jobs]).
+Without Bevy's `multi_threaded` feature the pool is single-threaded
+([single_threaded_task_pool.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/single_threaded_task_pool.rs))
+and jobs fall back to the stepping thread. `Step` takes `ResMut<JoltWorld>`, not exclusive world access.
+
+The default stays `JoltPool` until M5 measures `BevyCompute`; changing the default is a later, deliberate ADR,
+not automatic.
+
+**Alternatives.**
+- The adapter by default: its per-job overhead is unmeasured, and every game measurement ran on Jolt's pool.
+- Rayon: a third thread pool.
+
+**Consequences.** Two pools compete for cores by default; diagnostics make step time visible. The adapter is
+available from M5 for users who want one pool.
+
+**Gate.** Law 4 runs Jolt pool 1 vs 4 workers, `SingleThreaded`, and `BevyCompute` with 1 vs 4 Bevy threads in
+child processes; M5 adds barrier progress with a saturated pool.
+
+### D9. Breakable joints
+
+**Context.** Destruction needs joints that break under load, without false breaks while the solver has not
+converged or on the first tick after a support goes. A full pass over 40k constraints costs about 3 ms in the
+game's measurements.
+
+**Decision.** Opt-in
+`BreakableJoint { max_force: f32 /* N */, max_torque: f32 /* N·m */, confirm_steps: u16 }` and
+`JoltSettings::max_breaks_per_step: u32` (default `u32::MAX`, documented).
+- **Scope in 0.1: fixed joints only.** Readouts differ per kind: fixed has two `Vec3` (oxijolt
+  `constraint/linear.rs` lines 152-165 [src][oj-linear]); hinge has a `Vec3`, a `[f32; 2]` and motor and limit
+  scalars (`constraint/rotational.rs` lines 127-155 [src][oj-rot]); distance and pulley are scalars
+  (`linear.rs` lines 401-405 [src][oj-linear], `constraint/pulley.rs` lines 229-233 [src][oj-pulley]); gear and
+  rack and pinion have `total_lambda` (`constraint/coupling.rs` lines 241-249 and 407-412 [src][oj-coupling]).
+  A generic projection would be wrong. All nine M8 kinds expose typed raw readouts (`JointImpulses`); a
+  `BreakableJoint` on another kind is a typed `UnsupportedBreakable` diagnostic.
+- **Substeps.** `total_lambda*` are the last collision step's (`world.rs` lines 640-641 [src][oj-world],
+  `constraint/world.rs` lines 263-283 [src][oj-cworld]): the force over that collision step is the readout
+  divided by `dt / substeps`. With `substeps == 1` the collision step is the whole step. The initial scope keeps
+  automatic breaking to `substeps == 1`: any `BreakableJoint` present with `substeps > 1` is a typed
+  configuration diagnostic and the pass does not run. Widening to `substeps > 1` waits on a later ADR. Raw
+  readouts stay available at any substep count. Force = |`total_lambda_position`| / dt, torque =
+  |`total_lambda_rotation`| / dt (vector lengths, `substeps == 1`).
+- **Evaluated set.** Constraints of bodies awake after the step plus bodies in this tick's `Deactivated` facts
+  (solved this step), deduplicated, ascending raw id; disabled ones and joints without `BreakableJoint` are
+  skipped. A sleeping constraint keeps old readouts (`constraint/world.rs` lines 281-283 [src][oj-cworld]) and is
+  not evaluated.
+- **Confirmation.** Per joint `(count, last_step)`. A sample counts only if `last_step == PhysicsStep - 1`;
+  otherwise the count restarts at 1. An under-threshold sample, disabling, a replaced config or a changed
+  `BreakableJoint` reset it. Validation at insert: thresholds finite and > 0, or `f32::INFINITY` (never on that
+  axis); NaN or <= 0 rejected with a typed diagnostic; `confirm_steps >= 1`.
+- **Selection.** Candidates are sorted by `max(force / max_force, torque / max_torque)` descending (via
+  `total_cmp`), then by raw `ConstraintId` ascending; at most `max_breaks_per_step` are taken. Each one gets
+  `set_enabled(false)` (`constraint/world.rs` line 388 [src][oj-cworld]), `JointDisabled`, and a
+  `JointBroken { joint, bodies, force, torque, step }` message. Removal is the user's choice. Thresholds come
+  from the caller (no materials in the plugin).
+- **Solver knobs.** Per-constraint iteration overrides wait on pockerhead/oxijolt#7; substeps and the global
+  `velocity_steps` / `position_steps` (`world/settings.rs` lines 239 and 249 [src][oj-settings]) are the
+  knobs. The game measured that substeps help more than solver iterations.
+
+**Alternatives.**
+- A "k times own tick load" threshold: the game measured false breaks while unconverged and after support
+  removal.
+- An EMA filter: an unmeasured parameter.
+- Impulse thresholds: units change with dt and substeps.
+- Breaking at `substeps > 1` (dividing by `dt / substeps`): the correct conversion for the last collision
+  step, but outside the initial scope; recorded as a possible later change.
+
+**Consequences.** Breaking is deterministic and capped by the user's setting. Games that need substeps and
+breaking together wait for a later ADR.
+
+**Gate.** Law 10 (`tests/law_breakables.rs`); law 4's corpus includes a breakable fixed-joint tower collapse.
+
+### D10. Pose authority and input sync
+
+**Context.** Users move bodies through `Transform`; the plugin also writes `Transform`. The two writes must be
+told apart without relying on change ticks.
+
+**Decision.** `Transform` is the only pose component. Conversion copies fields (D14). Per body the plugin
+caches the exact `Transform` and velocity bits it last wrote. `SyncToPhysics`:
+- a dynamic body whose `Transform` differs from the cache: `set_position_and_rotation` plus wake;
+- a kinematic body: `move_kinematic(target, dt)`;
+- the `Teleport` command for an explicit kinematic or same-bits teleport;
+- changed `LinearVelocity` / `AngularVelocity` are written.
+
+`ExternalForce` and `ExternalTorque` are persistent and applied once per executed step. `ExternalImpulse` is
+one-shot, consumed by the step that applies it, and kept while no step runs. No plugin gravity.
+`SyncFromPhysics` writes in `BodyId` order. Double precision still writes an f32 `Transform` (floating origin
+later). APIs used: oxijolt `body/handle.rs` lines 242-479 [src][oj-handle], `body/control.rs` lines 43-248
+[src][oj-control], `body/poses.rs` lines 28-40 [src][oj-poses].
+
+**Alternatives.** Change ticks: a plugin write and a user write in the same tick cannot be told apart without
+the bit cache.
+
+**Consequences.** One cached `Transform` and velocity pair per body. A user write of exactly the cached bits is
+not seen as a teleport; the `Teleport` command covers it.
+
+**Gate.** Laws 5 (kinematic target vs teleport, final sleep pose, impulses and forces) and 6 (no plugin force).
+
+### D11. Events and step facts
+
+**Context.** Jolt records events into one queue per world; canonical order is not chronological across
+collision steps, and Bevy messages written in fixed schedules have their own lifetime.
+
+**Decision.** One `take_events` per step (oxijolt `listener/mod.rs` line 672; canonical order, steps not
+separated, lines 236-253 [src][oj-listener]) into facts stamped with `PhysicsStep`. Activation recording
+(`EventSettings::body_activation`, line 168 [src][oj-listener]) is on from M3, because sleep sync needs
+`Deactivated`. `Events` writes `CollisionStart` / `CollisionEnd` from a plugin-owned active-pair set keyed by
+`(body, sub_shape)` pairs, not from persisted counts; opt-in per entity (`CollisionEventsEnabled`).
+
+The contact matrix covers: repeated records, removed entities (tombstones), sleep, sensor sleep, mid-contact
+opt-in, several collision steps in one batch (canonical order is not chronology; no temporal order is
+fabricated). 0.1 ships messages plus read-only raw batch access; observers and contact mutation hooks come
+later. Messages written in fixed schedules survive one fixed cycle
+([bevy_time lib.rs#L101](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/lib.rs#L101),
+[message/update.rs#L16-L24](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_ecs/src/message/update.rs#L16-L24)).
+
+**Queries contract.** `SpatialQuery` reads committed native state: before `Step`, the previous step plus the
+applied `Prepare`; after `Step`, the new state. Pending and dead owners are excluded. Multi-hit results are
+sorted by `(body, sub_shape)` with the deepest hit per collider. A ray starting inside a convex keeps the zero
+normal at `toi == 0`.
+
+**Alternatives.**
+- Start and end from persisted counts: wrong with repeated records and mid-contact opt-in.
+- Observers in 0.1: more API surface before the message semantics are proven.
+- Draining events in a per-frame set: steps would merge depending on ticks per frame.
+
+**Consequences.** Events from a paused `Prepare` arrive as maintenance facts (D3). Users who read messages in
+`Update` see each one for one fixed cycle.
+
+**Gate.** Law 7 (`tests/law_events_queries.rs`); law 4 hashes the canonical event stream.
+
+### D12. Layers and the mask question
+
+**Context.** Jolt's layer table is fixed at world creation. Avian users expect membership and filter masks.
+No upstream issue exists for masks; this ADR decides whether one is needed.
+
+**Decision.** `JoltLayers` declares broad-phase layers, object layers and enabled pairs at plugin build
+(oxijolt `layers.rs` lines 56-100, up to 65535 object layers at lines 69-70 [src][oj-layers]).
+`CollisionLayer(ObjectLayer)` per body, creation-time. `CollisionGroup` is solver-only. A typed layer derive
+is later sugar.
+
+No mask issue now: every combination the user declares at startup compiles into table rows. The missing
+runtime piece is changing a body's layer at all (pockerhead/oxijolt#8). If runtime masks are wanted later, the
+issue wording is: "Expose Jolt's `ObjectLayerPairFilterMask` / `BroadPhaseLayerInterfaceMask` /
+`ObjectVsBroadPhaseLayerFilterMask` as an alternative `CollisionLayers` mode in which an `ObjectLayer` packs a
+group and a mask, so bodies can use membership/filter masks without one table row per combination."
+
+**Alternatives.**
+- Request mask support upstream now: no current use needs it, and #8 is the real gap.
+- A preset compiler from masks to rows: possible later sugar over the same table.
+
+**Consequences.** Layer counts grow with the declared combinations; startup cost only.
+
+**Gate.** Law 7 (pairs filter contacts and queries), M7 acceptance.
+
+### D13. Creation-time properties (waiting on pockerhead/oxijolt#8)
+
+**Context.** oxijolt 1.4 has no setters after creation for several body properties; the upstream issue #8
+tracks them. This is "waiting on #8", not a permanent limit.
+
+**Decision.** `Friction`, `Restitution`, `CollisionLayer`, `GravityScale`, `Sensor`, `Ccd` (motion quality),
+`Damping` and `CollisionGroup` are read at creation (oxijolt `body.rs` lines 310, 317, 324, 332, 340, 405, 413,
+482 and 529 [src][oj-body]). A live change gives an `UnsupportedLiveChange { entity, property }` message once
+per change (change detection, not a per-tick scan), with no silent recreation: recreation would change the
+`BodyId` and drop constraints, contacts and sleep state. When #8 is released, each property becomes live with
+a CHANGELOG entry. Velocities are `LinearVelocity` and `AngularVelocity`
+(Avian [PR #958](https://github.com/avianphysics/avian/pull/958), which would merge them, is noted).
+
+**Alternatives.**
+- Silent recreation: changes identity, constraints, contacts and sleep state.
+- Silent no-op: hides the user's mistake.
+- Friction and restitution live through the contact listener: needs the contact hooks milestone (later).
+
+**Consequences.** Users see a typed message for every unsupported edit; the API does not change when #8 lands,
+only the behaviour.
+
+**Gate.** M7 acceptance: a live change emits the message and the `BodyId` is unchanged.
+
+### D14. Ownership, escape hatch, features, dependencies
+
+**Context.** The plugin must be the single owner of every Jolt object, yet users need features the plugin does
+not wrap.
+
+**Decision.**
+- **Escape hatch.** `JoltWorld` derefs to `&PhysicsWorld` only. Handles and tables are `pub(crate)`. Live
+  controls go through a narrow `JoltBodies` facade (forces, impulses, velocities, activation, teleport), not a
+  raw `BodyMut`, so shape and motion-type edits stay with `Collider` / `RigidBody`. An owner-side extension
+  (create or adopt native objects under plugin ownership) and contact hooks (one plugin-owned listener slot,
+  oxijolt `listener/mod.rs` line 640 [src][oj-listener]) are later milestones.
+- **oxijolt dependency.** `oxijolt = { version = "1.4", default-features = false, features = ["mint"] }`. Caret,
+  not `=`: an exact pin in a library causes resolution conflicts for users; CI tests against the lockfile.
+- **Features.** `default = ["prebuilt"]`; `prebuilt`, `double-precision`, `cross-platform-deterministic` and
+  `debug-renderer`, each forwarding the oxijolt feature of the same name (oxijolt `Cargo.toml` lines 51-60
+  [src][oj-cargo]). `asserts` and `bindgen` are not forwarded. `character`, `ragdoll`, `soft-body` and `vehicle`
+  appear only when their module exists (no empty features).
+- **Bevy dependency.** `bevy = { version = "0.20.1", default-features = false, features = [...] }`, the smallest
+  set for app, ecs, time, transform, tasks, reflect, log and diagnostic; names checked against the v0.20.1 root
+  `Cargo.toml` at M1. The `bevy_math` `mint` feature (`bevy_math` 0.20.1 `Cargo.toml` line 61; glam 0.33.2 at
+  lines 107-108 [src][bm-cargo]).
+- **Conversion.** One private `convert` module via mint, distinguishing `Vec3`, `RVec3` / `Real` and `Quat`
+  (oxijolt `mint_interop.rs` lines 10-49 [src][oj-mint]). When an oxijolt release ships a `glam033` feature
+  (pockerhead/oxijolt#4), only that module changes.
+- **MSRV.** `rust-version = "1.97.1"`, Bevy's own
+  ([Cargo.toml#L13](https://github.com/bevyengine/bevy/blob/v0.20.1/Cargo.toml#L13)).
+
+**Alternatives.**
+- A scoped `&mut PhysicsWorld` closure: it can remove A and create B, corrupting the maps even when counts
+  match.
+- A raw `BodyMut` facade: lets users change shape and motion type behind the components' back.
+- An `=1.4.0` pin: resolution conflicts for users.
+
+**Consequences.** Advanced users get read access to everything and write access only to live controls until
+the owner extension exists. Forwarded features keep the plugin's feature names equal to oxijolt's.
+
+**Gate.** Law 13 (public API snapshot from the first release); M14's feature matrix compiles every
+configuration.
+
+### D15. Initialization and errors
+
+**Context.** World creation can fail (invalid settings, init failure), and the error must reach the caller as
+a typed value.
+
+**Decision.** `Plugin::build` returns `()`
+([plugin.rs#L57-L59](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_app/src/plugin.rs#L57-L59)),
+so validation happens before it: `JoltPlugin::new(settings) -> Result<JoltPlugin, JoltInitError>` validates the
+settings and creates the `PhysicsWorld` (`PhysicsWorld::new -> Result<_, WorldError>`, oxijolt `world.rs` line
+396; `Send` and `Sync` at lines 298 and 333 [src][oj-world]). The world is held in the plugin as
+`Mutex<Option<PhysicsWorld>>` and moved into the `JoltWorld` resource by `build`. `JoltInitError` wraps
+`oxijolt::WorldError` and the plugin's own validation errors. Runtime systems return Bevy `Result`; no
+`unwrap` on the world or on runtime physics errors.
+
+**Alternatives.** Create the world in `build` and log on failure: an untyped, silent failure the caller cannot
+handle.
+
+**Consequences.** Users write `app.add_plugins(JoltPlugin::new(settings)?)`. A plugin value holds a live world
+until it is added.
+
+**Gate.** M1 acceptance: invalid settings give a typed error.
+
+### D16. wasm
+
+**Context.** Browser builds are a common Bevy target; oxijolt-sys builds only 64-bit targets
+(pockerhead/oxijolt#5; oxijolt-sys `build/targets.rs` lines 78-82 [src][sys-targets]).
+
+**Decision.** No wasm target in 0.x. No plugin `compile_error!`, no wasm CI, no wasm feature. The code stays
+open to it: no `std::thread` outside the Jolt pool choice. A single-threaded spike follows #5.
+
+**Alternatives.**
+- A `compile_error!` on wasm: fails earlier than oxijolt-sys does, with no gain, and must be removed later.
+- A wasm feature now: an empty feature with nothing behind it.
+
+**Consequences.** wasm users get oxijolt-sys's build error. No design choice blocks a later port.
+
+**Gate.** None in 0.x beyond review; the spike after #5 brings its own.
+
+## 3. Schedule figure
+
+One frame. `N` is the number of `FixedMain` iterations Bevy's accumulator runs this frame.
+
+```text
+First
+PreUpdate
+RunFixedMainLoop
+  BeforeFixedMainLoop   interpolation: restore Transform == written bits -> curr   (D7)
+  FixedMain x N
+    FixedUpdate         user gameplay: reads last tick, writes this tick's inputs
+    FixedPostUpdate
+      Prepare           removal closure -> NATIVE REMOVAL (only here) -> creation -> rebuilds
+      SyncToPhysics     teleports, kinematic targets, velocities, forces, impulses
+      Step              step_with_collision_steps, take_events -> step facts, PhysicsStep += 1
+      SyncFromPhysics   awake + Deactivated poses, interpolation history shift
+      Events            messages for this tick's facts
+      Breakables        break pass
+  AfterFixedMainLoop    interpolation: write lerp/slerp(prev, curr, overstep), record bits   (D7)
+Update
+PostUpdate              GlobalTransform propagation
+Last
+                        <- no-orphans law observed here, after App::update: D5 clauses (1)-(4)
+
+N = 0                   no Prepare: despawns since the last tick stay PendingRemoval (hidden, D5 (3))
+N = 1                   one pass of the chain
+N = 3                   three passes; each tick removes only what was queued before its Prepare
+Time<Virtual> paused    delta 0, N = 0 every frame; interpolation frozen; removals stay pending
+PhysicsPaused           Prepare and the teleport part of SyncToPhysics run (removals become native);
+                        Step, SyncFromPhysics, Events, Breakables skip; PhysicsStep unchanged;
+                        Prepare drains take_events into maintenance facts for the next Events run
+```
+
+## 4. Gates and laws
+
+All App tests use `MinimalPlugins` and `JoltPlugin::new(..)` exactly as users do. Helpers set the fixed rate,
+account for the first time update, step with `TimeUpdateStrategy::FixedTimesteps(k)` in chunks with k <= 14 at
+64 Hz (below `max_delta`), and assert the tick count. Laws return typed reports; no assertions on printed
+output. CI runs each law by exact name and fails if a filter matches zero tests; a missing input is reported as
+"GATE broken". Sabotage perturbs input or implementation, never a verdict or a bound.
+
+| # | Law, location | Cases | Mutation that must turn it red |
+|---|---|---|---|
+| 1 | Ordering, `src/engine/tests/ordering.rs` (in-crate) | same pending set in permuted arrival orders gives the same ids; `Stable` before `Spawn`; duplicate `StableId` diagnostic; index reuse | sort by arrival order |
+| 2 | Removal closure, `src/engine/tests/removal.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids | drop the reverse-reference step; remove bodies before constraints |
+| 3 | No orphans, `tests/law_no_orphans.rs` | seeded spawn/despawn/remove/re-add sequences of bodies, joints, couplings, compound children, hierarchy despawn, joint and body in the same frame in both orders, creation failure, `Time<Virtual>` paused despawn, zero-tick updates, `PhysicsPaused`; D5 clauses (1)-(4) after every update, via read-only diagnostics | skip the removal hook; skip the coupling closure |
+| 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
+| 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
+| 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
+| 7 | Events and queries, `tests/law_events_queries.rs` | start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through |
+| 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing | remove the revision guard; commit the parent rebuild before body creation succeeds |
+| 9 | Interpolation, `tests/law_interpolation.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses | remove the restore; skip the history shift on unchanged ticks |
+| 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; `substeps > 1` and non-fixed kinds rejected; standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
+| 11 | Settle, `tests/law_settle.rs` | box stack, pyramid, fixed-joint tower, compound on a plane; whole-trajectory finite and peak bounds; final sleep by a stated tick; resting depth vs analytic half-extent; baselines named by cargo profile | disable sleeping in the implementation |
+| 12 | Engine is Bevy-free, `tests/gate_engine_bevy_free.rs` | non-empty `src/engine/**/*.rs`; no `bevy` path or alias | plant `use bevy_ecs`; an empty directory gives "GATE broken" |
+| 13 | Public API, CI from the first release | `cargo public-api` or `cargo-semver-checks` diff; rustdoc on every `pub` item | n/a (diff tool) |
+
+The three laws the project names first live at: no orphan Jolt objects, law 3; determinism digest 1 vs N
+workers, law 4; settle, law 11.
+
+## 5. Survey questions and game measurements
+
+| Input | Topic | Decided in |
+|---|---|---|
+| Survey Q1 | creation-time vs live body properties; error vs warning on edits | D13 |
+| Survey Q2 | layer API: typed layers plus pair matrix vs masks | D12 |
+| Survey Q3 | collider scope, child-to-compound composition, child properties | D6 |
+| Survey Q4 | contact hook trait | later milestone (contact hooks) |
+| Survey Q5 | event semantics, messages vs observers, raw access | D11 |
+| Survey Q6 | velocity naming | D13 |
+| Survey Q7 | initial joint set, `JointImpulses` vs force view, breakable units and freshness | D9, M8 |
+| Survey Q8 | owner extension contract | D14 (later milestone) |
+| Survey Q9 | pose authority, clock, teleports, query freshness | D10, D11 (queries contract) |
+| Survey Q10 | feature-gated modules and their 0.1 scope | D14 (features), later milestones |
+| Game point 1 | breakable threshold from caller, N-tick confirmation, per-step cap | D9 |
+| Game point 2 | check only constraints of awake bodies (full pass over 40k costs ~3 ms) | D9 |
+| Game point 3 | cheap static compound to bodies transition, `from_children` rebuild | D6 |
+| Game point 4 | substeps help more than solver iterations; per-constraint overrides wait on #7 | D3, D9 |
+| Game point 5 | missing post-creation setters (#8); whether a mask issue is needed | D12, D13 |
+
+Coverage of the topics this ADR had to decide: crate layout (D1); the sets prepare, sync to physics, step,
+sync from physics, events, breakables (D2); time, pause and catch-up (D3); lifecycle, ordering and `StableId`
+(D4); the body to entity map (D5); hierarchy and compounds (D6); interpolation (D7); the job system (D8);
+feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
+
+## 6. Upstream dependencies
+
+Status checked on 2026-10-31 with `gh issue view`: all five are open. Released oxijolt 1.4.0 capability is
+stated in the decisions above; nothing here relies on unreleased work.
+
+| Issue | Title (as filed) | Affects | Until it ships |
+|---|---|---|---|
+| [pockerhead/oxijolt#4](https://github.com/pockerhead/oxijolt/issues/4) | Add a glam033 feature for Bevy 0.20 | D14 conversion | conversions go through `mint` |
+| [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | no wasm target |
+| [pockerhead/oxijolt#6](https://github.com/pockerhead/oxijolt/issues/6) | Soft body skinned constraints | soft body (later) | kinematic-vertex pins |
+| [pockerhead/oxijolt#7](https://github.com/pockerhead/oxijolt/issues/7) | Expose per-constraint solver overrides | D9 | substeps and global solver steps |
+| [pockerhead/oxijolt#8](https://github.com/pockerhead/oxijolt/issues/8) | Runtime setters for body properties | D12, D13 | creation-time properties, `UnsupportedLiveChange` |
+
+## 7. Milestones
+
+Each milestone lists what it depends on and an acceptance sketch. Law numbers refer to section 4.
+
+- **M1 Scaffold** (depends on nothing): manifest per D14, `rust-version = "1.97.1"`, CI on 1.97.1 (fmt, clippy
+  `-D warnings`, test), no `rust-toolchain.toml`; `JoltPlugin::new` per D15; `convert`; a minimal `src/engine/`
+  with at least one module; `gate_engine_bevy_free`. AC: a `MinimalPlugins` app updates headless; conversions
+  round-trip bit-exact in both precision modes; invalid settings give a typed error; the gate fails on a
+  planted `use bevy_ecs` and on an empty engine directory.
+- **M2 Engine ownership** (M1): tables, `OrderKey`, queues, reverse-reference graph, removal closure, reports,
+  in-crate tests. AC: ordering and closure laws (laws 1-2) green; their mutations red.
+- **M3 Bodies, time, sync** (M2): `RigidBody`, primitive `Collider`, `BodyHandle`, `SpawnSeq` hooks (bodies,
+  joints, colliders), `StableId`, all six sets, `PhysicsStep`, both pauses, D10, activation recording, final
+  sleep sync, `StepReport` diagnostics. AC: no-orphans (bodies, including paused despawn and zero-tick
+  updates), gravity, time and sync laws.
+- **M4 Determinism harness** (M3): child-process corpus, Jolt pool 1/4, `SingleThreaded`, frame-chunking
+  variation. AC: digests equal; sensitivity and implementation mutations red.
+- **M5 BevyCompute** (M4): adapter per D8, its determinism rows, a benchmark against the Jolt pool with
+  competing Bevy work. AC: determinism green; barrier progress with a saturated pool; a recorded p95
+  comparison (a default change is a later ADR).
+- **M6 Events** (M3): D11 messages, active-pair set, raw batches, tombstones, maintenance facts. AC: the contact
+  matrix.
+- **M7 Layers and properties** (M3): D12, D13. AC: pairs filter contacts and queries; a live change emits the
+  message, `BodyId` unchanged. Re-check #8 first.
+- **M8 Joints** (M2, M3): fixed, point, hinge, slider, distance, six-DOF; gear, rack and pinion, pulley;
+  reference graph, `JointImpulses` per kind, orphan handling. AC: creation order (references before
+  couplings), every removal permutation including anchor-only and hinge-only removal under a gear or rack, no
+  surviving handle of a removed native constraint.
+- **M9 Breakables** (M8, M6): D9. AC: law 10; a standing fixed-joint tower with stated thresholds does not
+  break; support removal breaks within a stated window; the cap holds; the visited-set count excludes
+  sleepers; `substeps > 1` and non-fixed kinds rejected.
+- **M10 Compounds and detach** (M3, M6; M8 for detach with joints): D6. AC: law 8; hits and events name the
+  child; a stale async result is dropped; one rebuild per changed parent; a detached body sits at the child's
+  world pose within 1e-5 m; the velocity and mass policy holds; a failed detach commits nothing.
+- **M11 Spatial queries** (M7, M10): the queries contract in D11. AC: results independent of worker count;
+  heightfield dedupe.
+- **M12 Interpolation** (M3): D7. AC: law 9.
+- **M13 Settle corpus** (M8, M10): AC: law 11 in debug and release.
+- **M14 Release docs and API** (M5-M13): an example per user-facing feature, rustdoc (units, errors) on every
+  `pub` item, `CHANGELOG.md`, `cargo public-api` / `cargo-semver-checks` snapshot, feature matrix (default,
+  source build, double precision, cross-platform-deterministic, debug-renderer). AC: every configuration
+  compiles; tests run headless.
+- **Later, outside 0.1**: contact hooks (immutable step snapshot), owner extension and adoption, character,
+  soft body (kinematic-vertex pins until #6), ragdoll, vehicles, wider hierarchy and scale, breaking for more
+  joint kinds and `substeps > 1`, floating origin, a wasm spike after #5.
+
+## Source files
+
+oxijolt 1.4.0+jolt-5.6.0 and oxijolt-sys 1.4.0+jolt-5.6.0 (docs.rs source view):
+
+[oj-world]: https://docs.rs/crate/oxijolt/1.4.0/source/src/world.rs
+[oj-cworld]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/world.rs
+[oj-cid]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/id.rs
+[oj-linear]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/linear.rs
+[oj-rot]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/rotational.rs
+[oj-pulley]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/pulley.rs
+[oj-coupling]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/coupling.rs
+[oj-body]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body.rs
+[oj-access]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/access.rs
+[oj-handle]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/handle.rs
+[oj-control]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/control.rs
+[oj-poses]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/poses.rs
+[oj-structure]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/structure.rs
+[oj-shape]: https://docs.rs/crate/oxijolt/1.4.0/source/src/shape.rs
+[oj-scaled]: https://docs.rs/crate/oxijolt/1.4.0/source/src/shape/scaled.rs
+[oj-mutable]: https://docs.rs/crate/oxijolt/1.4.0/source/src/shape/mutable.rs
+[oj-listener]: https://docs.rs/crate/oxijolt/1.4.0/source/src/listener/mod.rs
+[oj-layers]: https://docs.rs/crate/oxijolt/1.4.0/source/src/layers.rs
+[oj-settings]: https://docs.rs/crate/oxijolt/1.4.0/source/src/world/settings.rs
+[oj-jobs]: https://docs.rs/crate/oxijolt/1.4.0/source/src/job_system.rs
+[oj-mint]: https://docs.rs/crate/oxijolt/1.4.0/source/src/mint_interop.rs
+[oj-cargo]: https://docs.rs/crate/oxijolt/1.4.0/source/Cargo.toml
+[sys-bm]: https://docs.rs/crate/oxijolt-sys/1.4.0/source/vendor/JoltPhysics/Jolt/Physics/Body/BodyManager.cpp
+[sys-targets]: https://docs.rs/crate/oxijolt-sys/1.4.0/source/build/targets.rs
+[bm-cargo]: https://docs.rs/crate/bevy_math/0.20.1/source/Cargo.toml
+[bti-lib]: https://docs.rs/crate/bevy_transform_interpolation/0.6.0/source/src/lib.rs
+
+- [`oxijolt/src/world.rs`][oj-world], [`constraint/world.rs`][oj-cworld], [`constraint/id.rs`][oj-cid],
+  [`constraint/linear.rs`][oj-linear], [`constraint/rotational.rs`][oj-rot], [`constraint/pulley.rs`][oj-pulley],
+  [`constraint/coupling.rs`][oj-coupling]
+- [`body.rs`][oj-body], [`body/access.rs`][oj-access], [`body/handle.rs`][oj-handle],
+  [`body/control.rs`][oj-control], [`body/poses.rs`][oj-poses], [`body/structure.rs`][oj-structure]
+- [`shape.rs`][oj-shape], [`shape/scaled.rs`][oj-scaled], [`shape/mutable.rs`][oj-mutable]
+- [`listener/mod.rs`][oj-listener], [`layers.rs`][oj-layers], [`world/settings.rs`][oj-settings],
+  [`job_system.rs`][oj-jobs], [`mint_interop.rs`][oj-mint], [`Cargo.toml`][oj-cargo]
+- oxijolt-sys: [vendored Jolt `BodyManager.cpp`][sys-bm], [`build/targets.rs`][sys-targets]
+- Other crates: [`bevy_math` 0.20.1 `Cargo.toml`][bm-cargo],
+  [`bevy_transform_interpolation` 0.6.0 `src/lib.rs`][bti-lib]
