@@ -114,6 +114,7 @@ jobs:
             jobs::tests::bevy_compute_concurrency_is_threads_plus_one_capped \
             jobs::tests::every_choice_overrides_the_world_job_system \
             jobs::tests::bevy_compute_adapter_receives_jolt_jobs \
+            jobs::tests::bevy_compute_adapter_runs_jolt_jobs_on_compute_threads \
             jobs::tests::inline_queue_leaves_jobs_to_the_stepping_thread; do
             bash ci/exact-test.sh "$name" --lib || exit 1
           done

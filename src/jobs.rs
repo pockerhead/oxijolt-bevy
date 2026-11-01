@@ -118,9 +118,18 @@ impl JobSystem for BevyComputeJobs {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Barrier, Condvar, Mutex, OnceLock, mpsc};
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
 
-    use oxijolt::{BodyId, BodySettings, PhysicsWorld, RVec3, Real, Shape, Vec3, WorldError};
+    use bevy::tasks::TaskPoolBuilder;
+
+    use oxijolt::{
+        BodyId, BodySettings, ContactCandidate, ContactListener, ContactManifold, ContactSettings,
+        PhysicsWorld, RVec3, Real, Shape, ValidateResult, Vec3, WorldError,
+    };
 
     use super::*;
 
@@ -275,6 +284,10 @@ mod tests {
             inner: BevyComputeJobs::new().expect("the compute pool exists"),
             queued: AtomicUsize::new(0),
         });
+        assert!(
+            std::ptr::eq(counting.inner.pool, &**ComputeTaskPool::get()),
+            "the adapter does not hold the global compute pool"
+        );
         assert_eq!(
             counting.max_concurrency(),
             concurrency(ComputeTaskPool::get().thread_num())
@@ -284,6 +297,132 @@ mod tests {
         let cubes = falling_cubes(&mut world);
         step_and_fall(&mut world, &cubes, 10);
         assert!(counting.queued.load(Ordering::Relaxed) > 0, "no job queued");
+    }
+
+    /// The ids of `pool`'s own threads. Each of `thread_num` tasks blocks at a barrier until all
+    /// have started, so every pool thread runs exactly one of them; the stepping thread never runs
+    /// one (it does not tick the pool here).
+    fn pool_thread_ids(pool: &TaskPool) -> HashSet<ThreadId> {
+        let threads = pool.thread_num();
+        assert!(threads > 0, "GATE broken: the compute pool has no threads");
+        let barrier = Arc::new(Barrier::new(threads));
+        let (sender, receiver) = mpsc::channel();
+        for _ in 0..threads {
+            let barrier = barrier.clone();
+            let sender = sender.clone();
+            pool.spawn(async move {
+                barrier.wait();
+                let _ = sender.send(thread::current().id());
+            })
+            .detach();
+        }
+        let ids: HashSet<ThreadId> = (0..threads)
+            .map(|joined| {
+                receiver
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap_or_else(|err| {
+                        panic!("GATE broken: {joined} of {threads} compute threads joined: {err}")
+                    })
+            })
+            .collect();
+        assert_eq!(ids.len(), threads, "GATE broken: pool threads not distinct");
+        ids
+    }
+
+    /// How long the stepping thread holds its job for a pool thread to run another one. Only an
+    /// adapter that never uses the pool waits it out.
+    const HOLD: Duration = Duration::from_secs(10);
+
+    /// Records the threads Jolt calls the contact listener on. Jolt calls it from inside its
+    /// jobs, so a call on a thread is a job that ran there.
+    struct ThreadWitness {
+        stepping: ThreadId,
+        off_stepping: Mutex<Vec<ThreadId>>,
+        recorded_off_stepping: Condvar,
+        hold_until: OnceLock<Instant>,
+        waited_out_hold: AtomicBool,
+    }
+
+    impl ThreadWitness {
+        fn record(&self) {
+            let id = thread::current().id();
+            let mut off_stepping = self.off_stepping.lock().expect("witness lock");
+            if id != self.stepping {
+                off_stepping.push(id);
+                self.recorded_off_stepping.notify_all();
+                return;
+            }
+            // Until a job has run elsewhere, the stepping thread does not finish its job, so it
+            // cannot run the jobs it would leave to the pool; the pool is free to run them.
+            let hold_until = *self.hold_until.get_or_init(|| Instant::now() + HOLD);
+            let remaining = hold_until.saturating_duration_since(Instant::now());
+            let (_held, wait) = self
+                .recorded_off_stepping
+                .wait_timeout_while(off_stepping, remaining, |off| off.is_empty())
+                .expect("witness lock");
+            if wait.timed_out() {
+                self.waited_out_hold.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl ContactListener for ThreadWitness {
+        fn contact_validate(&self, _: &ContactCandidate) -> ValidateResult {
+            self.record();
+            ValidateResult::AcceptAllContactsForThisBodyPair
+        }
+
+        fn contact_added(&self, _: &ContactManifold, _: &mut ContactSettings) {
+            self.record();
+        }
+
+        fn contact_persisted(&self, _: &ContactManifold, _: &mut ContactSettings) {
+            self.record();
+        }
+    }
+
+    #[test]
+    fn bevy_compute_adapter_runs_jolt_jobs_on_compute_threads() {
+        // The pool type `ComputeTaskPool` wraps, owned by this test: the global pool is shared
+        // with the rest of the test binary, which can keep every one of its threads busy for the
+        // whole step. Its threads are identified by id, as on the global pool, whose thread names
+        // depend on whoever built it first.
+        let pool: &'static TaskPool =
+            Box::leak(Box::new(TaskPoolBuilder::new().num_threads(2).build()));
+        let pool_threads = pool_thread_ids(pool);
+        let counting = Arc::new(Counting {
+            inner: BevyComputeJobs { pool },
+            queued: AtomicUsize::new(0),
+        });
+        let mut world = PhysicsWorld::new(WorldSettings::default().job_system(counting.clone()))
+            .expect("world");
+        let witness = Arc::new(ThreadWitness {
+            stepping: thread::current().id(),
+            off_stepping: Mutex::new(Vec::new()),
+            recorded_off_stepping: Condvar::new(),
+            hold_until: OnceLock::new(),
+            waited_out_hold: AtomicBool::new(false),
+        });
+        world.set_contact_listener(Some(witness.clone()));
+        let cubes = falling_cubes(&mut world);
+        let queued_before = counting.queued.load(Ordering::Relaxed);
+        step_and_fall(&mut world, &cubes, 60);
+        world.set_contact_listener(None);
+        // Besides the job the stepping thread holds, the pool needs another one to run.
+        let queued = counting.queued.load(Ordering::Relaxed) - queued_before;
+        assert!(
+            queued > 1,
+            "GATE broken: the steps queued {queued} jobs through the adapter, the pool needs two"
+        );
+        let off_stepping = witness.off_stepping.lock().expect("witness lock");
+        assert!(
+            off_stepping.iter().any(|id| pool_threads.contains(id)),
+            "no Jolt job ran on a compute pool thread; off the stepping thread: {off_stepping:?}"
+        );
+        assert!(
+            !witness.waited_out_hold.load(Ordering::Relaxed),
+            "GATE broken: a pool job ran only after HOLD; the scene left the pool none during it"
+        );
     }
 
     #[test]

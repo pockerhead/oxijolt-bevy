@@ -220,7 +220,8 @@ impl Plugin for JoltPlugin {
                 ),
             )
             // Bevy's exclusive `message_update_system` only updates the registered `Messages<T>`
-            // buffers; the frame counter lives in `JoltDiagnostics`, which it never touches. Bevy's
+            // buffers and resets `MessageRegistry::should_update`; the frame counter lives in
+            // `JoltDiagnostics`, which it never touches. Bevy's
             // own `time_system` is marked ambiguous with it for the same reason.
             .add_systems(
                 First,
