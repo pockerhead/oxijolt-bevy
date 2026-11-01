@@ -22,6 +22,8 @@ bevy_math = { version = "0.20.1", default-features = false, features = ["mint"] 
 mint = { version = "0.5", default-features = false }
 
 [dev-dependencies]
+bevy_ecs = { version = "0.20.1", default-features = false, features = ["multi_threaded"] }
+bevy_tasks = { version = "0.20.1", default-features = false, features = ["multi_threaded"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 

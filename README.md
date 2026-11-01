@@ -4,4 +4,4 @@
 [Jolt Physics](https://github.com/jrouwe/JoltPhysics).
 
 Status: rigid bodies with primitive colliders, fixed-step stepping, both pauses and pose, velocity and
-load sync exist (M3); joints, events and queries come in later milestones. Targets Bevy 0.20.1, oxijolt 1.4 and rustc 1.97.1. See [ADR 0001: Architecture](docs/adr/0001-architecture.md).
+load sync exist (M3), and so does the determinism law across worker counts and frame chunking (M4); joints, events and queries come in later milestones. Targets Bevy 0.20.1, oxijolt 1.4 and rustc 1.97.1. See [ADR 0001: Architecture](docs/adr/0001-architecture.md).

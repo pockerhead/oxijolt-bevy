@@ -30,8 +30,13 @@ fn count_tick(mut ticks: ResMut<Ticks>) {
 /// A `MinimalPlugins` app with the plugin at 64 Hz and the clock started: the first update only
 /// records the start instant and runs no tick.
 pub fn app(settings: JoltSettings) -> App {
+    app_from(MinimalPlugins, settings)
+}
+
+/// [`app`] built on `plugins` instead of `MinimalPlugins` (bounded task pools, say).
+pub fn app_from(plugins: impl PluginGroup, settings: JoltSettings) -> App {
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
+    app.add_plugins(plugins)
         .add_plugins(JoltPlugin::new(settings).expect("the law's settings are valid"))
         .insert_resource(Time::<Fixed>::from_hz(HZ))
         .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))

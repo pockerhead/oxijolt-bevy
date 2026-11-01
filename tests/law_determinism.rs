@@ -1,0 +1,397 @@
+//! Law 4: determinism. One binary gives bit-identical per-tick physics digests (raw `BodyId`,
+//! native pose and velocity bits, active flag) for Jolt's thread pool with 1 and 4 workers and
+//! without worker threads, and for 1 and 7 fixed ticks per update, on every corpus scene.
+//!
+//! Each `(scene, jobs, chunk)` runs in its own child process of this binary (Bevy's task pools
+//! are process-global). The parent validates every report, then requires equality with the
+//! `(pool1, chunk 1)` row, then checks that the scenes had power: a 1-ulp control diverges, entity
+//! bits differ between rows, the labelled population is as scripted, no diagnostic fired, and each
+//! scene's witnesses hold.
+
+mod determinism;
+mod support;
+
+use determinism::{
+    BodyDigest, CHILD_ENV, Diag, Jobs, Metadata, OUT_ENV, Precision, Probe, Report, Request, Scene,
+    TickDigest, first_divergence, record, run_child, run_child_with_filter, scenes,
+};
+
+/// Runs one law-4 request in a child process. Not a test on its own: without the request in the
+/// environment it fails with "GATE broken", so `cargo test -- --include-ignored` fails by design.
+#[test]
+#[ignore = "law-4 child; run only by law_4_digests_are_equal_across_jobs_and_chunks"]
+fn law4_child() {
+    let Ok(encoded) = std::env::var(CHILD_ENV) else {
+        panic!("GATE broken: law4_child runs only as a child of law 4");
+    };
+    let request = Request::parse(&encoded)
+        .unwrap_or_else(|err| panic!("GATE broken: bad request {encoded:?}: {err}"));
+    let out = std::env::var(OUT_ENV).unwrap_or_else(|_| panic!("GATE broken: {OUT_ENV} unset"));
+    let report = record::run(&request);
+    std::fs::write(&out, report.encode())
+        .unwrap_or_else(|err| panic!("GATE broken: cannot write {out}: {err}"));
+}
+
+/// The compared rows of a scene: `(pool1, 1)` first, as the reference.
+fn compared_rows(scene: Scene) -> Vec<Request> {
+    let configs = [
+        (Jobs::Pool1, 1),
+        (Jobs::Pool1, 7),
+        (Jobs::Pool4, 1),
+        (Jobs::Pool4, 7),
+        (Jobs::Single, 1),
+        (Jobs::Single, 7),
+    ];
+    configs
+        .into_iter()
+        .zip(0u32..)
+        .map(|((jobs, chunk), row)| Request {
+            scene,
+            jobs,
+            chunk,
+            offset: 1 + 7 * row,
+            perturb: false,
+        })
+        .collect()
+}
+
+/// The sensitivity control of a scene: a perturbed input that must diverge from the reference.
+fn control_row(scene: Scene) -> Option<Request> {
+    (scene == Scene::BoxStack).then_some(Request {
+        scene,
+        jobs: Jobs::Pool4,
+        chunk: 7,
+        offset: 43,
+        perturb: true,
+    })
+}
+
+#[test]
+fn law_4_digests_are_equal_across_jobs_and_chunks() {
+    for scene in Scene::ALL {
+        let mut rows = Vec::new();
+        for request in compared_rows(scene) {
+            match run_child(&request) {
+                Ok(report) => rows.push((request, report)),
+                Err(err) => panic!("GATE broken: {err}"),
+            }
+        }
+        let control = control_row(scene).map(|request| match run_child(&request) {
+            Ok(report) => (request, report),
+            Err(err) => panic!("GATE broken: {err}"),
+        });
+
+        let (reference_request, reference) = &rows[0];
+        for (request, report) in &rows[1..] {
+            if let Some(divergence) = first_divergence(reference, report) {
+                panic!(
+                    "law 4 violated: {} {} vs {}: {divergence}",
+                    scene.name(),
+                    request.encode(),
+                    reference_request.encode()
+                );
+            }
+        }
+
+        if let Err(err) = power(scene, &rows, control.as_ref()) {
+            panic!("GATE broken: {} has no power: {err}", scene.name());
+        }
+    }
+}
+
+/// Phase 3: the run could have failed. Checked only after equality.
+fn power(
+    scene: Scene,
+    rows: &[(Request, Report)],
+    control: Option<&(Request, Report)>,
+) -> Result<(), String> {
+    let reference = &rows[0].1;
+    if let Some((request, report)) = control
+        && first_divergence(reference, report).is_none()
+    {
+        return Err(format!("control {} equals the reference", request.encode()));
+    }
+    let all: Vec<&(Request, Report)> = rows.iter().chain(control).collect();
+    for (i, (a_request, a)) in all.iter().enumerate() {
+        for (b_request, b) in &all[i + 1..] {
+            for (label, bits) in &a.meta.entities {
+                let same = b
+                    .meta
+                    .entities
+                    .iter()
+                    .any(|(l, other)| l == label && other == bits);
+                if same {
+                    return Err(format!(
+                        "label {label} has entity bits {bits:016x} in {} and {}",
+                        a_request.encode(),
+                        b_request.encode()
+                    ));
+                }
+            }
+        }
+    }
+    for (request, report) in &all {
+        let name = request.encode();
+        if report.precision != Precision::current() {
+            return Err(format!("{name}: precision {:?}", report.precision));
+        }
+        if report.meta.diag != Diag::default() {
+            return Err(format!("{name}: diagnostics {:?}", report.meta.diag));
+        }
+        if report.ticks.len() as u64 != scene.ticks() {
+            return Err(format!("{name}: {} ticks", report.ticks.len()));
+        }
+        for (step, labels) in &report.meta.labels {
+            let seen: Vec<u32> = labels.iter().map(|&(label, _)| label).collect();
+            let expected = scenes::expected_labels(scene, *step);
+            if seen != expected {
+                return Err(format!(
+                    "{name}: labels at step {step} {seen:?}, expected {expected:?}"
+                ));
+            }
+        }
+        if let Some(probe) = report.meta.probes.iter().find(|p| p.kind == "unreadable") {
+            return Err(format!(
+                "{name}: label {} unreadable at {}",
+                probe.label, probe.step
+            ));
+        }
+        for tick in &report.ticks {
+            if let Some(body) = tick.bodies.iter().find(|body| !finite(body)) {
+                return Err(format!(
+                    "{name}: body {:08x} not finite at {}",
+                    body.raw, tick.step
+                ));
+            }
+        }
+    }
+    scenes::witnesses(scene, rows)
+}
+
+fn finite(body: &BodyDigest) -> bool {
+    body.position
+        .iter()
+        .all(|&bits| f64::from_bits(bits).is_finite())
+        && body
+            .rotation
+            .iter()
+            .chain(&body.linear)
+            .chain(&body.angular)
+            .all(|&bits| f32::from_bits(bits).is_finite())
+}
+
+fn sample_request() -> Request {
+    Request {
+        scene: Scene::DespawnAfterEvents,
+        jobs: Jobs::Single,
+        chunk: 7,
+        offset: 12,
+        perturb: false,
+    }
+}
+
+fn sample_body(raw: u32, seed: u32) -> BodyDigest {
+    BodyDigest {
+        raw,
+        position: [1.5f64.to_bits(), u64::from(seed), u64::MAX],
+        rotation: [0, 0, 0, 1.0f32.to_bits()],
+        linear: [seed, 2, 3],
+        angular: [4, 5, seed],
+        active: seed.is_multiple_of(2),
+    }
+}
+
+fn sample_report() -> Report {
+    Report {
+        request: sample_request(),
+        precision: Precision::F32,
+        ticks: vec![
+            TickDigest {
+                step: 1,
+                bodies: vec![sample_body(0x0080_0000, 1), sample_body(0x0080_0001, 2)],
+            },
+            TickDigest {
+                step: 2,
+                bodies: vec![sample_body(0x0080_0001, 3)],
+            },
+        ],
+        meta: Metadata {
+            frames: vec![(1, 1), (2, 1)],
+            labels: vec![
+                (1, vec![(0, 0x0080_0000), (7, 0x0080_0001)]),
+                (2, vec![(7, 0x0080_0001)]),
+            ],
+            entities: vec![(0, 0x0000_0001_0000_000c), (7, 0x0000_0001_0000_000d)],
+            contacts: vec![(2, 0, 7)],
+            probes: vec![
+                Probe {
+                    step: 2,
+                    label: 7,
+                    kind: "pose".to_owned(),
+                    bits: vec![1, u64::MAX],
+                },
+                Probe {
+                    step: 1,
+                    label: 0,
+                    kind: "marker".to_owned(),
+                    bits: Vec::new(),
+                },
+            ],
+            arrival: vec![7, 0],
+            candidates: vec![(1, vec![0, 7])],
+            diag: Diag {
+                creation_failed: 0,
+                input_rejected: 1,
+                removal_failed: 2,
+                incomplete_steps: 3,
+            },
+            pool_threads: 2,
+        },
+    }
+}
+
+#[test]
+fn law4_requests_round_trip_or_are_rejected() {
+    for scene in Scene::ALL {
+        for jobs in Jobs::ALL {
+            for chunk in [1, 7] {
+                for perturb in [false, true] {
+                    let request = Request {
+                        scene,
+                        jobs,
+                        chunk,
+                        offset: 43,
+                        perturb,
+                    };
+                    assert_eq!(Request::parse(&request.encode()), Ok(request));
+                }
+            }
+        }
+    }
+    for bad in [
+        "",
+        "box_stack,pool1,1,0",
+        "box_stack,pool1,1,0,0,0",
+        "box_pile,pool1,1,0,0",
+        "box_stack,pool2,1,0,0",
+        "box_stack,pool1,2,0,0",
+        "box_stack,pool1,14,0,0",
+        "box_stack,pool1,1,-1,0",
+        "box_stack,pool1,1,+1,0",
+        "box_stack,pool1,1,0,2",
+        "box_stack,pool1,1,0,true",
+        " box_stack,pool1,1,0,0",
+    ] {
+        assert!(Request::parse(bad).is_err(), "{bad:?} was accepted");
+    }
+}
+
+#[test]
+fn law4_reports_are_validated_strictly() {
+    let report = sample_report();
+    let text = report.encode();
+    assert_eq!(Report::decode(&text), Ok(report));
+
+    let replace = |from: &str, to: &str| {
+        assert!(
+            text.contains(from),
+            "GATE broken: {from:?} not in the sample"
+        );
+        text.replacen(from, to, 1)
+    };
+    let cases = [
+        ("empty report", String::new()),
+        ("wrong magic", replace("law4 1\n", "law5 1\n")),
+        ("wrong protocol", replace("law4 1\n", "law4 2\n")),
+        ("bad request echo", replace("single,7,", "single,3,")),
+        (
+            "unknown precision",
+            replace("precision f32", "precision f16"),
+        ),
+        ("tick out of order", replace("tick 1 2", "tick 2 2")),
+        ("missing tick", replace("ticks 2", "ticks 3")),
+        ("body count too high", replace("tick 1 2", "tick 1 3")),
+        ("body count too low", replace("tick 1 2", "tick 1 1")),
+        (
+            "duplicate raw id",
+            replace("body 00800001", "body 00800000"),
+        ),
+        (
+            "field count",
+            replace(" 00000005 00000002 1\n", " 00000005 00000002\n"),
+        ),
+        ("hex width", replace("body 00800000", "body 0800000")),
+        (
+            "uppercase hex",
+            replace("ffffffffffffffff", "FFFFFFFFFFFFFFFF"),
+        ),
+        (
+            "unknown meta kind",
+            replace("meta pool 2\n", "meta pool 2\nmeta bogus 1\n"),
+        ),
+        (
+            "duplicate diag",
+            replace("meta pool 2\n", "meta pool 2\nmeta diag 0 0 0 0\n"),
+        ),
+        ("missing pool", replace("meta pool 2\n", "")),
+        ("probe count", replace("pose 2", "pose 3")),
+        ("labels count", replace("labels 2 1", "labels 2 2")),
+        ("missing end", replace("end 2\n", "")),
+        ("mismatched end", replace("end 2\n", "end 3\n")),
+        ("no final newline", replace("end 2\n", "end 2")),
+        ("trailing data", format!("{text}meta pool 2\n")),
+        ("trailing blank line", format!("{text}\n")),
+    ];
+    for (name, mutated) in cases {
+        assert!(Report::decode(&mutated).is_err(), "{name}: accepted");
+    }
+}
+
+#[test]
+fn law4_equality_ignores_metadata_and_sees_one_physics_field() {
+    let reference = sample_report();
+    let mut other = sample_report();
+    other.request.offset = 99;
+    other.meta = Metadata::default();
+    assert_eq!(first_divergence(&reference, &other), None);
+
+    for field in ["position", "rotation", "linear", "angular", "active"] {
+        let mut other = sample_report();
+        let body = &mut other.ticks[1].bodies[0];
+        match field {
+            "position" => body.position[0] ^= 1,
+            "rotation" => body.rotation[3] ^= 1,
+            "linear" => body.linear[1] ^= 1,
+            "angular" => body.angular[2] ^= 1,
+            _ => body.active = !body.active,
+        }
+        let divergence = first_divergence(&reference, &other)
+            .unwrap_or_else(|| panic!("one {field} bit differs: no divergence"));
+        assert!(
+            divergence.contains("tick 2")
+                && divergence.contains("00800001")
+                && divergence.contains(field),
+            "{field}: {divergence}"
+        );
+    }
+
+    let mut other = sample_report();
+    other.ticks[1].bodies[0].raw = 0x0080_0002;
+    let divergence = first_divergence(&reference, &other).expect("another body id");
+    assert!(
+        divergence.contains("tick 2") && divergence.contains("population"),
+        "{divergence}"
+    );
+
+    let mut other = sample_report();
+    other.ticks.pop();
+    let divergence = first_divergence(&reference, &other).expect("one tick fewer");
+    assert!(divergence.contains("tick count"), "{divergence}");
+}
+
+#[test]
+fn law4_missing_child_output_is_gate_broken() {
+    let err = run_child_with_filter(&sample_request(), "law4_filter_that_matches_no_test")
+        .expect_err("a child that runs no test writes no report");
+    assert!(err.contains("wrote no report"), "{err}");
+}

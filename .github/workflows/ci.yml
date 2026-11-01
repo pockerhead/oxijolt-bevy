@@ -94,6 +94,15 @@ jobs:
             bash ci/exact-test.sh "$name" --test law_no_orphans || exit 1
           done
 
+      - name: Law 4 determinism
+        run: |
+          for name in law_4_digests_are_equal_across_jobs_and_chunks \
+            law4_requests_round_trip_or_are_rejected law4_reports_are_validated_strictly \
+            law4_equality_ignores_metadata_and_sees_one_physics_field \
+            law4_missing_child_output_is_gate_broken; do
+            bash ci/exact-test.sh "$name" --test law_determinism || exit 1
+          done
+
       - name: Law 5 time and sync
         run: |
           for name in dynamic_transform_write_teleports_and_wakes \
@@ -112,6 +121,19 @@ jobs:
             static_transform_write_moves_without_waking_neighbours unchanged_sleeping_body_is_not_woken \
             user_velocity_writes_reach_jolt virtual_pause_runs_no_physics zero_one_and_many_ticks_step_exactly; do
             bash ci/exact-test.sh "$name" --test law_time_and_sync || exit 1
+          done
+          for name in rejected_kinematic_target_is_reported_once_across_multi_tick_updates \
+            rejected_kinematic_target_written_every_tick_is_reported_once \
+            rejection_memory_resets_only_after_an_accepted_user_target \
+            removed_linear_velocity_is_reported_once_and_other_inputs_apply \
+            removed_angular_velocity_is_reported_once_and_other_inputs_apply \
+            removed_transform_is_reported_once_and_the_body_keeps_simulating \
+            kinematic_without_transform_stops_where_it_is \
+            simultaneous_removals_are_reported_once_each_in_field_order \
+            removal_is_observed_on_non_stepping_ticks_without_consuming_inputs \
+            virtual_pause_defers_the_removal_report reinserted_components_are_ordinary_inputs \
+            teleport_waits_for_a_transform; do
+            bash ci/exact-test.sh "$name" --test law_sync_diagnostics || exit 1
           done
 
       - name: Law 6 gravity

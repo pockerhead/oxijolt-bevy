@@ -33,6 +33,12 @@ use crate::ownership::{SpawnOrder, assign_spawn_seq_hook, collider_removed, rigi
 /// `RigidBody` removes the native body at the next executed `Prepare`; adding it again creates a
 /// new body with a new `BodyId`, not a revival of the old one.
 ///
+/// Removing the `Transform` from an entity whose body is live is reported once as
+/// [`BodyInputError::TransformRemoved`](crate::BodyInputError::TransformRemoved). The body keeps
+/// simulating; the pose gets no input and no readback until a `Transform` is inserted again, which
+/// is an ordinary write. Meanwhile a pending [`Teleport`] waits, and a kinematic body is stopped
+/// where it is on every stepping tick.
+///
 /// ```
 /// use bevy::prelude::*;
 /// use oxijolt_bevy::{Collider, RigidBody};
@@ -238,6 +244,11 @@ impl From<StableId> for crate::engine::StableId {
 /// [`BodyInputError::LinearVelocity`](crate::BodyInputError::LinearVelocity). On kinematic bodies
 /// it is an output only (they move toward their `Transform`); on static bodies it is ignored.
 ///
+/// Removing it from an entity whose body is live is reported once as
+/// [`BodyInputError::LinearVelocityRemoved`](crate::BodyInputError::LinearVelocityRemoved). The
+/// body keeps simulating; the component gets no input and no readback until it is inserted again,
+/// which is an ordinary write.
+///
 /// ```
 /// use bevy::prelude::*;
 /// use oxijolt_bevy::{Collider, LinearVelocity, RigidBody};
@@ -265,6 +276,11 @@ pub struct LinearVelocity(pub Vec3);
 /// reported once as
 /// [`BodyInputError::AngularVelocity`](crate::BodyInputError::AngularVelocity). On kinematic bodies
 /// it is an output only; on static bodies it is ignored.
+///
+/// Removing it from an entity whose body is live is reported once as
+/// [`BodyInputError::AngularVelocityRemoved`](crate::BodyInputError::AngularVelocityRemoved). The
+/// body keeps simulating; the component gets no input and no readback until it is inserted again,
+/// which is an ordinary write.
 ///
 /// ```
 /// use bevy::prelude::*;

@@ -63,6 +63,9 @@ pub(crate) struct BodySync {
     /// The last rejected bits of each input, so a rejection is reported once per value (and, except
     /// for a kinematic target, tried once per value).
     pub(crate) rejected: Rejections,
+    /// Which synced components were missing when `SyncToPhysics` last looked, so a removal is
+    /// reported once per missing period.
+    pub(crate) missing: Missing,
 }
 
 impl BodySync {
@@ -76,6 +79,7 @@ impl BodySync {
             linear: signature.linear,
             angular: signature.angular,
             rejected: Rejections::default(),
+            missing: Missing::default(),
         }
     }
 }
@@ -90,6 +94,14 @@ pub(crate) struct Rejections {
     pub(crate) force: Option<[u32; 3]>,
     pub(crate) torque: Option<[u32; 3]>,
     pub(crate) impulse: Option<[u32; 3]>,
+}
+
+/// Each flag is true while its component was last seen missing from the body's entity.
+#[derive(Debug, Default)]
+pub(crate) struct Missing {
+    pub(crate) transform: bool,
+    pub(crate) linear: bool,
+    pub(crate) angular: bool,
 }
 
 /// The next spawn sequence to hand out.

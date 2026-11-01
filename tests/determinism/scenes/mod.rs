@@ -1,0 +1,79 @@
+//! The law-4 corpus: what each scene spawns and drives, the labels it expects mapped after every
+//! tick, and the power witnesses the parent checks after the equality verdict.
+
+mod box_stack;
+mod deferred_colliders;
+mod despawn_after_events;
+mod forces_and_impulses;
+mod kinematic_and_teleport;
+mod parallel_spawners;
+
+use bevy::prelude::*;
+use oxijolt_bevy::{Collider, RigidBody};
+
+use super::record::Label;
+use super::{Jobs, Report, Request, Scene};
+
+/// The label of every scene's static ground.
+pub const GROUND: u32 = 999;
+
+/// Spawns the scene's entities and adds its systems.
+pub fn install(app: &mut App, request: &Request) {
+    match request.scene {
+        Scene::BoxStack => box_stack::install(app, request.perturb),
+        Scene::ParallelSpawners => parallel_spawners::install(app),
+        Scene::DespawnAfterEvents => despawn_after_events::install(app),
+        Scene::KinematicAndTeleport => kinematic_and_teleport::install(app),
+        Scene::ForcesAndImpulses => forces_and_impulses::install(app),
+        Scene::DeferredColliders => deferred_colliders::install(app),
+    }
+}
+
+/// The labels that must be mapped to a live body after `step`, sorted.
+pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
+    let mut labels = match scene {
+        Scene::BoxStack => box_stack::expected(step),
+        Scene::ParallelSpawners => parallel_spawners::expected(step),
+        Scene::DespawnAfterEvents => despawn_after_events::expected(step),
+        Scene::KinematicAndTeleport => kinematic_and_teleport::expected(step),
+        Scene::ForcesAndImpulses => forces_and_impulses::expected(step),
+        Scene::DeferredColliders => deferred_colliders::expected(step),
+    };
+    labels.sort_unstable();
+    labels
+}
+
+/// The scene's power witnesses over the compared rows; `rows[0]` is the reference.
+pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String> {
+    match scene {
+        Scene::BoxStack => box_stack::witnesses(rows),
+        Scene::ParallelSpawners => parallel_spawners::witnesses(rows),
+        Scene::DespawnAfterEvents => despawn_after_events::witnesses(rows),
+        Scene::KinematicAndTeleport => kinematic_and_teleport::witnesses(rows),
+        Scene::ForcesAndImpulses => forces_and_impulses::witnesses(rows),
+        Scene::DeferredColliders => deferred_colliders::witnesses(rows),
+    }
+}
+
+/// The report of the row with `jobs` and `chunk`.
+fn row(rows: &[(Request, Report)], jobs: Jobs, chunk: u32) -> Result<&Report, String> {
+    rows.iter()
+        .find(|(request, _)| request.jobs == jobs && request.chunk == chunk)
+        .map(|(_, report)| report)
+        .ok_or_else(|| format!("no row {} chunk {chunk}", jobs.name()))
+}
+
+/// A static ground slab whose top face is at y = 0.
+fn spawn_ground(world: &mut World) {
+    world.spawn((
+        RigidBody::Static,
+        Collider::cuboid(Vec3::new(40.0, 0.5, 40.0)).expect("valid ground"),
+        Transform::from_xyz(0.0, -0.5, 0.0),
+        Label(GROUND),
+    ));
+}
+
+/// A cube of half extent 0.5 m.
+fn cube() -> Collider {
+    Collider::cuboid(Vec3::splat(0.5)).expect("valid cube")
+}

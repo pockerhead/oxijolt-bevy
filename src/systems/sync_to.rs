@@ -18,15 +18,16 @@ use crate::ownership::{BodyHandle, BodySync};
 use crate::resource::JoltWorld;
 use crate::schedule::TickPlan;
 
-/// The live bodies with their inputs and bit caches.
+/// The live bodies with their inputs and bit caches. The synced components are optional so that a
+/// removed one is reported instead of hiding the whole body.
 type Bodies<'w, 's> = Query<
     'w,
     's,
     (
         &'static BodyHandle,
-        &'static Transform,
-        &'static mut LinearVelocity,
-        &'static mut AngularVelocity,
+        Option<&'static Transform>,
+        Option<&'static mut LinearVelocity>,
+        Option<&'static mut AngularVelocity>,
         Option<&'static ExternalForce>,
         Option<&'static ExternalTorque>,
         Option<&'static mut ExternalImpulse>,
@@ -43,15 +44,36 @@ fn bits4(q: Quat) -> [u32; 4] {
     q.to_array().map(f32::to_bits)
 }
 
+/// Records whether a synced component is missing now; true only on a present-to-missing change.
+fn newly_missing(flag: &mut bool, present: bool) -> bool {
+    let newly = !*flag && !present;
+    *flag = !present;
+    newly
+}
+
+/// Zeroes the velocity components the entity still has.
+fn zero_velocities(linear: Option<&mut LinearVelocity>, angular: Option<&mut AngularVelocity>) {
+    if let Some(linear) = linear {
+        linear.0 = Vec3::ZERO;
+    }
+    if let Some(angular) = angular {
+        angular.0 = Vec3::ZERO;
+    }
+}
+
 /// Writes the inputs of every live body to Jolt, in ascending `BodyId` order.
 ///
-/// Per body: a live scale change is reported; a changed pose of a dynamic or static body, or any
-/// pose under [`Teleport`], is set in Jolt (also on ticks that do not step). Only on a tick that
-/// steps: changed velocities of a dynamic body, the kinematic move toward the `Transform`, then
-/// persistent force and torque, then the impulse, which is consumed. Every rejection is reported
-/// once per value. A rejected kinematic target stops the body and is tried again on every stepping
-/// tick, since the body's pose and the timestep decide whether it is reachable; any other rejected
-/// value is not retried until it changes.
+/// Per body: a removed `Transform`, [`LinearVelocity`] or [`AngularVelocity`] is reported once per
+/// missing period (on every tick, also one that does not step); the body keeps simulating and only
+/// that field gets no input, and a kinematic body without a `Transform` is stopped on every
+/// stepping tick. Then a live scale change is reported; a changed pose of a dynamic or static body,
+/// or any pose under [`Teleport`], is set in Jolt (also on ticks that do not step). Only on a tick
+/// that steps: changed velocities of a dynamic body, the kinematic move toward the `Transform`,
+/// then persistent force and torque, then the impulse, which is consumed. Every rejection is
+/// reported once per value. A rejected kinematic target stops the body and is tried again on every
+/// stepping tick, since the body's pose and the timestep decide whether it is reachable; it is
+/// reported once per target, however many ticks pass, until a different user target is accepted.
+/// Any other rejected value is not retried until it changes.
 pub(crate) fn sync_to_physics(
     mut jolt: ResMut<JoltWorld>,
     plan: Res<TickPlan>,
@@ -95,42 +117,56 @@ pub(crate) fn sync_to_physics(
             });
         };
 
-        let scale = bits3(transform.scale);
-        if scale != sync.scale {
-            sync.scale = scale;
-            if transform.scale != Vec3::ONE {
-                report(BodyInputError::UnsupportedScale(transform.scale));
-            }
+        if newly_missing(&mut sync.missing.transform, transform.is_some()) {
+            report(BodyInputError::TransformRemoved);
+        }
+        if newly_missing(&mut sync.missing.linear, linear.is_some()) {
+            report(BodyInputError::LinearVelocityRemoved);
+        }
+        if newly_missing(&mut sync.missing.angular, angular.is_some()) {
+            report(BodyInputError::AngularVelocityRemoved);
         }
 
         let kinematic = sync.motion == RigidBody::Kinematic;
-        let pose = (bits3(transform.translation), bits4(transform.rotation));
-        let moved = pose != (sync.translation, sync.rotation);
-        // A kinematic pose change without `Teleport` is a target for the step, not a teleport.
-        if (teleport || (moved && !kinematic)) && sync.rejected.pose != Some(pose) {
-            let position = translation_to_jolt(transform.translation);
-            match engine.set_pose(id, position, quat_to_jolt(transform.rotation)) {
-                Ok(()) => {
-                    (sync.translation, sync.rotation) = pose;
-                    sync.rejected.pose = None;
-                    if teleport {
-                        commands.entity(entity).try_remove::<Teleport>();
-                    }
-                    if kinematic {
-                        match engine.stop(id) {
-                            Ok(()) => {
-                                linear.0 = Vec3::ZERO;
-                                angular.0 = Vec3::ZERO;
-                                sync.linear = bits3(Vec3::ZERO);
-                                sync.angular = bits3(Vec3::ZERO);
+        // The pose input: the `Transform`, its bits, and whether they differ from the cache.
+        let input = transform.map(|transform| {
+            let pose = (bits3(transform.translation), bits4(transform.rotation));
+            (transform, pose, pose != (sync.translation, sync.rotation))
+        });
+        if let Some((transform, pose, moved)) = input {
+            let scale = bits3(transform.scale);
+            if scale != sync.scale {
+                sync.scale = scale;
+                if transform.scale != Vec3::ONE {
+                    report(BodyInputError::UnsupportedScale(transform.scale));
+                }
+            }
+
+            // A kinematic pose change without `Teleport` is a target for the step, not a teleport.
+            if (teleport || (moved && !kinematic)) && sync.rejected.pose != Some(pose) {
+                let position = translation_to_jolt(transform.translation);
+                match engine.set_pose(id, position, quat_to_jolt(transform.rotation)) {
+                    Ok(()) => {
+                        (sync.translation, sync.rotation) = pose;
+                        sync.rejected.pose = None;
+                        if teleport {
+                            commands.entity(entity).try_remove::<Teleport>();
+                        }
+                        if kinematic {
+                            match engine.stop(id) {
+                                Ok(()) => {
+                                    zero_velocities(linear.as_deref_mut(), angular.as_deref_mut());
+                                    sync.linear = bits3(Vec3::ZERO);
+                                    sync.angular = bits3(Vec3::ZERO);
+                                }
+                                Err(error) => report(BodyInputError::Pose(error)),
                             }
-                            Err(error) => report(BodyInputError::Pose(error)),
                         }
                     }
-                }
-                Err(error) => {
-                    report(BodyInputError::Pose(error));
-                    sync.rejected.pose = Some(pose);
+                    Err(error) => {
+                        report(BodyInputError::Pose(error));
+                        sync.rejected.pose = Some(pose);
+                    }
                 }
             }
         }
@@ -142,29 +178,33 @@ pub(crate) fn sync_to_physics(
 
         match sync.motion {
             RigidBody::Dynamic => {
-                let bits = bits3(linear.0);
-                if bits != sync.linear && sync.rejected.linear != Some(bits) {
-                    match engine.set_linear_velocity(id, vec3_to_jolt(linear.0)) {
-                        Ok(()) => {
-                            sync.linear = bits;
-                            sync.rejected.linear = None;
-                        }
-                        Err(error) => {
-                            report(BodyInputError::LinearVelocity(error));
-                            sync.rejected.linear = Some(bits);
+                if let Some(linear) = &linear {
+                    let bits = bits3(linear.0);
+                    if bits != sync.linear && sync.rejected.linear != Some(bits) {
+                        match engine.set_linear_velocity(id, vec3_to_jolt(linear.0)) {
+                            Ok(()) => {
+                                sync.linear = bits;
+                                sync.rejected.linear = None;
+                            }
+                            Err(error) => {
+                                report(BodyInputError::LinearVelocity(error));
+                                sync.rejected.linear = Some(bits);
+                            }
                         }
                     }
                 }
-                let bits = bits3(angular.0);
-                if bits != sync.angular && sync.rejected.angular != Some(bits) {
-                    match engine.set_angular_velocity(id, vec3_to_jolt(angular.0)) {
-                        Ok(()) => {
-                            sync.angular = bits;
-                            sync.rejected.angular = None;
-                        }
-                        Err(error) => {
-                            report(BodyInputError::AngularVelocity(error));
-                            sync.rejected.angular = Some(bits);
+                if let Some(angular) = &angular {
+                    let bits = bits3(angular.0);
+                    if bits != sync.angular && sync.rejected.angular != Some(bits) {
+                        match engine.set_angular_velocity(id, vec3_to_jolt(angular.0)) {
+                            Ok(()) => {
+                                sync.angular = bits;
+                                sync.rejected.angular = None;
+                            }
+                            Err(error) => {
+                                report(BodyInputError::AngularVelocity(error));
+                                sync.rejected.angular = Some(bits);
+                            }
                         }
                     }
                 }
@@ -209,28 +249,40 @@ pub(crate) fn sync_to_physics(
                 }
             }
             // Always tried: whether a target is reachable depends on the body's current pose and
-            // the timestep, not on the target alone. Only the report is once per target. A failed
-            // move leaves the previous velocities in Jolt, so the body is stopped instead.
-            RigidBody::Kinematic => {
-                let position = translation_to_jolt(transform.translation);
-                let rotation = quat_to_jolt(transform.rotation);
-                match engine.move_kinematic(id, position, rotation, plan.dt) {
-                    Ok(()) => sync.rejected.kinematic = None,
-                    Err(error) => {
-                        if sync.rejected.kinematic != Some(pose) {
-                            report(BodyInputError::KinematicTarget(error));
-                        }
-                        sync.rejected.kinematic = Some(pose);
-                        match engine.stop(id) {
-                            Ok(()) => {
-                                linear.0 = Vec3::ZERO;
-                                angular.0 = Vec3::ZERO;
+            // the timestep, not on the target alone. Only the report is once per target: the
+            // memory is cleared by an accepted user target (one that differs from the bit cache),
+            // never by a move toward the plugin's own readback. A failed move leaves the previous
+            // velocities in Jolt, so the body is stopped instead.
+            RigidBody::Kinematic => match input {
+                Some((transform, pose, moved)) => {
+                    let position = translation_to_jolt(transform.translation);
+                    let rotation = quat_to_jolt(transform.rotation);
+                    match engine.move_kinematic(id, position, rotation, plan.dt) {
+                        Ok(()) => {
+                            if moved {
+                                sync.rejected.kinematic = None;
                             }
-                            Err(error) => report(BodyInputError::KinematicTarget(error)),
+                        }
+                        Err(error) => {
+                            if sync.rejected.kinematic != Some(pose) {
+                                report(BodyInputError::KinematicTarget(error));
+                            }
+                            sync.rejected.kinematic = Some(pose);
+                            match engine.stop(id) {
+                                Ok(()) => {
+                                    zero_velocities(linear.as_deref_mut(), angular.as_deref_mut());
+                                }
+                                Err(error) => report(BodyInputError::KinematicTarget(error)),
+                            }
                         }
                     }
                 }
-            }
+                // No `Transform`, no target: the body is held where it is.
+                None => match engine.stop(id) {
+                    Ok(()) => zero_velocities(linear.as_deref_mut(), angular.as_deref_mut()),
+                    Err(error) => report(BodyInputError::KinematicTarget(error)),
+                },
+            },
             // Velocities and loads of a static body make no native call.
             RigidBody::Static => {}
         }

@@ -250,7 +250,9 @@ pub struct BodyRemovalFailed {
     pub error: BodyError,
 }
 
-/// A user input to a live body was rejected. Written once per rejected value.
+/// A user input to a live body was rejected. Written once per rejected value, and for a removed
+/// `Transform`, [`LinearVelocity`](crate::LinearVelocity) or
+/// [`AngularVelocity`](crate::AngularVelocity) once per observed missing period.
 ///
 /// ```
 /// use bevy::ecs::message::Messages;
@@ -325,6 +327,67 @@ pub enum BodyInputError {
     Impulse(BodyError),
     /// A live `Transform.scale` other than `Vec3::ONE`; the body keeps its unscaled shape.
     UnsupportedScale(Vec3),
+    /// The `Transform` was removed from an entity whose body is live.
+    ///
+    /// Reported once, by the first [`PhysicsSystems::SyncToPhysics`](crate::PhysicsSystems::SyncToPhysics) that
+    /// sees it missing (on every fixed tick, also one that does not step), and again only after a
+    /// tick saw it present and it was removed again. A remove-and-insert that falls entirely
+    /// between two fixed ticks is never observed. Meanwhile the body keeps simulating, the pose
+    /// gets no input and no readback, a pending [`Teleport`](crate::Teleport) waits, and a
+    /// kinematic body is stopped where it is on every stepping tick. Insert a `Transform` again to
+    /// recover: it is an ordinary input, compared with the bits the plugin last wrote or accepted.
+    TransformRemoved,
+    /// The [`LinearVelocity`](crate::LinearVelocity) was removed from an entity whose body is live.
+    ///
+    /// Reported once, by the first [`PhysicsSystems::SyncToPhysics`](crate::PhysicsSystems::SyncToPhysics) that
+    /// sees it missing, and again only after a tick saw it present and it was removed again.
+    /// Meanwhile the body keeps simulating and its linear velocity gets no input and no readback.
+    /// Insert the component again to recover: it is an ordinary input, compared with the bits the
+    /// plugin last wrote or accepted.
+    ///
+    /// ```
+    /// use bevy::ecs::message::Messages;
+    /// use bevy::prelude::*;
+    /// use bevy::time::TimeUpdateStrategy;
+    /// use oxijolt_bevy::{
+    ///     BodyInputError, BodyInputRejected, Collider, JoltPlugin, JoltSettings, LinearVelocity,
+    ///     RigidBody,
+    /// };
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut app = App::new();
+    /// app.add_plugins(MinimalPlugins)
+    ///     .add_plugins(JoltPlugin::new(JoltSettings::default())?)
+    ///     .insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+    /// let ball = app
+    ///     .world_mut()
+    ///     .spawn((RigidBody::Dynamic, Collider::sphere(0.5)?))
+    ///     .id();
+    /// app.update(); // the first update only starts the clock
+    /// app.update(); // one fixed tick: the body is created
+    ///
+    /// app.world_mut().entity_mut(ball).remove::<LinearVelocity>();
+    /// app.update();
+    /// app.update(); // still missing: not reported again
+    ///
+    /// let messages = app.world().resource::<Messages<BodyInputRejected>>();
+    /// let mut cursor = messages.get_cursor();
+    /// let rejected: Vec<_> = cursor.read(messages).collect();
+    /// assert_eq!(rejected.len(), 1);
+    /// assert_eq!(rejected[0].error, BodyInputError::LinearVelocityRemoved);
+    /// # Ok(())
+    /// # }
+    /// ```
+    LinearVelocityRemoved,
+    /// The [`AngularVelocity`](crate::AngularVelocity) was removed from an entity whose body is
+    /// live.
+    ///
+    /// Reported once, by the first [`PhysicsSystems::SyncToPhysics`](crate::PhysicsSystems::SyncToPhysics) that
+    /// sees it missing, and again only after a tick saw it present and it was removed again.
+    /// Meanwhile the body keeps simulating and its angular velocity gets no input and no readback.
+    /// Insert the component again to recover: it is an ordinary input, compared with the bits the
+    /// plugin last wrote or accepted.
+    AngularVelocityRemoved,
 }
 
 impl fmt::Display for BodyInputError {
@@ -340,6 +403,9 @@ impl fmt::Display for BodyInputError {
             Self::UnsupportedScale(scale) => {
                 write!(f, "a body's Transform scale must stay ONE, got {scale}")
             }
+            Self::TransformRemoved => write!(f, "Transform removed from a live body"),
+            Self::LinearVelocityRemoved => write!(f, "LinearVelocity removed from a live body"),
+            Self::AngularVelocityRemoved => write!(f, "AngularVelocity removed from a live body"),
         }
     }
 }
@@ -354,7 +420,10 @@ impl Error for BodyInputError {
             | Self::Force(error)
             | Self::Torque(error)
             | Self::Impulse(error) => Some(error),
-            Self::UnsupportedScale(_) => None,
+            Self::UnsupportedScale(_)
+            | Self::TransformRemoved
+            | Self::LinearVelocityRemoved
+            | Self::AngularVelocityRemoved => None,
         }
     }
 }

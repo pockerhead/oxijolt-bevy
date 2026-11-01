@@ -66,14 +66,20 @@
 //!   [`PhysicsSystems::Prepare`], which removes it before creating new bodies.
 //! - On kinematic bodies [`LinearVelocity`] and [`AngularVelocity`] are outputs, also at creation:
 //!   the body is driven toward its `Transform` every stepping tick, and [`Teleport`] makes it jump
-//!   there instead. A target oxijolt rejects (one too far to reach in one step, say) is reported
-//!   once and stops the body where it is until a target is accepted.
+//!   there instead. A target oxijolt rejects (one too far to reach in one step, say) stops the body
+//!   where it is and is reported once per target, however many ticks an update runs; the plugin
+//!   keeps trying the move on every stepping tick. Writing the same rejected target again is not
+//!   reported again, until a different target of yours is accepted.
 //! - [`ExternalForce`] and [`ExternalTorque`] persist: they are applied once per executed step until
 //!   the user sets them to zero. [`ExternalImpulse`] and [`Teleport`] are consumed: the impulse is
 //!   applied in the next executed step and then zeroed, the marker is removed once its pose is written.
 //! - Within one tick a dynamic body receives its inputs in this order: teleport (a changed
 //!   `Transform`), velocities, force and torque, impulse. Only teleports run on a tick that does not
 //!   step ([`PhysicsPaused`] or a rejected timestep); the other inputs wait for a stepping tick.
+//! - Removing the `Transform`, [`LinearVelocity`] or [`AngularVelocity`] from an entity whose body
+//!   is live is reported once as a [`BodyInputRejected`] message. The body keeps simulating and
+//!   only that component gets no input and no readback, until it is inserted again. Absence is
+//!   seen at fixed ticks only: a removal undone before the next fixed tick is not observed.
 //!
 //! # Features
 //!
