@@ -154,8 +154,8 @@ Two pauses:
   `SyncFromPhysics`, `Events` and `Breakables` skip; `PhysicsStep` does not advance; persistent forces are not
   applied and queued impulses are kept (not consumed) until a step runs; interpolation is frozen. Removals and
   creations in a paused `Prepare` can queue native activation events (constraint removal wakes bodies,
-  oxijolt `constraint/world.rs` lines 648-649 [src][oj-cworld]; body removal wakes overlapping bodies,
-  `body/access.rs` lines 167-170 [src][oj-access14]). So a paused `Prepare` drains `take_events` into
+  oxijolt `constraint/world.rs` lines 648-649 [src][oj-cworld]; body removal wakes non-static bodies within the speculative
+  contact distance, `body/access.rs` lines 167-168 [src][oj-access]). So a paused `Prepare` drains `take_events` into
   maintenance facts stamped with the current `PhysicsStep`; they are published at the next `Events` run,
   flagged as maintenance facts, and the native queue stays bounded.
 
@@ -226,7 +226,7 @@ inputs only.
 **Alternatives.**
 - (a) Create in `on_add` (the game's domain-split wording): components and async shapes are missing.
 - (b) Remove natively in the hook: `UsedByConstraint` when the joint despawns later in the same flush
-  (oxijolt `body/access.rs` lines 176-181 and 230 [src][oj-access14]).
+  (oxijolt `body/access.rs` lines 178-183 and 231 [src][oj-access]).
 - (c) `RemovedComponents<BodyHandle>`: gives only the `Entity`; the `BodyId` is gone.
 - (d) Sort by `Entity` (the game's early draft): `Entity` allocation is not a function of the schedule.
 - (e) Native removal also in `Last` each frame: a despawn queued after `Prepare` (for example by a user system
@@ -812,7 +812,7 @@ marked 1.4.0:
 [oj-coupling]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/coupling.rs
 [oj-coupling14]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/coupling.rs
 [oj-body]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body.rs
-[oj-access14]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/access.rs
+[oj-access]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/access.rs
 [oj-handle]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/handle.rs
 [oj-control]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/control.rs
 [oj-poses]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/poses.rs
@@ -838,8 +838,8 @@ marked 1.4.0:
   [`constraint/linear.rs`][oj-linear], [`constraint/rotational.rs`][oj-rot], [`constraint/pulley.rs`][oj-pulley],
   [`constraint/coupling.rs`][oj-coupling] (1.4.0: [`constraint/coupling.rs`][oj-coupling14])
 - [`body.rs`][oj-body], [`body/handle.rs`][oj-handle], [`body/control.rs`][oj-control],
-  [`body/poses.rs`][oj-poses], [`body/structure.rs`][oj-structure], [`body/properties.rs`][oj-props]
-  (1.4.0: [`body/access.rs`][oj-access14])
+  [`body/poses.rs`][oj-poses], [`body/structure.rs`][oj-structure], [`body/properties.rs`][oj-props],
+  [`body/access.rs`][oj-access]
 - [`shape.rs`][oj-shape], [`shape/scaled.rs`][oj-scaled], [`shape/mutable.rs`][oj-mutable]
 - [`listener/mod.rs`][oj-listener], [`layers.rs`][oj-layers], [`world/settings.rs`][oj-settings],
   [`job_system.rs`][oj-jobs], [`glam_interop/conversions.rs`][oj-glam], [`constraint/solver.rs`][oj-solver],

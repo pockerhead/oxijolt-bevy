@@ -506,7 +506,7 @@ impl OwnershipReport {
 /// world has no [`JoltWorld`].
 ///
 /// Read-only in effect: it changes no component, record or native object. It takes `&mut World`
-/// because listing native bodies needs `&mut PhysicsWorld` in oxijolt 1.4 and because it builds a
+/// because listing native bodies needs `&mut PhysicsWorld` (oxijolt `body_ids`) and because it builds a
 /// query.
 ///
 /// ```
