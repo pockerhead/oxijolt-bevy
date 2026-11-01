@@ -166,6 +166,9 @@ jobs:
             bash ci/exact-test.sh "$name" --test law_gravity || exit 1
           done
 
+      - name: Plugin alone is ambiguity-free
+        run: bash ci/exact-test.sh plugin_alone_has_no_schedule_ambiguities --test plugin
+
       - name: Clippy (double-precision)
         run: cargo clippy --locked --all-targets --features double-precision -- -D warnings
 

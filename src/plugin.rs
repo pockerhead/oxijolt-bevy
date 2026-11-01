@@ -3,6 +3,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use bevy::app::{App, First, FixedPostUpdate, Plugin};
+use bevy::ecs::message::{message_update_system, signal_message_update_system};
 use bevy::ecs::schedule::IntoScheduleConfigs;
 use oxijolt::{PhysicsWorld, WorldSettings};
 
@@ -201,7 +202,13 @@ impl Plugin for JoltPlugin {
             .add_systems(
                 FixedPostUpdate,
                 (
-                    prepare.in_set(PhysicsSystems::Prepare),
+                    // `prepare` is exclusive, so it conflicts with bevy_time's
+                    // `signal_message_update_system`, which only sets the `MessageRegistry` flag
+                    // read by `First`'s message update in the next frame. `prepare` never touches
+                    // the registry, so neither order changes anything observable.
+                    prepare
+                        .in_set(PhysicsSystems::Prepare)
+                        .ambiguous_with(signal_message_update_system),
                     sync_to_physics.in_set(PhysicsSystems::SyncToPhysics),
                     step.in_set(PhysicsSystems::Step).run_if(tick_steps),
                     sync_from_physics
@@ -212,6 +219,12 @@ impl Plugin for JoltPlugin {
                         .run_if(step_executed),
                 ),
             )
-            .add_systems(First, reset_frame_counters);
+            // Bevy's exclusive `message_update_system` only updates the registered `Messages<T>`
+            // buffers; the frame counter lives in `JoltDiagnostics`, which it never touches. Bevy's
+            // own `time_system` is marked ambiguous with it for the same reason.
+            .add_systems(
+                First,
+                reset_frame_counters.ambiguous_with(message_update_system),
+            );
     }
 }

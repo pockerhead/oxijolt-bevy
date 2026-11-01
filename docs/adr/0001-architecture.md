@@ -81,6 +81,9 @@ PhysicsSystems::{Prepare, SyncToPhysics, Step, SyncFromPhysics, Events, Breakabl
 ```
 
 Users order against sets, never against plugin systems. The plugin runs no schedule of its own.
+The plugin alone is ambiguity-free: `MinimalPlugins` plus `JoltPlugin` builds every schedule with ambiguity
+detection at `Error`, and a conflict with a Bevy system whose order cannot change any result is marked
+`ambiguous_with` on that pair with the reason, never ignored per resource or per schedule.
 
 1. `Prepare`: (a) compute the removal closure (D4) and remove natively, couplings, then other constraints,
    then bodies; (b) create bodies, then non-coupling joints, then couplings; (c) apply ready compound rebuilds
