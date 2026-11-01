@@ -37,6 +37,26 @@ jobs:
       - name: Gate engine_is_bevy_free
         run: bash ci/exact-test.sh engine_is_bevy_free --test gate_engine_bevy_free
 
+      - name: Law 1 ordering
+        run: |
+          for name in permuted_body_arrival_gives_same_ids permuted_joint_arrival_gives_same_ids \
+            stable_sorts_before_spawn duplicate_stable_id_falls_back_to_spawn_seq \
+            index_reuse_is_caught_by_the_sequence_check couplings_are_created_after_their_references \
+            body_user_data_is_the_owner creation_failures_are_typed_and_commit_nothing \
+            foreign_world_ids_are_rejected; do
+            bash ci/exact-test.sh "engine::tests::ordering::$name" --lib || exit 1
+          done
+
+      - name: Law 2 removal closure
+        run: |
+          for name in every_permutation_of_a_removal_batch_gives_the_same_ids \
+            anchor_removal_takes_its_hinges_and_the_gear hinge_only_removal_under_a_gear \
+            hinge_only_removal_under_a_rack_and_pinion removal_error_keeps_the_record \
+            blocked_joint_removal_is_retried blocked_dependent_joint_stays_pending \
+            repeated_and_overlapping_requests_remove_once orphan_report_finds_untracked_and_missing_objects; do
+            bash ci/exact-test.sh "engine::tests::removal::$name" --lib || exit 1
+          done
+
       - name: Clippy (double-precision)
         run: cargo clippy --locked --all-targets --features double-precision -- -D warnings
 

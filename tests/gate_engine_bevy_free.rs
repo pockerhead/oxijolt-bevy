@@ -7,6 +7,8 @@
 //!   input. Comments, strings and doc text are not identifiers and are skipped.
 //! - `crate-root`: a `crate::…` path that leaves `crate::engine`.
 //! - `super-escape`: more leading `super`s than the module depth, which reaches the crate root.
+//! - `crate-alias`: `extern crate self as …`, which binds the crate root under another name and lets
+//!   a path leave the engine.
 //! - `include-macro` and `path-attr`: `include!`, `#[path = …]` and `path` inside `cfg_attr`, which
 //!   would load source the gate does not see.
 //! - `lib-macro-order`: a macro item or a `#[macro_use]` item in `src/lib.rs` before `mod engine;`,
@@ -17,7 +19,8 @@
 //!
 //! Limitation: this is source analysis, not macro expansion or name resolution. Paths inside macro
 //! input are checked only for Bevy identifiers. A dependency renamed in `Cargo.toml` or an external
-//! code-generating macro would need an extension of this gate.
+//! code-generating macro would need an extension of this gate. `extern crate self as …` in
+//! `src/lib.rs` or another file outside `src/engine/` is not checked.
 
 use std::fmt;
 use std::fs;
@@ -207,7 +210,8 @@ fn ident_text(ident: &proc_macro2::Ident) -> String {
     text.strip_prefix("r#").map(str::to_owned).unwrap_or(text)
 }
 
-/// Token rules: Bevy identifiers, `include!` and `path` attributes, at any nesting depth.
+/// Token rules: Bevy identifiers, `include!`, `path` attributes and `extern crate self`, at any
+/// nesting depth.
 fn check_tokens(label: &str, tokens: TokenStream, out: &mut Vec<Violation>) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (index, tree) in trees.iter().enumerate() {
@@ -218,6 +222,16 @@ fn check_tokens(label: &str, tokens: TokenStream, out: &mut Vec<Violation>) {
                     out.push(violation(label, ident.span(), "bevy-ident", text));
                 } else if text == "include" && is_punct(trees.get(index + 1), '!') {
                     out.push(violation(label, ident.span(), "include-macro", text));
+                } else if text == "extern"
+                    && is_ident(trees.get(index + 1), "crate")
+                    && is_ident(trees.get(index + 2), "self")
+                {
+                    out.push(violation(
+                        label,
+                        ident.span(),
+                        "crate-alias",
+                        "extern crate self".to_owned(),
+                    ));
                 }
             }
             TokenTree::Punct(punct) if punct.as_char() == '#' => {
@@ -245,6 +259,10 @@ fn check_tokens(label: &str, tokens: TokenStream, out: &mut Vec<Violation>) {
 
 fn is_punct(tree: Option<&TokenTree>, ch: char) -> bool {
     matches!(tree, Some(TokenTree::Punct(punct)) if punct.as_char() == ch)
+}
+
+fn is_ident(tree: Option<&TokenTree>, name: &str) -> bool {
+    matches!(tree, Some(TokenTree::Ident(ident)) if ident == name)
 }
 
 /// `path = …` as the attribute, or anywhere inside a `cfg_attr(…)`.
@@ -519,6 +537,32 @@ fn super_must_not_reach_the_crate_root() {
     assert!(check_source("use super::Engine;", 1).is_empty());
     assert!(check_source("mod tests { use super::*; }", 0).is_empty());
     assert!(check_source("mod tests { use super::super::Engine; }", 1).is_empty());
+    assert_eq!(check_source("use self::super::Foo;", 0), ["super-escape"]);
+    assert_eq!(
+        check_source("fn f() { self::super::super::g(); }", 1),
+        ["super-escape"]
+    );
+    assert!(check_source("use self::super::Engine;", 1).is_empty());
+}
+
+#[test]
+fn crate_self_alias_is_a_violation() {
+    assert_eq!(check_source("extern crate self as x;", 1), ["crate-alias"]);
+    assert_eq!(
+        check_source("mod m { extern crate self as y; }", 0),
+        ["crate-alias"]
+    );
+    assert_eq!(
+        check_source("macro_rules! m { () => { extern crate self as z; }; }", 1),
+        ["crate-alias"]
+    );
+    assert_eq!(
+        check_source("extern crate self as r#w;", 1),
+        ["crate-alias"]
+    );
+    assert!(check_source("extern crate oxijolt as o;", 1).is_empty());
+    assert!(check_source("extern crate std;", 1).is_empty());
+    assert!(check_source("// extern crate self as c\nstruct S;", 1).is_empty());
 }
 
 #[test]

@@ -1,0 +1,84 @@
+//! Queued creation requests.
+
+use std::sync::Arc;
+
+use oxijolt::{
+    BodySettings, GearConstraintSettings, HingeConstraintSettings, RackAndPinionConstraintSettings,
+    Shape, SliderConstraintSettings,
+};
+
+use super::order::{OrderKey, SpawnSeq};
+
+/// A body waiting for creation at the next prepare.
+///
+/// `spawn` is unique per engine. That is a precondition the caller's counter supplies; the engine
+/// does not check it (with equal `(key, spawn)` the stable sort keeps arrival order). The body's
+/// `user_data` is overwritten with `owner` at creation.
+#[derive(Debug)]
+pub(crate) struct BodyRequest {
+    /// The owner key the body is recorded under.
+    pub(crate) owner: u64,
+    /// The creation order key.
+    pub(crate) key: OrderKey,
+    /// The spawn sequence, the tie-break within equal keys.
+    pub(crate) spawn: SpawnSeq,
+    /// The collision shape.
+    pub(crate) shape: Arc<Shape>,
+    /// The native creation settings.
+    pub(crate) settings: BodySettings,
+}
+
+/// The kinds of joint the engine creates.
+///
+/// Reference fields are owner keys, resolved to native ids at prepare. The engine calls
+/// `.constraints(..)` itself and overwrites any references already in `settings`, so its
+/// reverse-reference table always equals what native got. This is a closed set on purpose: a generic
+/// settings path could create a coupling whose references the table never sees.
+#[derive(Clone, Debug)]
+pub(crate) enum JointDesc {
+    /// A hinge.
+    Hinge(HingeConstraintSettings),
+    /// A slider.
+    Slider(SliderConstraintSettings),
+    /// A gear coupling two hinges.
+    Gear {
+        /// The native settings, without references.
+        settings: GearConstraintSettings,
+        /// The owner keys of the two hinges.
+        hinges: [u64; 2],
+    },
+    /// A rack and pinion coupling a hinge and a slider.
+    RackAndPinion {
+        /// The native settings, without references.
+        settings: RackAndPinionConstraintSettings,
+        /// The owner key of the hinge.
+        hinge: u64,
+        /// The owner key of the slider.
+        slider: u64,
+    },
+}
+
+impl JointDesc {
+    /// Whether this joint references other joints (gear, rack and pinion), so it is created after
+    /// them and removed before them.
+    pub(crate) fn is_coupling(&self) -> bool {
+        matches!(self, Self::Gear { .. } | Self::RackAndPinion { .. })
+    }
+}
+
+/// A joint waiting for creation at the next prepare.
+///
+/// `spawn` is unique per engine, as for [`BodyRequest`]; the engine does not check it.
+#[derive(Clone, Debug)]
+pub(crate) struct JointRequest {
+    /// The owner key the joint is recorded under.
+    pub(crate) owner: u64,
+    /// The creation order key.
+    pub(crate) key: OrderKey,
+    /// The spawn sequence, the tie-break within equal keys.
+    pub(crate) spawn: SpawnSeq,
+    /// The owner keys of the two bodies, resolved to live bodies at prepare.
+    pub(crate) bodies: [u64; 2],
+    /// The joint kind and its settings.
+    pub(crate) desc: JointDesc,
+}

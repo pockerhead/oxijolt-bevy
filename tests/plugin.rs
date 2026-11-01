@@ -60,3 +60,14 @@ fn second_build_keeps_world_in_first_app() -> Result<(), JoltInitError> {
     assert!(!second.world().contains_resource::<JoltWorld>());
     Ok(())
 }
+
+#[test]
+#[should_panic(expected = "plugin was already added in application")]
+fn second_plugin_in_one_app_panics() {
+    let first = JoltPlugin::new(JoltSettings::default()).expect("default settings are valid");
+    let second = JoltPlugin::new(JoltSettings::default()).expect("default settings are valid");
+    App::new()
+        .add_plugins(MinimalPlugins)
+        .add_plugins(first)
+        .add_plugins(second);
+}

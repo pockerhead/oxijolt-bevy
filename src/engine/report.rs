@@ -1,0 +1,172 @@
+//! Typed outcomes of a prepare and of the ownership check.
+
+use oxijolt::{AnyConstraintId, BodyError, BodyId, ConstraintError, ConstraintType};
+
+use super::order::StableId;
+
+/// Several objects of one creation batch share a stable identity. They were created in `SpawnSeq`
+/// order, which is no promise across runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DuplicateStableId {
+    /// The shared identity.
+    pub(crate) stable: StableId,
+    /// The owner keys that use it, in `SpawnSeq` order.
+    pub(crate) owners: Vec<u64>,
+}
+
+/// Why a queued object was not created. Nothing is registered or created natively on any of them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CreationError {
+    /// Native body creation failed.
+    Body(BodyError),
+    /// Native constraint creation failed.
+    Joint(ConstraintError),
+    /// The owner key already has an object of this kind, live or still waiting for removal.
+    OwnerTaken,
+    /// The joint names a body owner that has no live body.
+    MissingBody {
+        /// The referenced body owner.
+        owner: u64,
+    },
+    /// The coupling names a joint owner that has no live joint.
+    MissingReference {
+        /// The referenced joint owner.
+        owner: u64,
+    },
+    /// The coupling names a joint of the wrong kind (a gear needs hinges, a rack and pinion a hinge
+    /// and a slider).
+    WrongReferenceKind {
+        /// The referenced joint owner.
+        owner: u64,
+        /// The kind that joint has.
+        kind: ConstraintType,
+    },
+}
+
+/// A queued object that was not created. The request is consumed: there is no automatic retry.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreationFailure {
+    /// The owner key of the request.
+    pub(crate) owner: u64,
+    /// Why it failed.
+    pub(crate) error: CreationError,
+}
+
+/// A native object the engine owns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NativeObject {
+    /// A rigid body.
+    Body(BodyId),
+    /// A constraint.
+    Joint(AnyConstraintId),
+}
+
+/// The native error of a failed removal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RemovalError {
+    /// `remove_body` failed.
+    Body(BodyError),
+    /// `remove_constraint` failed.
+    Joint(ConstraintError),
+}
+
+/// A native removal that failed. The ownership record is kept (waiting for removal) and the removal
+/// is retried at every later prepare, which reports it again while it keeps failing.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RemovalFailure {
+    /// The owner key of the object.
+    pub(crate) owner: u64,
+    /// The object that is still native.
+    pub(crate) object: NativeObject,
+    /// The native error.
+    pub(crate) error: RemovalError,
+}
+
+/// A joint removed because the removal closure pulled it in (a body it uses or a joint it
+/// references went), not because it was queued itself.
+///
+/// It is emitted only after the native removal succeeded. The ECS side turns it into the
+/// `JointOrphaned` message, `JointDisabled` and a cleared handle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct JointOrphaned {
+    /// The owner key of the joint.
+    pub(crate) owner: u64,
+    /// The removed native joint.
+    pub(crate) joint: AnyConstraintId,
+}
+
+/// Why a removal could not be queued: the id names no record of this engine (stale sequence,
+/// another world, never created, or already removed). A record already waiting for removal is
+/// accepted again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum QueueError {
+    /// No record has this body id.
+    UnknownBody(BodyId),
+    /// No record has this constraint id.
+    UnknownJoint(AnyConstraintId),
+}
+
+/// What one prepare did. Every list is in execution order, which is the documented order: joint
+/// removals (couplings, then other constraints, each ascending raw id), body removals (ascending raw
+/// id), body creations (ascending `(key, spawn)`), joint creations (non-couplings, then couplings,
+/// each ascending `(key, spawn)`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PrepareReport {
+    /// Joints removed natively, with their owners.
+    pub(crate) removed_joints: Vec<(u64, AnyConstraintId)>,
+    /// Bodies removed natively, with their owners.
+    pub(crate) removed_bodies: Vec<(u64, BodyId)>,
+    /// Removed joints that were not queued themselves.
+    pub(crate) orphaned_joints: Vec<JointOrphaned>,
+    /// Native removals that failed and stay queued.
+    pub(crate) removal_failures: Vec<RemovalFailure>,
+    /// Bodies created natively, with their owners.
+    pub(crate) created_bodies: Vec<(u64, BodyId)>,
+    /// Joints created natively, with their owners.
+    pub(crate) created_joints: Vec<(u64, AnyConstraintId)>,
+    /// Queued objects that were not created.
+    pub(crate) creation_failures: Vec<CreationFailure>,
+    /// Stable identities shared within the body batch.
+    pub(crate) duplicate_body_stable_ids: Vec<DuplicateStableId>,
+    /// Stable identities shared within the joint batch.
+    pub(crate) duplicate_joint_stable_ids: Vec<DuplicateStableId>,
+    /// Whether any record is still waiting for removal after this prepare.
+    pub(crate) pending_after: bool,
+}
+
+/// The ownership tables compared with the native world. Every list is ascending by raw id.
+///
+/// The orphan law reads this report. A removal blocked by a native object the engine does not own
+/// stays pending by design: the owned record stays intact, but the blocker shows up as untracked, so
+/// such a world is neither consistent nor settled; that is not a pass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct OrphanReport {
+    /// Native bodies with no record.
+    pub(crate) untracked_bodies: Vec<BodyId>,
+    /// Native constraints with no record.
+    pub(crate) untracked_joints: Vec<AnyConstraintId>,
+    /// Body records whose native body is gone.
+    pub(crate) missing_bodies: Vec<(u64, BodyId)>,
+    /// Joint records whose native constraint is gone.
+    pub(crate) missing_joints: Vec<(u64, AnyConstraintId)>,
+    /// Body records waiting for removal.
+    pub(crate) pending_bodies: Vec<(u64, BodyId)>,
+    /// Joint records waiting for removal.
+    pub(crate) pending_joints: Vec<(u64, AnyConstraintId)>,
+}
+
+impl OrphanReport {
+    /// Every native object has a record and every record has its native object.
+    pub(crate) fn is_consistent(&self) -> bool {
+        self.untracked_bodies.is_empty()
+            && self.untracked_joints.is_empty()
+            && self.missing_bodies.is_empty()
+            && self.missing_joints.is_empty()
+    }
+
+    /// Consistent, and no record is waiting for removal: the state right after a prepare whose
+    /// removals all succeeded.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.is_consistent() && self.pending_bodies.is_empty() && self.pending_joints.is_empty()
+    }
+}

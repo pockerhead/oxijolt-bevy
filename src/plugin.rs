@@ -43,6 +43,9 @@ impl JoltSettings {
 /// # }
 /// ```
 ///
+/// Add one `JoltPlugin` per `App`. Bevy treats plugins as unique by type ([`Plugin::is_unique`]), so
+/// adding a second `JoltPlugin` to the same app panics in `App::add_plugins`.
+///
 /// Building the plugin moves the world into the [`JoltWorld`] resource. A plugin value holds one world,
 /// so it can be built into one app only: if the same value is built again (by calling
 /// [`Plugin::build`] by hand), the second build logs an error and leaves that app unchanged; the world
