@@ -1,0 +1,158 @@
+//! Crate-private ownership state on entities and the hooks that keep it in step with the engine.
+
+use bevy::ecs::component::Component;
+use bevy::ecs::entity::Entity;
+use bevy::ecs::lifecycle::HookContext;
+use bevy::ecs::resource::Resource;
+use bevy::ecs::world::DeferredWorld;
+use bevy::log::error;
+use oxijolt::BodyId;
+
+use crate::components::RigidBody;
+use crate::engine::SpawnSeq;
+use crate::resource::JoltWorld;
+
+/// The native body an entity owns. Inserted only by `Prepare`, right after the native creation.
+///
+/// Removing it (directly, through `RigidBody` removal, or by despawn) queues the native removal for
+/// the next `Prepare` and hides the body at once.
+#[derive(Component, Debug)]
+#[component(on_remove = body_handle_removed, clone_behavior = Ignore)]
+pub(crate) struct BodyHandle(pub(crate) BodyId);
+
+/// The spawn sequence of an entity, assigned once by the first authoring hook that sees it.
+///
+/// Never cloned: two entities with one sequence would break the engine's unique-spawn precondition.
+#[derive(Component, Debug, Default)]
+#[component(clone_behavior = Ignore)]
+pub(crate) struct SpawnOrder(pub(crate) Option<SpawnSeq>);
+
+/// The creation inputs of a creation that failed or was rejected, so it is retried only after they
+/// change.
+#[derive(Component, Debug)]
+#[component(storage = "SparseSet", clone_behavior = Ignore)]
+pub(crate) struct CreationFailed(pub(crate) CreationSignature);
+
+/// The bits of every creation input of a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CreationSignature {
+    pub(crate) motion: RigidBody,
+    pub(crate) collider: [u32; 4],
+    pub(crate) translation: [u32; 3],
+    pub(crate) rotation: [u32; 4],
+    pub(crate) scale: [u32; 3],
+    pub(crate) linear: [u32; 3],
+    pub(crate) angular: [u32; 3],
+    pub(crate) stable: Option<u64>,
+    pub(crate) has_parent: bool,
+    pub(crate) has_order: bool,
+}
+
+/// The bit cache of one live body (ADR 0001, D10): the motion type it was created with and the
+/// exact component bits last accepted by Jolt or written by the plugin. A component whose bits
+/// differ from the cache is a user input.
+#[derive(Component, Debug)]
+#[component(clone_behavior = Ignore)]
+pub(crate) struct BodySync {
+    pub(crate) motion: RigidBody,
+    pub(crate) translation: [u32; 3],
+    pub(crate) rotation: [u32; 4],
+    pub(crate) scale: [u32; 3],
+    pub(crate) linear: [u32; 3],
+    pub(crate) angular: [u32; 3],
+    /// The last rejected bits of each input, so a rejection is reported once per value (and, except
+    /// for a kinematic target, tried once per value).
+    pub(crate) rejected: Rejections,
+}
+
+impl BodySync {
+    /// The cache of a body created from `signature`.
+    pub(crate) fn created(signature: &CreationSignature) -> Self {
+        Self {
+            motion: signature.motion,
+            translation: signature.translation,
+            rotation: signature.rotation,
+            scale: signature.scale,
+            linear: signature.linear,
+            angular: signature.angular,
+            rejected: Rejections::default(),
+        }
+    }
+}
+
+/// The bits of the last rejected value of each input to a live body; `None` after an accepted one.
+#[derive(Debug, Default)]
+pub(crate) struct Rejections {
+    pub(crate) pose: Option<([u32; 3], [u32; 4])>,
+    pub(crate) linear: Option<[u32; 3]>,
+    pub(crate) angular: Option<[u32; 3]>,
+    pub(crate) kinematic: Option<([u32; 3], [u32; 4])>,
+    pub(crate) force: Option<[u32; 3]>,
+    pub(crate) torque: Option<[u32; 3]>,
+    pub(crate) impulse: Option<[u32; 3]>,
+}
+
+/// The next spawn sequence to hand out.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct SpawnCounter(u64);
+
+/// Gives `entity` a spawn sequence if it has none yet. The first assignment wins: re-adding an
+/// authoring component keeps the sequence.
+///
+/// This is the hook point of every authoring component that creates a native object (`RigidBody`,
+/// `Collider`, and the joint components when they exist). Without the plugin's counter (the plugin
+/// was not added yet) nothing is assigned.
+pub(crate) fn assign_spawn_seq(world: &mut DeferredWorld, entity: Entity) {
+    if !matches!(world.get::<SpawnOrder>(entity), Some(SpawnOrder(None))) {
+        return;
+    }
+    let Some(mut counter) = world.get_resource_mut::<SpawnCounter>() else {
+        return;
+    };
+    let seq = SpawnSeq(counter.0);
+    counter.0 += 1;
+    if let Some(mut order) = world.get_mut::<SpawnOrder>(entity) {
+        order.0 = Some(seq);
+    }
+}
+
+/// `on_add` of the authoring components.
+pub(crate) fn assign_spawn_seq_hook(mut world: DeferredWorld, ctx: HookContext) {
+    assign_spawn_seq(&mut world, ctx.entity);
+}
+
+/// `on_remove` of `RigidBody`: the native body goes with it, and a later re-add is a fresh attempt.
+pub(crate) fn rigid_body_removed(mut world: DeferredWorld, ctx: HookContext) {
+    world
+        .commands()
+        .entity(ctx.entity)
+        .try_remove::<(BodyHandle, BodySync, CreationFailed)>();
+}
+
+/// `on_remove` of `Collider`: a later re-add is a fresh creation attempt.
+pub(crate) fn collider_removed(mut world: DeferredWorld, ctx: HookContext) {
+    world
+        .commands()
+        .entity(ctx.entity)
+        .try_remove::<CreationFailed>();
+}
+
+/// `on_remove` of `BodyHandle`: queues the native removal and hides the body at once. The handle is
+/// still readable here.
+fn body_handle_removed(mut world: DeferredWorld, ctx: HookContext) {
+    let Some(id) = world.get::<BodyHandle>(ctx.entity).map(|handle| handle.0) else {
+        return;
+    };
+    match world.get_resource_mut::<JoltWorld>() {
+        Some(mut jolt) => {
+            if let Err(err) = jolt.engine_mut().queue_body_removal(id) {
+                // A handle exists only for a body the engine recorded.
+                error!("body {id:?} of {} has no record: {err:?}", ctx.entity);
+            }
+        }
+        None => error!(
+            "body {id:?} of {} cannot be removed: the JoltWorld resource is gone",
+            ctx.entity
+        ),
+    }
+}

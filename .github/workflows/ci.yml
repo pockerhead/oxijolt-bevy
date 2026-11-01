@@ -53,8 +53,73 @@ jobs:
             anchor_removal_takes_its_hinges_and_the_gear hinge_only_removal_under_a_gear \
             hinge_only_removal_under_a_rack_and_pinion removal_error_keeps_the_record \
             blocked_joint_removal_is_retried blocked_dependent_joint_stays_pending \
-            repeated_and_overlapping_requests_remove_once orphan_report_finds_untracked_and_missing_objects; do
+            repeated_and_overlapping_requests_remove_once orphan_report_finds_untracked_and_missing_objects \
+            second_hinge_only_removal_under_a_gear slider_only_removal_under_a_rack_and_pinion; do
             bash ci/exact-test.sh "engine::tests::removal::$name" --lib || exit 1
+          done
+
+      - name: Gate crate alias outside the engine
+        run: |
+          for name in crate_self_alias_outside_the_engine_is_a_violation; do
+            bash ci/exact-test.sh "$name" --test gate_engine_bevy_free || exit 1
+          done
+
+      - name: M3 engine and systems
+        run: |
+          for name in engine::step::tests::check_step_matches_native_validation \
+            engine::step::tests::deactivated_names_the_sleeper \
+            engine::step::tests::maintenance_drain_takes_events_outside_a_step \
+            engine::world::tests::statics_optimize_the_broad_phase_once_per_prepare \
+            systems::tests::removal_failure_is_reported_once_per_change \
+            systems::tests::static_changes_optimize_the_broad_phase_once_per_prepare \
+            systems::tests::paused_prepare_drains_events_into_maintenance_facts \
+            systems::tests::invalid_timestep_prepare_drains_events_into_maintenance_facts \
+            systems::tests::incomplete_step_reaches_diagnostics \
+            systems::tests::ownership_report_keeps_every_native_list; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+
+      - name: Law 3 no orphans
+        run: |
+          for name in body_is_created_once_both_components_are_present \
+            create_withdrawn_before_first_prepare_never_reaches_jolt \
+            creation_failure_is_typed_and_retried_only_after_an_input_change \
+            creation_order_ignores_entity_allocation despawn_after_physics_is_hidden_until_the_next_prepare \
+            despawn_while_virtual_paused_stays_pending_and_hidden physics_paused_prepare_removes_and_creates \
+            remove_and_readd_rigid_body_in_one_update_creates_a_new_body \
+            removing_rigid_body_removes_the_body_and_readd_creates_a_new_one \
+            seeded_sequences_keep_the_no_orphans_law stale_and_foreign_ids_map_to_none \
+            unsupported_scale_and_child_bodies_are_rejected_until_corrected \
+            zero_tick_updates_keep_pending_hidden; do
+            bash ci/exact-test.sh "$name" --test law_no_orphans || exit 1
+          done
+
+      - name: Law 5 time and sync
+        run: |
+          for name in dynamic_transform_write_teleports_and_wakes \
+            failed_teleport_keeps_its_marker_and_reports_once final_sleep_pose_equals_native_pose \
+            impulse_consumed_once_in_a_multi_tick_update impulse_kept_across_both_pauses_and_consumed_once \
+            inputs_are_written_in_ascending_raw_id_order_after_index_reuse \
+            invalid_substeps_are_a_typed_init_error invalid_timestep_keeps_inputs_and_recovers \
+            kinematic_creation_velocity_does_not_move_the_body \
+            kinematic_target_versus_teleport live_scale_change_is_reported_once \
+            persistent_force_applies_once_per_executed_step persistent_torque_applies_once_per_executed_step \
+            physics_paused_runs_prepare_and_teleports_only physics_step_counts_only_executed_steps \
+            rejected_kinematic_target_moves_once_a_teleport_brings_it_close \
+            rejected_kinematic_target_moves_once_the_timestep_allows_it \
+            rejected_kinematic_target_stops_a_moving_body \
+            rejected_velocity_is_reported_once_and_not_retried same_bits_teleport_is_applied_and_consumed \
+            static_transform_write_moves_without_waking_neighbours unchanged_sleeping_body_is_not_woken \
+            user_velocity_writes_reach_jolt virtual_pause_runs_no_physics zero_one_and_many_ticks_step_exactly; do
+            bash ci/exact-test.sh "$name" --test law_time_and_sync || exit 1
+          done
+
+      - name: Law 6 gravity
+        run: |
+          for name in configured_gravity_is_jolts default_gravity_free_fall_follows_jolt_integration \
+            free_fall_matches_a_bare_world_bit_for_bit free_fall_then_sleep_with_no_plugin_force \
+            zero_gravity_body_stays_put; do
+            bash ci/exact-test.sh "$name" --test law_gravity || exit 1
           done
 
       - name: Clippy (double-precision)

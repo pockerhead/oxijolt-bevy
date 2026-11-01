@@ -35,6 +35,10 @@ pub(crate) struct BodyRequest {
 /// reverse-reference table always equals what native got. This is a closed set on purpose: a generic
 /// settings path could create a coupling whose references the table never sees.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "joint components arrive with M8")
+)]
 pub(crate) enum JointDesc {
     /// A hinge.
     Hinge(HingeConstraintSettings),

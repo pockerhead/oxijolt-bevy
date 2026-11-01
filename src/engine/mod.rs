@@ -4,19 +4,21 @@
 //! without an `App` and could move into its own crate unchanged. The boundary is checked by
 //! `tests/gate_engine_bevy_free.rs`.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the ECS side calls the engine from M3 on")
-)]
-
 mod closure;
 mod order;
 mod prepare;
 mod report;
 mod request;
+mod step;
+mod sync;
 mod table;
 #[cfg(test)]
 mod tests;
 mod world;
 
+pub(crate) use order::{OrderKey, SpawnSeq, StableId};
+pub(crate) use report::{CreationError, NativeObject, RemovalError};
+pub(crate) use request::BodyRequest;
+#[cfg(test)]
+pub(crate) use request::{JointDesc, JointRequest};
 pub(crate) use world::Engine;

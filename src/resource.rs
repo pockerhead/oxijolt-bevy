@@ -19,6 +19,10 @@ use crate::engine::Engine;
 ///
 /// Native state can briefly differ from the ECS: a native query may still see an object whose owning
 /// entity was removed earlier in the same frame, until the plugin removes the native object.
+///
+/// A despawned body, or one whose entity lost its `RigidBody`, stays native until the next executed
+/// [`PhysicsSystems::Prepare`](crate::PhysicsSystems::Prepare) and is visible only through this
+/// read-only hatch: [`JoltEntities`](crate::JoltEntities) already maps it to `None`.
 #[derive(Resource, Debug)]
 pub struct JoltWorld {
     engine: Engine,
@@ -27,6 +31,16 @@ pub struct JoltWorld {
 impl JoltWorld {
     pub(crate) fn new(engine: Engine) -> Self {
         Self { engine }
+    }
+
+    /// The engine that owns the world.
+    pub(crate) fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// Mutable access to the engine, for the plugin's own systems and hooks.
+    pub(crate) fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
     }
 }
 

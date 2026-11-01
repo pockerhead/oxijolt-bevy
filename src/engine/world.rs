@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use oxijolt::{AnyConstraintId, BodyId, PhysicsWorld};
+use oxijolt::{AnyConstraintId, BodyId, EventSettings, PhysicsWorld};
 
 use super::request::{BodyRequest, JointRequest};
-use super::table::{BodyTable, ConstraintTable};
+use super::step::StepFacts;
+use super::table::{BodyTable, ConstraintTable, SlotState};
 
 /// Holds the one `PhysicsWorld` of an app. Every native object the plugin creates goes through it.
 ///
@@ -29,11 +30,21 @@ pub(crate) struct Engine {
     /// Every joint waiting for native removal, requested or pulled in by the removal closure. A
     /// failed one stays here and is retried at every prepare.
     pub(super) joint_removals: BTreeSet<AnyConstraintId>,
+    /// Whether a static body was created, removed or moved since the last broad-phase optimization.
+    pub(super) statics_dirty: bool,
+    /// The bodies the last step put to sleep (`Deactivated`), ascending by raw id.
+    pub(super) deactivated: Vec<BodyId>,
+    /// The events taken from the world, one batch per step or maintenance drain, oldest first.
+    pub(super) facts: Vec<StepFacts>,
+    /// How many times prepare optimized the broad phase.
+    pub(super) broad_phase_optimizations: u64,
 }
 
 impl Engine {
-    /// Takes ownership of an already created world.
-    pub(crate) fn new(world: PhysicsWorld) -> Self {
+    /// Takes ownership of an already created world and turns on activation events.
+    pub(crate) fn new(mut world: PhysicsWorld) -> Self {
+        // Sleep sync needs the `Deactivated` events of each step (ADR 0001, D11).
+        world.set_event_settings(EventSettings::default().body_activation(true));
         Self {
             world,
             bodies: BodyTable::default(),
@@ -42,7 +53,19 @@ impl Engine {
             joint_queue: Vec::new(),
             body_removals: BTreeSet::new(),
             joint_removals: BTreeSet::new(),
+            statics_dirty: false,
+            deactivated: Vec::new(),
+            facts: Vec::new(),
+            broad_phase_optimizations: 0,
         }
+    }
+
+    /// Every body record as `(owner, id, live)`, in index order; `live` is false while the body
+    /// waits for removal.
+    pub(crate) fn body_records(&self) -> impl Iterator<Item = (u64, BodyId, bool)> {
+        self.bodies
+            .iter()
+            .map(|slot| (slot.owner, slot.id, slot.state == SlotState::Live))
     }
 
     /// Shared access to the owned world.
@@ -60,9 +83,14 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use oxijolt::{PhysicsWorld, Vec3, WorldError, WorldSettings};
+    use std::error::Error;
+    use std::sync::Arc;
+
+    use oxijolt::{BodySettings, PhysicsWorld, Shape, Vec3, WorldError, WorldSettings};
 
     use super::Engine;
+    use crate::engine::order::{OrderKey, SpawnSeq};
+    use crate::engine::request::BodyRequest;
 
     #[test]
     fn engine_owns_the_configured_world() -> Result<(), WorldError> {
@@ -75,6 +103,45 @@ mod tests {
         assert_eq!(actual.y.to_bits(), gravity.y.to_bits());
         assert_eq!(actual.z.to_bits(), gravity.z.to_bits());
         assert_eq!(engine.world().body_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn statics_optimize_the_broad_phase_once_per_prepare() -> Result<(), Box<dyn Error>> {
+        let mut engine = Engine::new(PhysicsWorld::new(WorldSettings::default())?);
+        let shape = Arc::new(Shape::new_sphere(0.5)?);
+        let queue = |engine: &mut Engine, owner: u64, settings: BodySettings| {
+            engine.queue_body(BodyRequest {
+                owner,
+                key: OrderKey::new(None, SpawnSeq(owner)),
+                spawn: SpawnSeq(owner),
+                shape: Arc::clone(&shape),
+                settings,
+            });
+        };
+
+        for owner in 1..=3 {
+            queue(&mut engine, owner, BodySettings::new_static());
+        }
+        engine.prepare();
+        assert_eq!(engine.broad_phase_optimizations(), 1);
+
+        queue(&mut engine, 4, BodySettings::new_dynamic());
+        engine.prepare();
+        assert_eq!(engine.broad_phase_optimizations(), 1);
+
+        let dynamic = engine.body_of(4).ok_or("dynamic body missing")?;
+        assert_eq!(engine.queue_body_removal(dynamic), Ok(()));
+        engine.prepare();
+        assert_eq!(engine.broad_phase_optimizations(), 1);
+
+        let first = engine.body_of(1).ok_or("static body missing")?;
+        assert_eq!(engine.queue_body_removal(first), Ok(()));
+        engine.prepare();
+        assert_eq!(engine.broad_phase_optimizations(), 2);
+
+        engine.prepare();
+        assert_eq!(engine.broad_phase_optimizations(), 2);
         Ok(())
     }
 }

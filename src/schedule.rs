@@ -1,0 +1,128 @@
+//! The physics system sets, the step counter, the pause switch and the per-tick plan.
+
+use bevy::ecs::resource::Resource;
+use bevy::ecs::schedule::SystemSet;
+use bevy::ecs::system::Res;
+
+/// The phases of one physics tick, chained in this order in `FixedPostUpdate`.
+///
+/// Order your own systems against these sets, never against the plugin's systems:
+/// - `Prepare`: native removals (of despawned bodies and removed `RigidBody`s), then native
+///   creations, then one broad-phase optimization if static bodies changed. The only place native
+///   objects are created or removed.
+/// - `SyncToPhysics`: user inputs written to Jolt.
+/// - `Step`: one native step of `Time<Fixed>::timestep()` in
+///   [`JoltSettings::substeps`](crate::JoltSettings::substeps) collision steps; the step report goes
+///   to [`JoltDiagnostics`](crate::JoltDiagnostics).
+/// - `SyncFromPhysics`: `Transform`, [`LinearVelocity`](crate::LinearVelocity) and
+///   [`AngularVelocity`](crate::AngularVelocity) of every awake body and of every body the step put
+///   to sleep, in `BodyId` order.
+/// - `Events`: the ordering point for physics messages; order after it to react within the tick.
+/// - `Breakables`: the ordering point for the breakable-joint pass.
+///
+/// Gameplay in `FixedUpdate` reads the last tick's results and writes this tick's inputs.
+///
+/// ```
+/// use bevy::prelude::*;
+/// use oxijolt_bevy::PhysicsSystems;
+///
+/// fn react_to_physics() {}
+///
+/// let mut app = App::new();
+/// app.add_systems(FixedPostUpdate, react_to_physics.after(PhysicsSystems::Events));
+/// ```
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PhysicsSystems {
+    /// Native removals, then creations, then the broad-phase optimization.
+    Prepare,
+    /// User inputs to Jolt.
+    SyncToPhysics,
+    /// The native step.
+    Step,
+    /// Native state back to the components.
+    SyncFromPhysics,
+    /// The ordering point for physics messages.
+    Events,
+    /// The ordering point for the breakable-joint pass.
+    Breakables,
+}
+
+/// How many native steps have run. It increments only when a step actually runs: not on a paused
+/// tick ([`PhysicsPaused`] or a paused `Time<Virtual>`), not on a tick whose timestep was rejected.
+///
+/// ```
+/// use bevy::prelude::*;
+/// use oxijolt_bevy::{JoltPlugin, JoltSettings, PhysicsStep};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut app = App::new();
+/// app.add_plugins(MinimalPlugins)
+///     .add_plugins(JoltPlugin::new(JoltSettings::default())?);
+/// app.update();
+/// assert_eq!(app.world().resource::<PhysicsStep>().get(), 0);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhysicsStep(pub(crate) u64);
+
+impl PhysicsStep {
+    /// The number of executed native steps since the plugin was built.
+    pub fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Pauses the simulation while the fixed clock keeps running.
+///
+/// While `PhysicsPaused(true)`: `Prepare` still runs (despawned bodies are removed natively, new ones
+/// created) and pose writes still reach Jolt; the step, the output sync, the events and the
+/// breakable pass skip; [`PhysicsStep`] does not advance; persistent forces are not applied and
+/// queued impulses are kept until a step runs. A paused `Time<Virtual>` instead runs no fixed tick
+/// at all, so nothing physics runs. The plugin initialises it to `false` and keeps a value inserted
+/// before it.
+///
+/// ```
+/// use bevy::prelude::*;
+/// use oxijolt_bevy::PhysicsPaused;
+///
+/// fn toggle(mut paused: ResMut<PhysicsPaused>) {
+///     paused.0 = !paused.0;
+/// }
+/// # use bevy::ecs::system::RunSystemOnce;
+/// # let mut world = World::new();
+/// # world.insert_resource(PhysicsPaused(false));
+/// # world.run_system_once(toggle).unwrap();
+/// # assert!(world.resource::<PhysicsPaused>().0);
+/// ```
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhysicsPaused(pub bool);
+
+/// The collision steps per physics step, from the plugin's settings.
+#[derive(Resource, Debug)]
+pub(crate) struct StepConfig {
+    pub(crate) substeps: u32,
+}
+
+/// What the current tick does, decided by `Prepare`.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct TickPlan {
+    /// The tick steps: not paused, and the timestep and substeps are valid.
+    pub(crate) steps: bool,
+    /// The native step of this tick ran.
+    pub(crate) executed: bool,
+    /// The timestep in seconds.
+    pub(crate) dt: f32,
+    /// The collision steps.
+    pub(crate) substeps: u32,
+}
+
+/// Run condition: this tick steps.
+pub(crate) fn tick_steps(plan: Res<TickPlan>) -> bool {
+    plan.steps
+}
+
+/// Run condition: this tick's native step ran.
+pub(crate) fn step_executed(plan: Res<TickPlan>) -> bool {
+    plan.executed
+}

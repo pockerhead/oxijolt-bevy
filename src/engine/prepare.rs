@@ -3,7 +3,8 @@
 use std::mem;
 
 use oxijolt::{
-    AnyConstraintId, BodyId, ConstraintId, ConstraintKind, HingeConstraint, SliderConstraint,
+    AnyConstraintId, BodyId, ConstraintId, ConstraintKind, HingeConstraint, MotionType,
+    SliderConstraint,
 };
 
 use super::closure::removal_closure;
@@ -23,6 +24,10 @@ impl Engine {
     }
 
     /// Queues a joint for creation at the next prepare. No native call.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "joint components arrive with M8")
+    )]
     pub(crate) fn queue_joint(&mut self, request: JointRequest) {
         self.joint_queue.push(request);
     }
@@ -47,6 +52,10 @@ impl Engine {
     /// # Errors
     ///
     /// [`QueueError::UnknownJoint`] when `id` names no record of this engine.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "joint components arrive with M8")
+    )]
     pub(crate) fn queue_joint_removal(&mut self, id: AnyConstraintId) -> Result<(), QueueError> {
         let slot = self
             .joints
@@ -69,11 +78,19 @@ impl Engine {
     }
 
     /// The owner of a live joint. Pending, stale and foreign ids give `None`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "joint components arrive with M8")
+    )]
     pub(crate) fn owner_of_joint(&self, id: AnyConstraintId) -> Option<u64> {
         self.joints.owner_of(id)
     }
 
     /// The live joint of an owner.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "joint components arrive with M8")
+    )]
     pub(crate) fn joint_of(&self, owner: u64) -> Option<AnyConstraintId> {
         self.joints.joint_of(owner)
     }
@@ -84,7 +101,8 @@ impl Engine {
     /// (couplings, other constraints, bodies), each ascending by raw id. A failed removal keeps its
     /// record waiting for removal and stays queued for the next prepare. Creation sorts each batch
     /// by `(key, spawn)` and creates bodies, then non-coupling joints, then couplings. Failed
-    /// creations are consumed, not retried.
+    /// creations are consumed, not retried. When a static body was created, removed or moved since
+    /// the last optimization, the broad phase is optimized once at the end.
     pub(crate) fn prepare(&mut self) -> PrepareReport {
         let mut report = PrepareReport::default();
 
@@ -142,7 +160,18 @@ impl Engine {
                 .joints
                 .iter()
                 .any(|slot| slot.state == SlotState::PendingRemoval);
+
+        if mem::take(&mut self.statics_dirty) {
+            self.world.optimize_broad_phase();
+            self.broad_phase_optimizations += 1;
+        }
         report
+    }
+
+    /// How many times prepare optimized the broad phase.
+    #[cfg(test)]
+    pub(crate) fn broad_phase_optimizations(&self) -> u64 {
+        self.broad_phase_optimizations
     }
 
     /// Compares the ownership records with the native world. Every list is ascending by raw id.
@@ -213,12 +242,14 @@ impl Engine {
 
     /// Removes one body of the removal plan natively and, on success, its record.
     fn remove_body(&mut self, id: BodyId, report: &mut PrepareReport) {
-        let Some(owner) = self.bodies.get(id).map(|slot| slot.owner) else {
+        let Some((owner, is_static)) = self.bodies.get(id).map(|slot| (slot.owner, slot.is_static))
+        else {
             return;
         };
         match self.world.remove_body(id) {
             Ok(()) => {
                 self.bodies.remove(id);
+                self.statics_dirty |= is_static;
                 self.body_removals.remove(&id);
                 report.removed_bodies.push((owner, id));
             }
@@ -243,7 +274,13 @@ impl Engine {
         let settings = request.settings.user_data(owner);
         match self.world.create_body(&request.shape, &settings) {
             Ok(id) => {
-                self.bodies.insert(id, owner, request.key);
+                // `body` cannot fail for an id `create_body` just returned.
+                let is_static = self
+                    .world
+                    .body(id)
+                    .is_ok_and(|body| body.motion_type() == MotionType::Static);
+                self.bodies.insert(id, owner, request.key, is_static);
+                self.statics_dirty |= is_static;
                 report.created_bodies.push((owner, id));
             }
             Err(error) => report.creation_failures.push(CreationFailure {

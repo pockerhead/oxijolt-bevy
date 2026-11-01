@@ -18,6 +18,10 @@ pub enum JoltInitError {
     /// [`WorldError::InvalidLayers`]; a failed Jolt initialisation or allocation gives the other
     /// variants.
     World(WorldError),
+    /// [`JoltSettings::substeps`](crate::JoltSettings::substeps) is outside
+    /// `1..=`[`PhysicsWorld::MAX_COLLISION_STEPS`](oxijolt::PhysicsWorld::MAX_COLLISION_STEPS)
+    /// (4); the payload is the rejected value.
+    InvalidSubsteps(u32),
 }
 
 impl From<WorldError> for JoltInitError {
@@ -30,6 +34,11 @@ impl fmt::Display for JoltInitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::World(error) => write!(f, "could not create the physics world: {error}"),
+            Self::InvalidSubsteps(substeps) => write!(
+                f,
+                "collision substeps must be in 1..={}, got {substeps}",
+                oxijolt::PhysicsWorld::MAX_COLLISION_STEPS
+            ),
         }
     }
 }
@@ -38,6 +47,7 @@ impl Error for JoltInitError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::World(error) => Some(error),
+            Self::InvalidSubsteps(_) => None,
         }
     }
 }

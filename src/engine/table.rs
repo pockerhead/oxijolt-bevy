@@ -29,9 +29,15 @@ pub(crate) struct BodySlot {
     /// The owner key.
     pub(crate) owner: u64,
     /// The key the body was created with.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the engine's own ordering tests")
+    )]
     pub(crate) key: OrderKey,
     /// Live or waiting for removal.
     pub(crate) state: SlotState,
+    /// Whether the body was created static.
+    pub(crate) is_static: bool,
 }
 
 /// Owned bodies, densely indexed by `BodyId::index()`, plus the reverse map by owner key.
@@ -43,7 +49,7 @@ pub(crate) struct BodyTable {
 
 impl BodyTable {
     /// Records a newly created live body.
-    pub(crate) fn insert(&mut self, id: BodyId, owner: u64, key: OrderKey) {
+    pub(crate) fn insert(&mut self, id: BodyId, owner: u64, key: OrderKey, is_static: bool) {
         let index = id.index() as usize;
         if self.slots.len() <= index {
             self.slots.resize_with(index + 1, || None);
@@ -57,6 +63,7 @@ impl BodyTable {
             owner,
             key,
             state: SlotState::Live,
+            is_static,
         });
         self.by_owner.insert(owner, id);
     }
@@ -110,6 +117,12 @@ impl BodyTable {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &BodySlot> {
         self.slots.iter().flatten()
     }
+
+    /// The live records, in index order. Not `BodyId::to_raw()` order: a reused index carries a
+    /// higher sequence number. Callers that need raw order must sort.
+    pub(crate) fn live(&self) -> impl Iterator<Item = &BodySlot> {
+        self.iter().filter(|slot| slot.state == SlotState::Live)
+    }
 }
 
 /// The record of one owned native constraint.
@@ -120,6 +133,10 @@ pub(crate) struct ConstraintSlot {
     /// The owner key.
     pub(crate) owner: u64,
     /// The key the joint was created with.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the engine's own ordering tests")
+    )]
     pub(crate) key: OrderKey,
     /// Live or waiting for removal.
     pub(crate) state: SlotState,

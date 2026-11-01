@@ -1,0 +1,273 @@
+//! `Prepare`: the tick decision, native removals and creations, and the handles they give.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bevy::ecs::entity::Entity;
+use bevy::ecs::error::Result;
+use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::query::{Has, QueryState, Without};
+use bevy::ecs::world::World;
+use bevy::log::{error, warn};
+use bevy::math::Vec3;
+use bevy::time::{Fixed, Time};
+use bevy::transform::components::Transform;
+use oxijolt::BodySettings;
+
+use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
+use crate::convert::{quat_to_jolt, translation_to_jolt, vec3_to_jolt};
+use crate::diagnostics::{
+    BodyCreationError, BodyCreationFailed, BodyRemovalFailed, BodyRemovalFailure, JoltDiagnostics,
+};
+use crate::engine::{BodyRequest, CreationError, Engine, NativeObject, OrderKey, RemovalError};
+use crate::ownership::{BodyHandle, BodySync, CreationFailed, CreationSignature, SpawnOrder};
+use crate::resource::JoltWorld;
+use crate::schedule::{PhysicsPaused, PhysicsStep, StepConfig, TickPlan};
+
+/// Entities with authoring components and no native body yet.
+pub(crate) type Candidates = QueryState<
+    (
+        Entity,
+        &'static RigidBody,
+        &'static Collider,
+        &'static Transform,
+        &'static LinearVelocity,
+        &'static AngularVelocity,
+        &'static SpawnOrder,
+        Option<&'static StableId>,
+        Has<ChildOf>,
+        Option<&'static CreationFailed>,
+    ),
+    Without<BodyHandle>,
+>;
+
+/// One body creation the ECS side asks for, or a rejection found before any native call.
+enum Attempt {
+    Request(BodyRequest),
+    Rejected(BodyCreationError),
+}
+
+/// Decides the tick, removes and creates native bodies, attaches handles and reports failures.
+///
+/// Exclusive, so nothing runs between a native creation and its handle insert: at an update
+/// boundary no live record lacks its handle. Expected failures are reported, never returned.
+pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result {
+    let paused = world.resource::<PhysicsPaused>().0;
+    let dt = world
+        .get_resource::<Time<Fixed>>()
+        .map_or(0.0, |time| time.timestep().as_secs_f32());
+    let substeps = world.resource::<StepConfig>().substeps;
+    let physics_step = world.resource::<PhysicsStep>().get();
+    let check = Engine::check_step(dt, substeps);
+    let steps = !paused && check.is_ok();
+    *world.resource_mut::<TickPlan>() = TickPlan {
+        steps,
+        executed: false,
+        dt,
+        substeps,
+    };
+    world.resource_mut::<JoltDiagnostics>().step_error = check.err();
+
+    // Iteration order does not matter: the engine sorts by `(OrderKey, SpawnSeq)`, never by entity.
+    let mut owners: BTreeMap<u64, (Entity, CreationSignature)> = BTreeMap::new();
+    let mut requests = Vec::new();
+    let mut rejections = Vec::new();
+    for (entity, motion, collider, transform, linear, angular, order, stable, has_parent, failed) in
+        candidates.iter(world)
+    {
+        let signature = CreationSignature {
+            motion: *motion,
+            collider: collider.desc_bits(),
+            translation: transform.translation.to_array().map(f32::to_bits),
+            rotation: transform.rotation.to_array().map(f32::to_bits),
+            scale: transform.scale.to_array().map(f32::to_bits),
+            linear: linear.0.to_array().map(f32::to_bits),
+            angular: angular.0.to_array().map(f32::to_bits),
+            stable: stable.map(|id| id.0),
+            has_parent,
+            has_order: order.0.is_some(),
+        };
+        if failed.is_some_and(|failed| failed.0 == signature) {
+            continue;
+        }
+        match attempt(
+            entity, *motion, collider, transform, linear, angular, order, stable, has_parent,
+        ) {
+            Attempt::Request(request) => {
+                owners.insert(request.owner, (entity, signature));
+                requests.push(request);
+            }
+            Attempt::Rejected(error) => rejections.push((entity, signature, error)),
+        }
+    }
+
+    let report = {
+        let mut jolt = world.resource_mut::<JoltWorld>();
+        let engine = jolt.engine_mut();
+        for request in requests {
+            engine.queue_body(request);
+        }
+        let report = engine.prepare();
+        if !steps {
+            engine.drain_maintenance(physics_step);
+        }
+        report
+    };
+
+    for &(owner, id) in &report.created_bodies {
+        let Some(&(entity, signature)) = owners.get(&owner) else {
+            continue;
+        };
+        match world.get_entity_mut(entity) {
+            Ok(mut entity) => {
+                entity
+                    .insert((BodyHandle(id), BodySync::created(&signature)))
+                    .remove::<CreationFailed>();
+            }
+            Err(_) => {
+                // Unreachable: the entity was alive at the start of this exclusive system.
+                error!("body {id:?} was created for a dead entity {entity}; removing it");
+                if let Err(err) = world
+                    .resource_mut::<JoltWorld>()
+                    .engine_mut()
+                    .queue_body_removal(id)
+                {
+                    error!("body {id:?} has no record: {err:?}");
+                }
+            }
+        }
+    }
+
+    let mut creation_failed = Vec::new();
+    for failure in &report.creation_failures {
+        let Some(&(entity, signature)) = owners.get(&failure.owner) else {
+            continue;
+        };
+        match failure.error {
+            CreationError::Body(error) => {
+                rejections.push((entity, signature, BodyCreationError::Native(error)));
+            }
+            // No native call happened: the owner's previous body still waits for removal (that
+            // failure is reported on its own). Retried at the next `Prepare`.
+            CreationError::OwnerTaken => {}
+            // Joint-only outcomes; a body request cannot produce them.
+            CreationError::Joint(_)
+            | CreationError::MissingBody { .. }
+            | CreationError::MissingReference { .. }
+            | CreationError::WrongReferenceKind { .. } => {
+                error!("unexpected creation outcome for body of {entity}: {failure:?}");
+            }
+        }
+    }
+    for (entity, signature, error) in rejections {
+        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
+            entity_mut.insert(CreationFailed(signature));
+        }
+        warn!("body of {entity} was not created: {error}");
+        creation_failed.push(BodyCreationFailed { entity, error });
+    }
+
+    let failures: Vec<BodyRemovalFailure> = report
+        .removal_failures
+        .iter()
+        .filter_map(|failure| match (failure.object, failure.error) {
+            (NativeObject::Body(body), RemovalError::Body(error)) => Some(BodyRemovalFailure {
+                entity: Entity::try_from_bits(failure.owner)?,
+                body,
+                error,
+            }),
+            // No joint is owned before joint components exist.
+            _ => None,
+        })
+        .collect();
+    let duplicates: Vec<(StableId, Vec<Entity>)> = report
+        .duplicate_body_stable_ids
+        .iter()
+        .map(|duplicate| {
+            let entities = duplicate
+                .owners
+                .iter()
+                .filter_map(|&owner| Entity::try_from_bits(owner))
+                .collect();
+            (StableId(duplicate.stable.0), entities)
+        })
+        .collect();
+
+    let removal_failed = {
+        let mut diagnostics = world.resource_mut::<JoltDiagnostics>();
+        let new: Vec<BodyRemovalFailed> = failures
+            .iter()
+            .filter(|failure| !diagnostics.body_removal_failures.contains(failure))
+            .map(|failure| BodyRemovalFailed {
+                entity: failure.entity,
+                body: failure.body,
+                error: failure.error,
+            })
+            .collect();
+        diagnostics.body_removal_failures = failures;
+        if !duplicates.is_empty() {
+            warn!("bodies share a StableId in one creation batch: {duplicates:?}");
+        }
+        diagnostics.duplicate_stable_ids = duplicates;
+        diagnostics.prepares += 1;
+        new
+    };
+    for message in removal_failed {
+        warn!(
+            "native removal of body {:?} of {} fails: {}",
+            message.body, message.entity, message.error
+        );
+        world.write_message(message);
+    }
+    for message in creation_failed {
+        world.write_message(message);
+    }
+    Ok(())
+}
+
+/// The creation request for one candidate, or why it cannot be created.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per query item of the candidate"
+)]
+fn attempt(
+    entity: Entity,
+    motion: RigidBody,
+    collider: &Collider,
+    transform: &Transform,
+    linear: &LinearVelocity,
+    angular: &AngularVelocity,
+    order: &SpawnOrder,
+    stable: Option<&StableId>,
+    has_parent: bool,
+) -> Attempt {
+    let Some(seq) = order.0 else {
+        return Attempt::Rejected(BodyCreationError::MissingSpawnOrder);
+    };
+    if has_parent {
+        return Attempt::Rejected(BodyCreationError::NotRoot);
+    }
+    if transform.scale != Vec3::ONE {
+        return Attempt::Rejected(BodyCreationError::UnsupportedScale(transform.scale));
+    }
+    let settings = match motion {
+        RigidBody::Static => BodySettings::new_static(),
+        RigidBody::Dynamic => BodySettings::new_dynamic(),
+        RigidBody::Kinematic => BodySettings::new_kinematic(),
+    }
+    .position(translation_to_jolt(transform.translation))
+    .rotation(quat_to_jolt(transform.rotation));
+    let settings = match motion {
+        RigidBody::Static => settings,
+        RigidBody::Dynamic | RigidBody::Kinematic => settings
+            .linear_velocity(vec3_to_jolt(linear.0))
+            .angular_velocity(vec3_to_jolt(angular.0)),
+    };
+    Attempt::Request(BodyRequest {
+        owner: entity.to_bits(),
+        key: OrderKey::new(stable.map(|&id| id.into()), seq),
+        spawn: seq,
+        shape: Arc::clone(collider.shape()),
+        settings,
+    })
+}

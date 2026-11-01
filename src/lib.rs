@@ -24,6 +24,57 @@
 //! The physics frame is Bevy's: Y-up, right-handed, meters and seconds. Gravity is Jolt's own, set
 //! through [`JoltSettings`].
 //!
+//! An entity with a [`RigidBody`] and a [`Collider`] becomes a Jolt body at the next fixed tick and
+//! then moves under Jolt's simulation in `FixedPostUpdate` (see [`PhysicsSystems`]):
+//!
+//! ```
+//! use bevy::prelude::*;
+//! use bevy::time::TimeUpdateStrategy;
+//! use oxijolt_bevy::{Collider, JoltPlugin, JoltSettings, RigidBody};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut app = App::new();
+//! app.add_plugins(MinimalPlugins)
+//!     .add_plugins(JoltPlugin::new(JoltSettings::default())?)
+//!     .insert_resource(TimeUpdateStrategy::FixedTimesteps(4));
+//! let ball = app
+//!     .world_mut()
+//!     .spawn((
+//!         RigidBody::Dynamic,
+//!         Collider::sphere(0.5)?,
+//!         Transform::from_xyz(0.0, 5.0, 0.0),
+//!     ))
+//!     .id();
+//! app.update(); // the first update only starts the clock
+//! app.update(); // four fixed ticks
+//!
+//! let y = app.world().get::<Transform>(ball).ok_or("no Transform")?.translation.y;
+//! assert!(y < 5.0);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Bodies
+//!
+//! - A body is a root entity (no `ChildOf`) whose `Transform.scale` is exactly `Vec3::ONE`. Anything
+//!   else is reported as a [`BodyCreationFailed`] message and gets no native body.
+//! - [`RigidBody`], [`Collider`], the `Transform` and the initial [`LinearVelocity`] and
+//!   [`AngularVelocity`] are read once, when the body is created. Later changes to `RigidBody` or
+//!   `Collider` are not applied; remove `RigidBody` and add it again for a new body.
+//! - A despawned entity, or one that lost its `RigidBody`, stops mapping in [`JoltEntities`] at once.
+//!   Its native body stays in the [`JoltWorld`] until the next executed
+//!   [`PhysicsSystems::Prepare`], which removes it before creating new bodies.
+//! - On kinematic bodies [`LinearVelocity`] and [`AngularVelocity`] are outputs, also at creation:
+//!   the body is driven toward its `Transform` every stepping tick, and [`Teleport`] makes it jump
+//!   there instead. A target oxijolt rejects (one too far to reach in one step, say) is reported
+//!   once and stops the body where it is until a target is accepted.
+//! - [`ExternalForce`] and [`ExternalTorque`] persist: they are applied once per executed step until
+//!   the user sets them to zero. [`ExternalImpulse`] and [`Teleport`] are consumed: the impulse is
+//!   applied in the next executed step and then zeroed, the marker is removed once its pose is written.
+//! - Within one tick a dynamic body receives its inputs in this order: teleport (a changed
+//!   `Transform`), velocities, force and torque, impulse. Only teleports run on a tick that does not
+//!   step ([`PhysicsPaused`] or a rejected timestep); the other inputs wait for a stepping tick.
+//!
 //! # Features
 //!
 //! Each feature forwards the oxijolt feature of the same name:
@@ -38,17 +89,37 @@
 
 mod engine;
 
+mod components;
 mod convert;
+mod diagnostics;
+mod entities;
 mod error;
+mod ownership;
 mod plugin;
 mod resource;
+mod schedule;
+mod systems;
 
+/// The components bodies are authored and controlled with.
+pub use components::{
+    AngularVelocity, Collider, ExternalForce, ExternalImpulse, ExternalTorque, LinearVelocity,
+    RigidBody, StableId, Teleport,
+};
+/// Diagnostics, failure messages and the ownership check.
+pub use diagnostics::{
+    BodyCreationError, BodyCreationFailed, BodyInputError, BodyInputRejected, BodyRemovalFailed,
+    BodyRemovalFailure, JoltDiagnostics, OwnershipReport, ownership_report,
+};
+/// The map between native bodies and entities.
+pub use entities::JoltEntities;
 /// Why the plugin could not be created.
 pub use error::JoltInitError;
 /// The plugin and its settings.
 pub use plugin::{JoltPlugin, JoltSettings};
 /// Read-only access to the physics world.
 pub use resource::JoltWorld;
+/// The physics sets, the step counter and the pause switch.
+pub use schedule::{PhysicsPaused, PhysicsStep, PhysicsSystems};
 
 /// The oxijolt crate this plugin links, at exactly the version the plugin was built against, for
 /// features the plugin does not wrap.

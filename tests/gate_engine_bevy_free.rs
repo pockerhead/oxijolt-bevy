@@ -7,8 +7,8 @@
 //!   input. Comments, strings and doc text are not identifiers and are skipped.
 //! - `crate-root`: a `crate::…` path that leaves `crate::engine`.
 //! - `super-escape`: more leading `super`s than the module depth, which reaches the crate root.
-//! - `crate-alias`: `extern crate self as …`, which binds the crate root under another name and lets
-//!   a path leave the engine.
+//! - `crate-alias`: `extern crate self as …` in any file under `src/`, not only the engine, which
+//!   binds the crate root under another name and lets a path leave the engine.
 //! - `include-macro` and `path-attr`: `include!`, `#[path = …]` and `path` inside `cfg_attr`, which
 //!   would load source the gate does not see.
 //! - `lib-macro-order`: a macro item or a `#[macro_use]` item in `src/lib.rs` before `mod engine;`,
@@ -19,8 +19,8 @@
 //!
 //! Limitation: this is source analysis, not macro expansion or name resolution. Paths inside macro
 //! input are checked only for Bevy identifiers. A dependency renamed in `Cargo.toml` or an external
-//! code-generating macro would need an extension of this gate. `extern crate self as …` in
-//! `src/lib.rs` or another file outside `src/engine/` is not checked.
+//! code-generating macro would need an extension of this gate. A renaming `extern crate bevy as …`
+//! outside the engine is not checked.
 
 use std::fmt;
 use std::fs;
@@ -108,6 +108,24 @@ fn check_tree(root: &Path, lib_rs: &Path) -> Result<Vec<Violation>, Broken> {
     }
     if items == 0 {
         return Err(Broken::NoDeclarations);
+    }
+
+    // `extern crate self as …` anywhere in the crate binds the root under a name the engine could use.
+    let src = lib_rs
+        .parent()
+        .ok_or_else(|| Broken::LibWithoutEngine(lib_rs.to_path_buf()))?;
+    let mut outside = Vec::new();
+    collect_rs_files(src, &mut outside)?;
+    outside.retain(|path| !path.starts_with(root));
+    outside.sort();
+    for path in &outside {
+        let relative = path.strip_prefix(src).unwrap_or(path);
+        let label = format!("src/{}", slash_path(relative));
+        let tokens: TokenStream = read(path)?.parse().map_err(|error| Broken::Unparsable {
+            path: path.clone(),
+            error: format!("{error:?}"),
+        })?;
+        check_crate_alias(&label, tokens, &mut violations);
     }
 
     let lib_source = read(lib_rs)?;
@@ -222,10 +240,7 @@ fn check_tokens(label: &str, tokens: TokenStream, out: &mut Vec<Violation>) {
                     out.push(violation(label, ident.span(), "bevy-ident", text));
                 } else if text == "include" && is_punct(trees.get(index + 1), '!') {
                     out.push(violation(label, ident.span(), "include-macro", text));
-                } else if text == "extern"
-                    && is_ident(trees.get(index + 1), "crate")
-                    && is_ident(trees.get(index + 2), "self")
-                {
+                } else if is_extern_crate_self(&trees, index) {
                     out.push(violation(
                         label,
                         ident.span(),
@@ -252,6 +267,32 @@ fn check_tokens(label: &str, tokens: TokenStream, out: &mut Vec<Violation>) {
                 }
             }
             TokenTree::Group(group) => check_tokens(label, group.stream(), out),
+            _ => {}
+        }
+    }
+}
+
+/// `extern crate self` starting at `trees[index]`.
+fn is_extern_crate_self(trees: &[TokenTree], index: usize) -> bool {
+    is_ident(trees.get(index), "extern")
+        && is_ident(trees.get(index + 1), "crate")
+        && is_ident(trees.get(index + 2), "self")
+}
+
+/// `crate-alias` only, at any nesting depth: the rule that also applies outside the engine.
+fn check_crate_alias(label: &str, tokens: TokenStream, out: &mut Vec<Violation>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Ident(ident) if is_extern_crate_self(&trees, index) => {
+                out.push(violation(
+                    label,
+                    ident.span(),
+                    "crate-alias",
+                    "extern crate self".to_owned(),
+                ));
+            }
+            TokenTree::Group(group) => check_crate_alias(label, group.stream(), out),
             _ => {}
         }
     }
@@ -592,6 +633,16 @@ fn module_depth_follows_the_file_layout() {
 
 /// A fresh fixture tree: `engine/` with the given files and a `lib.rs` with the given source.
 fn fixture_tree(name: &str, files: &[(&str, &str)], lib: &str) -> (PathBuf, PathBuf) {
+    fixture_tree_with(name, files, lib, &[])
+}
+
+/// As [`fixture_tree`], plus `extra` files written next to `lib.rs`, outside `engine/`.
+fn fixture_tree_with(
+    name: &str,
+    files: &[(&str, &str)],
+    lib: &str,
+    extra: &[(&str, &str)],
+) -> (PathBuf, PathBuf) {
     let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("gate_engine_bevy_free")
         .join(name);
@@ -607,9 +658,53 @@ fn fixture_tree(name: &str, files: &[(&str, &str)], lib: &str) -> (PathBuf, Path
         }
         fs::write(path, source).expect("fixture file can be written");
     }
+    for (file, source) in extra {
+        let path = base.join(file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("fixture subdirectory can be created");
+        }
+        fs::write(path, source).expect("fixture file can be written");
+    }
     let lib_rs = base.join("lib.rs");
     fs::write(&lib_rs, lib).expect("fixture lib.rs can be written");
     (engine, lib_rs)
+}
+
+#[test]
+fn crate_self_alias_outside_the_engine_is_a_violation() {
+    let files = [("mod.rs", "pub(crate) struct Engine;\n")];
+
+    let (engine, lib) = fixture_tree(
+        "alias_in_lib",
+        &files,
+        "extern crate self as x;\nmod engine;\n",
+    );
+    let violations = check_tree(&engine, &lib).expect("fixture tree is judged");
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert_eq!(violations[0].rule, "crate-alias");
+    assert_eq!(violations[0].file, "src/lib.rs");
+
+    let (engine, lib) = fixture_tree_with(
+        "alias_in_nested_module",
+        &files,
+        "mod engine;\nmod other;\n",
+        &[("other/mod.rs", "mod m { extern crate self as y; }\n")],
+    );
+    let violations = check_tree(&engine, &lib).expect("fixture tree is judged");
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert_eq!(violations[0].rule, "crate-alias");
+    assert_eq!(violations[0].file, "src/other/mod.rs");
+
+    let (engine, lib) = fixture_tree_with(
+        "bevy_outside_the_engine",
+        &files,
+        "mod engine;\nmod other;\n",
+        &[(
+            "other.rs",
+            "use bevy::prelude::*;\nextern crate std as s;\n// extern crate self as z;\nconst T: &str = \"extern crate self as w\";\n",
+        )],
+    );
+    assert_eq!(check_tree(&engine, &lib), Ok(vec![]));
 }
 
 #[test]

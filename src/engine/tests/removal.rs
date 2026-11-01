@@ -156,18 +156,27 @@ fn anchor_removal_takes_its_hinges_and_the_gear() -> TestResult {
     Ok(())
 }
 
-/// Removes only hinge A-B under the coupling of the scene.
-fn hinge_only_removal(rack_and_pinion: bool) -> TestResult {
+/// Removes only one reference of the scene's coupling: A-B (the first), or A-C (the second) when
+/// `second`. The coupling goes first, then the reference; the other reference stays.
+fn reference_only_removal(rack_and_pinion: bool, second: bool) -> TestResult {
     let mut engine = engine()?;
     let s = scene(&mut engine, rack_and_pinion)?;
-    assert_eq!(engine.queue_joint_removal(s.ab), Ok(()));
+    let (removed_owner, removed_id, kept_owner, kept_id) = if second {
+        (AC, s.ac, AB, s.ab)
+    } else {
+        (AB, s.ab, AC, s.ac)
+    };
+    assert_eq!(engine.queue_joint_removal(removed_id), Ok(()));
 
     let report = engine.prepare();
     assert_eq!(report.removal_failures, []);
-    assert_eq!(report.removed_joints, [(COUPLING, s.coupling), (AB, s.ab)]);
+    assert_eq!(
+        report.removed_joints,
+        [(COUPLING, s.coupling), (removed_owner, removed_id)]
+    );
     assert_eq!(report.removed_bodies, []);
     assert_eq!(report.orphaned_joints, [orphan(COUPLING, s.coupling)]);
-    assert_eq!(engine.owner_of_joint(s.ac), Some(AC));
+    assert_eq!(engine.owner_of_joint(kept_id), Some(kept_owner));
     assert_eq!(engine.owner_of_joint(s.ad), Some(AD));
     for (owner, id) in [(A, s.a), (B, s.b), (C, s.c), (D, s.d)] {
         assert_eq!(engine.owner_of_body(id), Some(owner));
@@ -179,12 +188,22 @@ fn hinge_only_removal(rack_and_pinion: bool) -> TestResult {
 
 #[test]
 fn hinge_only_removal_under_a_gear() -> TestResult {
-    hinge_only_removal(false)
+    reference_only_removal(false, false)
 }
 
 #[test]
 fn hinge_only_removal_under_a_rack_and_pinion() -> TestResult {
-    hinge_only_removal(true)
+    reference_only_removal(true, false)
+}
+
+#[test]
+fn second_hinge_only_removal_under_a_gear() -> TestResult {
+    reference_only_removal(false, true)
+}
+
+#[test]
+fn slider_only_removal_under_a_rack_and_pinion() -> TestResult {
+    reference_only_removal(true, true)
 }
 
 #[test]

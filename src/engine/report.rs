@@ -103,6 +103,10 @@ pub(crate) enum QueueError {
     /// No record has this body id.
     UnknownBody(BodyId),
     /// No record has this constraint id.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "joint components arrive with M8")
+    )]
     UnknownJoint(AnyConstraintId),
 }
 
@@ -157,6 +161,13 @@ pub(crate) struct OrphanReport {
 
 impl OrphanReport {
     /// Every native object has a record and every record has its native object.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the engine's own tests; the ECS side builds its own verdict"
+        )
+    )]
     pub(crate) fn is_consistent(&self) -> bool {
         self.untracked_bodies.is_empty()
             && self.untracked_joints.is_empty()
@@ -166,6 +177,13 @@ impl OrphanReport {
 
     /// Consistent, and no record is waiting for removal: the state right after a prepare whose
     /// removals all succeeded.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the engine's own tests; the ECS side builds its own verdict"
+        )
+    )]
     pub(crate) fn is_settled(&self) -> bool {
         self.is_consistent() && self.pending_bodies.is_empty() && self.pending_joints.is_empty()
     }
