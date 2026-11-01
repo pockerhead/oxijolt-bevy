@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push: {}
+  pull_request: {}
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check:
+    name: fmt, clippy, test (rustc 1.97.1)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+
+      - name: Toolchain is 1.97.1
+        run: rustc --version | tee /dev/stderr | grep -q '^rustc 1\.97\.1 '
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Feature forwarding
+        run: cargo metadata --format-version 1 --no-deps --locked | python3 ci/check-features.py
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Gate engine_is_bevy_free
+        run: bash ci/exact-test.sh engine_is_bevy_free --test gate_engine_bevy_free
+
+      - name: Clippy (double-precision)
+        run: cargo clippy --locked --all-targets --features double-precision -- -D warnings
+
+      - name: Test (double-precision)
+        run: cargo test --locked --features double-precision
+
+      - name: Law real_is_f64_with_double_precision
+        run: bash ci/exact-test.sh convert::tests::real_is_f64_with_double_precision --lib --features double-precision
+
+      - name: Test (double-precision enabled only on oxijolt)
+        run: cargo test --locked --lib --features oxijolt/double-precision

@@ -1,0 +1,62 @@
+//! Plugin construction and the world resource, composed the way users compose them.
+
+use std::error::Error;
+
+use bevy::prelude::*;
+use oxijolt::{PhysicsWorld, WorldError, WorldSettings};
+use oxijolt_bevy::{JoltInitError, JoltPlugin, JoltSettings, JoltWorld};
+
+/// Exactly representable and finite, so the world accepts it unchanged.
+const GRAVITY: oxijolt::Vec3 = oxijolt::Vec3::new(0.5, -7.25, 0.125);
+
+#[test]
+fn minimal_app_exposes_configured_world() -> Result<(), Box<dyn Error>> {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(JoltPlugin::new(JoltSettings::new(
+            WorldSettings::default().gravity(GRAVITY),
+        ))?);
+    for _ in 0..3 {
+        app.update();
+    }
+
+    let world: &PhysicsWorld = app.world().resource::<JoltWorld>();
+    let gravity = world.gravity();
+    assert_eq!(gravity.x.to_bits(), GRAVITY.x.to_bits());
+    assert_eq!(gravity.y.to_bits(), GRAVITY.y.to_bits());
+    assert_eq!(gravity.z.to_bits(), GRAVITY.z.to_bits());
+    assert_eq!(world.body_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn invalid_settings_give_typed_error() {
+    let result = JoltPlugin::new(JoltSettings::new(WorldSettings::default().max_bodies(0)));
+    let Err(error) = result else {
+        panic!("max_bodies(0) was accepted");
+    };
+    let JoltInitError::World(WorldError::InvalidValue(message)) = error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert!(message.contains("max_bodies"), "message: {message}");
+
+    let source = error.source().expect("JoltInitError::World has a source");
+    let inner = source
+        .downcast_ref::<WorldError>()
+        .expect("the source is the WorldError");
+    assert_eq!(*inner, WorldError::InvalidValue(message));
+}
+
+#[test]
+fn second_build_keeps_world_in_first_app() -> Result<(), JoltInitError> {
+    let plugin = JoltPlugin::new(JoltSettings::default())?;
+
+    let mut first = App::new();
+    plugin.build(&mut first);
+    let mut second = App::new();
+    plugin.build(&mut second);
+
+    assert!(first.world().contains_resource::<JoltWorld>());
+    assert!(!second.world().contains_resource::<JoltWorld>());
+    Ok(())
+}
