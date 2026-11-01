@@ -454,6 +454,34 @@ fn simultaneous_removals_are_reported_once_each_in_field_order() {
     );
 }
 
+#[test]
+fn removed_angular_velocity_rearms_after_reinsertion() {
+    let (mut app, ball, _) = dynamic_ball(());
+    app.world_mut().entity_mut(ball).remove::<AngularVelocity>();
+    update(&mut app, 7, 7);
+    app.world_mut()
+        .entity_mut(ball)
+        .insert(AngularVelocity(Vec3::ZERO));
+    update(&mut app, 1, 1);
+    app.world_mut().entity_mut(ball).remove::<AngularVelocity>();
+    update(&mut app, 7, 7);
+    assert_removals(&app, ball, BodyInputError::AngularVelocityRemoved, 2);
+}
+
+#[test]
+fn removed_transform_rearms_after_reinsertion() {
+    let (mut app, ball, _) = dynamic_ball(());
+    app.world_mut().entity_mut(ball).remove::<Transform>();
+    update(&mut app, 7, 7);
+    app.world_mut()
+        .entity_mut(ball)
+        .insert(Transform::from_xyz(1.0, 0.0, 0.0));
+    update(&mut app, 1, 1);
+    app.world_mut().entity_mut(ball).remove::<Transform>();
+    update(&mut app, 7, 7);
+    assert_removals(&app, ball, BodyInputError::TransformRemoved, 2);
+}
+
 /// How a removal test makes its tick not step.
 #[derive(Clone, Copy, Debug)]
 enum NoStep {

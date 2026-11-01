@@ -16,10 +16,8 @@ cross-platform-deterministic = ["oxijolt/cross-platform-deterministic"]
 debug-renderer = ["oxijolt/debug-renderer"]
 
 [dependencies]
-oxijolt = { version = "1.4", default-features = false, features = ["mint"] }
+oxijolt = { version = "1.5", default-features = false, features = ["glam033"] }
 bevy = { version = "0.20.1", default-features = false, features = ["std", "bevy_log"] }
-bevy_math = { version = "0.20.1", default-features = false, features = ["mint"] }
-mint = { version = "0.5", default-features = false }
 
 [dev-dependencies]
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["multi_threaded"] }

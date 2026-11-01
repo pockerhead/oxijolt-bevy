@@ -43,8 +43,8 @@ def main() -> int:
             errors.append(
                 f"oxijolt uses_default_features: expected False, found {dependency['uses_default_features']}"
             )
-        if dependency["features"] != ["mint"]:
-            errors.append(f"oxijolt features: expected ['mint'], found {dependency['features']}")
+        if dependency["features"] != ["glam033"]:
+            errors.append(f"oxijolt features: expected ['glam033'], found {dependency['features']}")
 
     for error in errors:
         print(error)

@@ -1,4 +1,4 @@
-//! Conversions between Bevy's math types and oxijolt's, through mint.
+//! Conversions between Bevy's math types and oxijolt's, through oxijolt's `glam033` `From` impls.
 //!
 //! Every field conversion copies the fields: no axis remap, no normalization and no narrowing, so a
 //! value converted there and back keeps its bits. Both frames are Y-up and right-handed.
@@ -69,26 +69,22 @@ pub(crate) type RealVec3 = <Real as RealScalar>::BevyVec3;
 
 /// A Bevy direction, velocity or offset as an oxijolt `Vec3`.
 pub(crate) fn vec3_to_jolt(value: Vec3) -> oxijolt::Vec3 {
-    let mint: mint::Vector3<f32> = value.into();
-    mint.into()
+    value.into()
 }
 
 /// An oxijolt `Vec3` as a Bevy `Vec3`.
 pub(crate) fn vec3_from_jolt(value: oxijolt::Vec3) -> Vec3 {
-    let mint: mint::Vector3<f32> = value.into();
-    mint.into()
+    value.into()
 }
 
 /// A Bevy world position as an oxijolt `RVec3`.
 pub(crate) fn rvec3_to_jolt(value: RealVec3) -> oxijolt::RVec3 {
-    let mint: mint::Vector3<Real> = value.into();
-    mint.into()
+    value.into()
 }
 
 /// An oxijolt `RVec3` as a Bevy world position.
 pub(crate) fn rvec3_from_jolt(value: oxijolt::RVec3) -> RealVec3 {
-    let mint: mint::Vector3<Real> = value.into();
-    mint.into()
+    value.into()
 }
 
 /// A `Transform` translation as an oxijolt world position (widened with `double-precision`).
@@ -104,14 +100,12 @@ pub(crate) fn translation_from_jolt(value: oxijolt::RVec3) -> Vec3 {
 
 /// A Bevy rotation as an oxijolt `Quat`.
 pub(crate) fn quat_to_jolt(value: Quat) -> oxijolt::Quat {
-    let mint: mint::Quaternion<f32> = value.into();
-    mint.into()
+    value.into()
 }
 
 /// An oxijolt `Quat` as a Bevy rotation.
 pub(crate) fn quat_from_jolt(value: oxijolt::Quat) -> Quat {
-    let mint: mint::Quaternion<f32> = value.into();
-    mint.into()
+    value.into()
 }
 
 #[cfg(test)]
@@ -197,11 +191,6 @@ mod tests {
     #[test]
     fn quat_fields_and_round_trip() {
         let value = Quat::from_xyzw(1.0, 2.0, 3.0, 4.0);
-        let mint: mint::Quaternion<f32> = quat_to_jolt(value).into();
-        assert_eq!(mint.v.x.to_bits(), value.x.to_bits());
-        assert_eq!(mint.v.y.to_bits(), value.y.to_bits());
-        assert_eq!(mint.v.z.to_bits(), value.z.to_bits());
-        assert_eq!(mint.s.to_bits(), value.w.to_bits());
         check_quat(value);
         check_quat(Quat::from_xyzw(0.0, 0.0, 0.0, 1.0));
     }

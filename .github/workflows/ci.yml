@@ -130,6 +130,7 @@ jobs:
             removed_transform_is_reported_once_and_the_body_keeps_simulating \
             kinematic_without_transform_stops_where_it_is \
             simultaneous_removals_are_reported_once_each_in_field_order \
+            removed_angular_velocity_rearms_after_reinsertion removed_transform_rearms_after_reinsertion \
             removal_is_observed_on_non_stepping_ticks_without_consuming_inputs \
             virtual_pause_defers_the_removal_report reinserted_components_are_ordinary_inputs \
             teleport_waits_for_a_transform; do

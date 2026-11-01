@@ -2,12 +2,14 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
-- **Targets:** Bevy 0.20.1, oxijolt 1.4.0+jolt-5.6.0, rustc 1.97.1
+- **Targets:** Bevy 0.20.1, oxijolt 1.5.0+jolt-5.6.0, rustc 1.97.1
 
 How sources are cited. Bevy links point at tag `v0.20.1` on GitHub with line anchors. oxijolt and
-oxijolt-sys links point at the docs.rs source view of version 1.4.0, with the line numbers in the text (the
-reference links at the end of this document list every file). The vendored Jolt 5.6.0 sources are cited
-through the oxijolt-sys 1.4.0 source view. Nothing here cites an unreleased oxijolt change as available.
+oxijolt-sys links point at the docs.rs source view of version 1.5.0, with the line numbers in the text (the
+reference links at the end of this document list every file). Two links stay on 1.4.0, because text cited
+through them changed in 1.5.0: `body/access.rs` and one of the two `constraint/coupling.rs` links. The vendored
+Jolt 5.6.0 sources are cited through the oxijolt-sys 1.5.0 source view. Nothing here cites an unreleased
+oxijolt change as available.
 
 ## 1. Context
 
@@ -152,8 +154,8 @@ Two pauses:
   `SyncFromPhysics`, `Events` and `Breakables` skip; `PhysicsStep` does not advance; persistent forces are not
   applied and queued impulses are kept (not consumed) until a step runs; interpolation is frozen. Removals and
   creations in a paused `Prepare` can queue native activation events (constraint removal wakes bodies,
-  oxijolt `constraint/world.rs` lines 641-642 [src][oj-cworld]; body removal wakes overlapping bodies,
-  `body/access.rs` lines 167-170 [src][oj-access]). So a paused `Prepare` drains `take_events` into
+  oxijolt `constraint/world.rs` lines 648-649 [src][oj-cworld]; body removal wakes overlapping bodies,
+  `body/access.rs` lines 167-170 [src][oj-access14]). So a paused `Prepare` drains `take_events` into
   maintenance facts stamped with the current `PhysicsStep`; they are published at the next `Events` run,
   flagged as maintenance facts, and the native queue stays bounded.
 
@@ -204,11 +206,11 @@ inputs only.
   `try_remove::<BodyHandle>()` through the hook's `commands()`. Re-adding `RigidBody` later creates a new body
   (a new `BodyId`) at the next `Prepare`; this is documented, not hidden.
 - **Removal closure in `Prepare`.** Start from the queued bodies and joints; add every constraint that
-  `constraints_of_body` reports for a queued body (oxijolt `constraint/world.rs` lines 747-759
+  `constraints_of_body` reports for a queued body (oxijolt `constraint/world.rs` lines 754-766
   [src][oj-cworld]); then add, transitively, every coupling that references a constraint in the set, using the
   plugin's own reverse-reference table. A gear B-C referencing hinges A-B and A-C is not attached to A, and
-  `remove_constraint` on a referenced hinge fails with `UsedByConstraint` (`constraint/world.rs` lines 643-660
-  [src][oj-cworld]; gear references, `constraint/coupling.rs` lines 156-165 [src][oj-coupling]). Remove in
+  `remove_constraint` on a referenced hinge fails with `UsedByConstraint` (`constraint/world.rs` lines 650-667
+  [src][oj-cworld]; gear references, `constraint/coupling.rs` lines 156-165 [src][oj-coupling14]). Remove in
   tiers, couplings, then constraints, then bodies, each tier ascending by raw id. A surviving joint entity
   whose native constraint was removed gets a `JointOrphaned` message plus `JointDisabled`, and its handle is
   cleared.
@@ -224,7 +226,7 @@ inputs only.
 **Alternatives.**
 - (a) Create in `on_add` (the game's domain-split wording): components and async shapes are missing.
 - (b) Remove natively in the hook: `UsedByConstraint` when the joint despawns later in the same flush
-  (oxijolt `body/access.rs` lines 176-181 and 230 [src][oj-access]).
+  (oxijolt `body/access.rs` lines 176-181 and 230 [src][oj-access14]).
 - (c) `RemovedComponents<BodyHandle>`: gives only the `Entity`; the `BodyId` is gone.
 - (d) Sort by `Entity` (the game's early draft): `Entity` allocation is not a function of the schedule.
 - (e) Native removal also in `Last` each frame: a despawn queued after `Prepare` (for example by a user system
@@ -243,7 +245,7 @@ the meantime. Re-adding `RigidBody` is a new body, not a revival.
 hide bodies whose owner is gone.
 
 **Decision.** Every body is created with `BodySettings::user_data(entity.to_bits())` (oxijolt `body.rs` lines
-486-497 [src][oj-body]). Beside it the plugin keeps a dense
+529-540 [src][oj-body]). Beside it the plugin keeps a dense
 `Vec<Option<Slot { sequence: u8, owner: u64, key: OrderKey, state: Live | PendingRemoval }>>` indexed by
 `BodyId::index()` (`body.rs` lines 64-77 [src][oj-body]); a lookup with a mismatched sequence (8-bit wrap)
 reads `None`. Constraints use a `BTreeMap<u32, Slot>`, since constraint ids are never reused within a world
@@ -415,10 +417,10 @@ game's measurements.
 `BreakableJoint { max_force: f32 /* N */, max_torque: f32 /* N·m */, confirm_steps: u16 }` and
 `JoltSettings::max_breaks_per_step: u32` (default `u32::MAX`, documented).
 - **Scope in 0.1: fixed joints only.** Readouts differ per kind: fixed has two `Vec3` (oxijolt
-  `constraint/linear.rs` lines 152-165 [src][oj-linear]); hinge has a `Vec3`, a `[f32; 2]` and motor and limit
+  `constraint/linear.rs` lines 155-168 [src][oj-linear]); hinge has a `Vec3`, a `[f32; 2]` and motor and limit
   scalars (`constraint/rotational.rs` lines 127-155 [src][oj-rot]); distance and pulley are scalars
-  (`linear.rs` lines 401-405 [src][oj-linear], `constraint/pulley.rs` lines 229-233 [src][oj-pulley]); gear and
-  rack and pinion have `total_lambda` (`constraint/coupling.rs` lines 241-249 and 407-412 [src][oj-coupling]).
+  (`linear.rs` lines 409-413 [src][oj-linear], `constraint/pulley.rs` lines 232-236 [src][oj-pulley]); gear and
+  rack and pinion have `total_lambda` (`constraint/coupling.rs` lines 241-249 and 407-412 [src][oj-coupling14]).
   A generic projection would be wrong. All nine M8 kinds expose typed raw readouts (`JointImpulses`); a
   `BreakableJoint` on another kind is a typed `UnsupportedBreakable` diagnostic.
 - **Substeps.** `total_lambda*` are the last collision step's (`world.rs` lines 640-641 [src][oj-world],
@@ -438,7 +440,7 @@ game's measurements.
   axis); NaN or <= 0 rejected with a typed diagnostic; `confirm_steps >= 1`.
 - **Selection.** Candidates are sorted by `max(force / max_force, torque / max_torque)` descending (via
   `total_cmp`), then by raw `ConstraintId` ascending; at most `max_breaks_per_step` are taken. Each one gets
-  `set_enabled(false)` (`constraint/world.rs` line 388 [src][oj-cworld]), `JointDisabled`, and a
+  `set_enabled(false)` (`constraint/world.rs` line 395 [src][oj-cworld]), `JointDisabled`, and a
   `JointBroken { joint, bodies, force, torque, step }` message. Removal is the user's choice. Thresholds come
   from the caller (no materials in the plugin).
 - **Solver knobs.** Per-constraint iteration overrides wait on pockerhead/oxijolt#7; substeps and the global
@@ -473,7 +475,7 @@ caches the exact `Transform` and velocity bits it last wrote. `SyncToPhysics`:
 `ExternalForce` and `ExternalTorque` are persistent and applied once per executed step. `ExternalImpulse` is
 one-shot, consumed by the step that applies it, and kept while no step runs. No plugin gravity.
 `SyncFromPhysics` writes in `BodyId` order. Double precision still writes an f32 `Transform` (floating origin
-later). APIs used: oxijolt `body/handle.rs` lines 242-479 [src][oj-handle], `body/control.rs` lines 43-248
+later). APIs used: oxijolt `body/handle.rs` lines 277-514 [src][oj-handle], `body/control.rs` lines 43-248
 [src][oj-control], `body/poses.rs` lines 28-40 [src][oj-poses].
 
 **Alternatives.** Change ticks: a plugin write and a user write in the same tick cannot be told apart without
@@ -547,8 +549,8 @@ group and a mask, so bodies can use membership/filter masks without one table ro
 tracks them. This is "waiting on #8", not a permanent limit.
 
 **Decision.** `Friction`, `Restitution`, `CollisionLayer`, `GravityScale`, `Sensor`, `Ccd` (motion quality),
-`Damping` and `CollisionGroup` are read at creation (oxijolt `body.rs` lines 310, 317, 324, 332, 340, 405, 413,
-482 and 529 [src][oj-body]). A live change gives an `UnsupportedLiveChange { entity, property }` message once
+`Damping` and `CollisionGroup` are read at creation (oxijolt `body.rs` lines 345, 353, 361, 370, 379, 445, 454,
+525 and 573 [src][oj-body]). A live change gives an `UnsupportedLiveChange { entity, property }` message once
 per change (change detection, not a per-tick scan), with no silent recreation: recreation would change the
 `BodyId` and drop constraints, contacts and sleep state. When #8 is released, each property becomes live with
 a CHANGELOG entry. Velocities are `LinearVelocity` and `AngularVelocity`
@@ -564,6 +566,10 @@ only the behaviour.
 
 **Gate.** M7 acceptance: a live change emits the message and the `BodyId` is unchanged.
 
+**Note (oxijolt 1.5.0).** The setters #8 asks for now exist, the object layer of D12 among them
+(`BodyMut::set_friction` to `set_is_sensor`, oxijolt `body/properties.rs` lines 158-402 [src][oj-props]).
+They are wrapped in M7; D12 and D13 stand as written until then.
+
 ### D14. Ownership, escape hatch, features, dependencies
 
 **Context.** The plugin must be the single owner of every Jolt object, yet users need features the plugin does
@@ -575,19 +581,21 @@ not wrap.
   raw `BodyMut`, so shape and motion-type edits stay with `Collider` / `RigidBody`. An owner-side extension
   (create or adopt native objects under plugin ownership) and contact hooks (one plugin-owned listener slot,
   oxijolt `listener/mod.rs` line 640 [src][oj-listener]) are later milestones.
-- **oxijolt dependency.** `oxijolt = { version = "1.4", default-features = false, features = ["mint"] }`. Caret,
+- **oxijolt dependency.** `oxijolt = { version = "1.5", default-features = false, features = ["glam033"] }`. Caret,
   not `=`: an exact pin in a library causes resolution conflicts for users; CI tests against the lockfile.
 - **Features.** `default = ["prebuilt"]`; `prebuilt`, `double-precision`, `cross-platform-deterministic` and
-  `debug-renderer`, each forwarding the oxijolt feature of the same name (oxijolt `Cargo.toml` lines 51-60
+  `debug-renderer`, each forwarding the oxijolt feature of the same name (oxijolt `Cargo.toml` lines 52-62
   [src][oj-cargo]). `asserts` and `bindgen` are not forwarded. `character`, `ragdoll`, `soft-body` and `vehicle`
   appear only when their module exists (no empty features).
 - **Bevy dependency.** `bevy = { version = "0.20.1", default-features = false, features = [...] }`, the smallest
   set for app, ecs, time, transform, tasks, reflect, log and diagnostic; names checked against the v0.20.1 root
-  `Cargo.toml` at M1. The `bevy_math` `mint` feature (`bevy_math` 0.20.1 `Cargo.toml` line 61; glam 0.33.2 at
-  lines 107-108 [src][bm-cargo]).
-- **Conversion.** One private `convert` module via mint, distinguishing `Vec3`, `RVec3` / `Real` and `Quat`
-  (oxijolt `mint_interop.rs` lines 10-49 [src][oj-mint]). When an oxijolt release ships a `glam033` feature
-  (pockerhead/oxijolt#4), only that module changes.
+  `Cargo.toml` at M1. No `bevy_math` or `mint` dependency: Bevy's math types are glam 0.33 (`bevy_math`
+  0.20.1 `Cargo.toml` lines 107-108, glam 0.33.2 [src][bm-cargo]), the version oxijolt's `glam033` feature
+  converts (oxijolt `Cargo.toml` lines 60 and 534-542 [src][oj-cargo]).
+- **Conversion.** One private `convert` module through oxijolt's `glam033` `From` impls, distinguishing
+  `Vec3`, `RVec3` / `Real` and `Quat`; the vector of `Real` is `Vec3`, or `DVec3` with `double-precision`
+  (oxijolt `glam_interop/conversions.rs` lines 24-67 [src][oj-glam]). Each impl copies the fields, so a
+  round trip keeps the bits in both precision modes.
 - **MSRV.** `rust-version = "1.97.1"`, Bevy's own
   ([Cargo.toml#L13](https://github.com/bevyengine/bevy/blob/v0.20.1/Cargo.toml#L13)).
 
@@ -595,7 +603,7 @@ not wrap.
 - A scoped `&mut PhysicsWorld` closure: it can remove A and create B, corrupting the maps even when counts
   match.
 - A raw `BodyMut` facade: lets users change shape and motion type behind the components' back.
-- An `=1.4.0` pin: resolution conflicts for users.
+- An `=1.5.0` pin: resolution conflicts for users.
 
 **Consequences.** Advanced users get read access to everything and write access only to live controls until
 the owner extension exists. Forwarded features keep the plugin's feature names equal to oxijolt's.
@@ -728,16 +736,21 @@ feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
 
 ## 6. Upstream dependencies
 
-Status checked on 2026-10-31 with `gh issue view`: all five are open. Released oxijolt 1.4.0 capability is
-stated in the decisions above; nothing here relies on unreleased work.
+Status checked on 2026-11-01 against the oxijolt 1.5.0 source (docs.rs source view) and with
+`gh issue view`. #4, #6, #7, #8 and #9 shipped in 1.5.0; their GitHub issues were still open on that date.
+#5 and #10 are open and not in 1.5.0. Released oxijolt 1.5.0 capability is stated in the decisions above;
+nothing here relies on unreleased work. Shipped means available in oxijolt, not yet wrapped by the plugin:
+each one is wrapped by the milestone of the decision it affects.
 
-| Issue | Title (as filed) | Affects | Until it ships |
+| Issue | Title (as filed) | Affects | Status in 1.5.0, or until it ships |
 |---|---|---|---|
-| [pockerhead/oxijolt#4](https://github.com/pockerhead/oxijolt/issues/4) | Add a glam033 feature for Bevy 0.20 | D14 conversion | conversions go through `mint` |
-| [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | no wasm target |
-| [pockerhead/oxijolt#6](https://github.com/pockerhead/oxijolt/issues/6) | Soft body skinned constraints | soft body (later) | kinematic-vertex pins |
-| [pockerhead/oxijolt#7](https://github.com/pockerhead/oxijolt/issues/7) | Expose per-constraint solver overrides | D9 | substeps and global solver steps |
-| [pockerhead/oxijolt#8](https://github.com/pockerhead/oxijolt/issues/8) | Runtime setters for body properties | D12, D13 | creation-time properties, `UnsupportedLiveChange` |
+| [pockerhead/oxijolt#4](https://github.com/pockerhead/oxijolt/issues/4) | Add a glam033 feature for Bevy 0.20 | D14 conversion | shipped: feature `glam033` (`Cargo.toml` line 60 [src][oj-cargo], `glam_interop/conversions.rs` lines 24-67 [src][oj-glam]); `convert` uses it |
+| [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | open; no wasm target (oxijolt-sys `build/targets.rs` lines 78-82 [src][sys-targets]) |
+| [pockerhead/oxijolt#6](https://github.com/pockerhead/oxijolt/issues/6) | Soft body skinned constraints | soft body (later) | shipped: `SoftBodyInvBind`, `SoftBodySkinWeight`, `SoftBodySkinned` (`soft_body/skin.rs` lines 58, 132 and 175 [src][oj-skin]) |
+| [pockerhead/oxijolt#7](https://github.com/pockerhead/oxijolt/issues/7) | Expose per-constraint solver overrides | D9 | shipped: `constraint_priority`, `velocity_steps_override`, `position_steps_override` and their setters (`constraint/solver.rs` lines 73, 92 and 103; setters at lines 175, 186 and 198 [src][oj-solver]) |
+| [pockerhead/oxijolt#8](https://github.com/pockerhead/oxijolt/issues/8) | Runtime setters for body properties | D12, D13 | shipped: `BodyMut` setters (`body/properties.rs` lines 158-402 [src][oj-props]); wrapped in M7 |
+| [pockerhead/oxijolt#9](https://github.com/pockerhead/oxijolt/issues/9) | Public getter for the constraints a gear / rack-and-pinion references | D4 removal closure | shipped: `gear1_constraint`, `gear2_constraint`, `pinion_constraint`, `rack_constraint` (`constraint/coupling.rs` lines 256-267 and 449-462 [src][oj-coupling]) |
+| [pockerhead/oxijolt#10](https://github.com/pockerhead/oxijolt/issues/10) | Read back the job system and concurrency a PhysicsWorld was created with | law 4 gate (D8) | open; the gate cannot prove that the Pool4 and Single rows run on different job systems |
 
 ## 7. Milestones
 
@@ -787,43 +800,50 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
 
 ## Source files
 
-oxijolt 1.4.0+jolt-5.6.0 and oxijolt-sys 1.4.0+jolt-5.6.0 (docs.rs source view):
+oxijolt 1.5.0+jolt-5.6.0 and oxijolt-sys 1.5.0+jolt-5.6.0 (docs.rs source view), except the two links
+marked 1.4.0:
 
-[oj-world]: https://docs.rs/crate/oxijolt/1.4.0/source/src/world.rs
-[oj-cworld]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/world.rs
-[oj-cid]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/id.rs
-[oj-linear]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/linear.rs
-[oj-rot]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/rotational.rs
-[oj-pulley]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/pulley.rs
-[oj-coupling]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/coupling.rs
-[oj-body]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body.rs
-[oj-access]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/access.rs
-[oj-handle]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/handle.rs
-[oj-control]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/control.rs
-[oj-poses]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/poses.rs
-[oj-structure]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/structure.rs
-[oj-shape]: https://docs.rs/crate/oxijolt/1.4.0/source/src/shape.rs
-[oj-scaled]: https://docs.rs/crate/oxijolt/1.4.0/source/src/shape/scaled.rs
-[oj-mutable]: https://docs.rs/crate/oxijolt/1.4.0/source/src/shape/mutable.rs
-[oj-listener]: https://docs.rs/crate/oxijolt/1.4.0/source/src/listener/mod.rs
-[oj-layers]: https://docs.rs/crate/oxijolt/1.4.0/source/src/layers.rs
-[oj-settings]: https://docs.rs/crate/oxijolt/1.4.0/source/src/world/settings.rs
-[oj-jobs]: https://docs.rs/crate/oxijolt/1.4.0/source/src/job_system.rs
-[oj-mint]: https://docs.rs/crate/oxijolt/1.4.0/source/src/mint_interop.rs
-[oj-cargo]: https://docs.rs/crate/oxijolt/1.4.0/source/Cargo.toml
-[sys-bm]: https://docs.rs/crate/oxijolt-sys/1.4.0/source/vendor/JoltPhysics/Jolt/Physics/Body/BodyManager.cpp
-[sys-targets]: https://docs.rs/crate/oxijolt-sys/1.4.0/source/build/targets.rs
+[oj-world]: https://docs.rs/crate/oxijolt/1.5.0/source/src/world.rs
+[oj-cworld]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/world.rs
+[oj-cid]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/id.rs
+[oj-linear]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/linear.rs
+[oj-rot]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/rotational.rs
+[oj-pulley]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/pulley.rs
+[oj-coupling]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/coupling.rs
+[oj-coupling14]: https://docs.rs/crate/oxijolt/1.4.0/source/src/constraint/coupling.rs
+[oj-body]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body.rs
+[oj-access14]: https://docs.rs/crate/oxijolt/1.4.0/source/src/body/access.rs
+[oj-handle]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/handle.rs
+[oj-control]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/control.rs
+[oj-poses]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/poses.rs
+[oj-structure]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/structure.rs
+[oj-shape]: https://docs.rs/crate/oxijolt/1.5.0/source/src/shape.rs
+[oj-scaled]: https://docs.rs/crate/oxijolt/1.5.0/source/src/shape/scaled.rs
+[oj-mutable]: https://docs.rs/crate/oxijolt/1.5.0/source/src/shape/mutable.rs
+[oj-listener]: https://docs.rs/crate/oxijolt/1.5.0/source/src/listener/mod.rs
+[oj-layers]: https://docs.rs/crate/oxijolt/1.5.0/source/src/layers.rs
+[oj-settings]: https://docs.rs/crate/oxijolt/1.5.0/source/src/world/settings.rs
+[oj-jobs]: https://docs.rs/crate/oxijolt/1.5.0/source/src/job_system.rs
+[oj-glam]: https://docs.rs/crate/oxijolt/1.5.0/source/src/glam_interop/conversions.rs
+[oj-props]: https://docs.rs/crate/oxijolt/1.5.0/source/src/body/properties.rs
+[oj-solver]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/solver.rs
+[oj-skin]: https://docs.rs/crate/oxijolt/1.5.0/source/src/soft_body/skin.rs
+[oj-cargo]: https://docs.rs/crate/oxijolt/1.5.0/source/Cargo.toml
+[sys-bm]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/vendor/JoltPhysics/Jolt/Physics/Body/BodyManager.cpp
+[sys-targets]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/build/targets.rs
 [bm-cargo]: https://docs.rs/crate/bevy_math/0.20.1/source/Cargo.toml
 [bti-lib]: https://docs.rs/crate/bevy_transform_interpolation/0.6.0/source/src/lib.rs
 
 - [`oxijolt/src/world.rs`][oj-world], [`constraint/world.rs`][oj-cworld], [`constraint/id.rs`][oj-cid],
   [`constraint/linear.rs`][oj-linear], [`constraint/rotational.rs`][oj-rot], [`constraint/pulley.rs`][oj-pulley],
-  [`constraint/coupling.rs`][oj-coupling]
-- [`body.rs`][oj-body], [`body/access.rs`][oj-access], [`body/handle.rs`][oj-handle],
-  [`body/control.rs`][oj-control], [`body/poses.rs`][oj-poses], [`body/structure.rs`][oj-structure]
+  [`constraint/coupling.rs`][oj-coupling] (1.4.0: [`constraint/coupling.rs`][oj-coupling14])
+- [`body.rs`][oj-body], [`body/handle.rs`][oj-handle], [`body/control.rs`][oj-control],
+  [`body/poses.rs`][oj-poses], [`body/structure.rs`][oj-structure], [`body/properties.rs`][oj-props]
+  (1.4.0: [`body/access.rs`][oj-access14])
 - [`shape.rs`][oj-shape], [`shape/scaled.rs`][oj-scaled], [`shape/mutable.rs`][oj-mutable]
 - [`listener/mod.rs`][oj-listener], [`layers.rs`][oj-layers], [`world/settings.rs`][oj-settings],
-  [`job_system.rs`][oj-jobs], [`mint_interop.rs`][oj-mint], [`Cargo.toml`][oj-cargo]
+  [`job_system.rs`][oj-jobs], [`glam_interop/conversions.rs`][oj-glam], [`constraint/solver.rs`][oj-solver],
+  [`soft_body/skin.rs`][oj-skin], [`Cargo.toml`][oj-cargo]
 - oxijolt-sys: [vendored Jolt `BodyManager.cpp`][sys-bm], [`build/targets.rs`][sys-targets]
 - Other crates: [`bevy_math` 0.20.1 `Cargo.toml`][bm-cargo],
   [`bevy_transform_interpolation` 0.6.0 `src/lib.rs`][bti-lib]

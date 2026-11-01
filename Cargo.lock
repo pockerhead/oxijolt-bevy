@@ -1395,7 +1395,6 @@ dependencies = [
  "approx",
  "bytemuck",
  "libm",
- "mint",
  "rand",
  "serde_core",
 ]
@@ -1655,12 +1654,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mint"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e53debba6bda7a793e5f99b8dacf19e626084f525f7829104ba9898f367d85ff"
-
-[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1800,11 +1793,11 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oxijolt"
-version = "1.4.0+jolt-5.6.0"
+version = "1.5.0+jolt-5.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9862a0b7809be6cbe342ce239d296e645f54dde59d78954cd8a7f746e2d2a06a"
+checksum = "26c93a95c664468d0f8b70f6a8e5b709081677a78a20781b55a0b5d0f27827f8"
 dependencies = [
- "mint",
+ "glam",
  "oxijolt-sys",
 ]
 
@@ -1814,9 +1807,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "bevy_ecs",
- "bevy_math",
  "bevy_tasks",
- "mint",
  "oxijolt",
  "proc-macro2",
  "syn 2.0.119",
@@ -1824,9 +1815,9 @@ dependencies = [
 
 [[package]]
 name = "oxijolt-sys"
-version = "1.4.0+jolt-5.6.0"
+version = "1.5.0+jolt-5.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e247efe385fff5f9cea95fbfcf5703bd18375a3d3f57cbd7839370fe704cab6"
+checksum = "95f28c731530e7ad84db2bc94c787c41fb868089b1fd03b5aaa244bfe3e46b38"
 dependencies = [
  "anyhow",
  "cc",
