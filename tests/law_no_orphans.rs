@@ -11,8 +11,9 @@ use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use oxijolt::{BodyError, BodySettings, PhysicsWorld, Shape, WorldSettings};
 use oxijolt_bevy::{
-    BodyCreationError, BodyCreationFailed, Collider, JoltDiagnostics, JoltSettings, JoltWorld,
-    PhysicsPaused, PhysicsStep, RigidBody, StableId, ownership_report,
+    AngularVelocity, BodyCreationError, BodyCreationFailed, Collider, JoltDiagnostics,
+    JoltSettings, JoltWorld, LinearVelocity, PhysicsPaused, PhysicsStep, RigidBody, StableId,
+    ownership_report,
 };
 use support::{assert_d5, body_of, collect, collected, entity_of, is_native};
 
@@ -631,4 +632,140 @@ fn seeded_sequences_keep_the_no_orphans_law() {
         "GATE broken: {} zero-tick updates",
         coverage.zero_tick_updates
     );
+}
+
+/// The creation error for the missing-input `mask`: bit 0 `Transform`, bit 1 `LinearVelocity`,
+/// bit 2 `AngularVelocity`.
+fn missing(mask: u8) -> BodyCreationError {
+    BodyCreationError::MissingComponents {
+        transform: mask & 1 != 0,
+        linear_velocity: mask & 2 != 0,
+        angular_velocity: mask & 4 != 0,
+    }
+}
+
+/// Removes the creation inputs of `mask` from `entity`.
+fn remove_inputs(app: &mut App, entity: Entity, mask: u8) {
+    let mut entity = app.world_mut().entity_mut(entity);
+    if mask & 1 != 0 {
+        entity.remove::<Transform>();
+    }
+    if mask & 2 != 0 {
+        entity.remove::<LinearVelocity>();
+    }
+    if mask & 4 != 0 {
+        entity.remove::<AngularVelocity>();
+    }
+}
+
+#[test]
+fn missing_creation_inputs_are_a_typed_failure_for_every_motion_type() -> TestResult {
+    let mut app = law_app(JoltSettings::default());
+    collect::<BodyCreationFailed>(&mut app);
+    let mut cases = Vec::new();
+    for motion in [RigidBody::Static, RigidBody::Dynamic, RigidBody::Kinematic] {
+        for mask in 1..=7u8 {
+            let i = u16::try_from(cases.len())?;
+            let transform = Transform::from_xyz(3.0 * f32::from(i), 5.0, 0.0);
+            let entity = app
+                .world_mut()
+                .spawn((motion, Collider::sphere(0.5)?, transform))
+                .id();
+            remove_inputs(&mut app, entity, mask);
+            cases.push((entity, motion, mask, transform));
+        }
+    }
+    let failures = |app: &App| -> Vec<(Entity, BodyCreationError)> {
+        collected::<BodyCreationFailed>(app)
+            .iter()
+            .map(|failure| (failure.entity, failure.error))
+            .collect()
+    };
+
+    step(&mut app, 1, 1);
+    let mut expected: Vec<(Entity, BodyCreationError)> = cases
+        .iter()
+        .map(|&(entity, _, mask, _)| (entity, missing(mask)))
+        .collect();
+    let mut seen = failures(&app);
+    seen.sort_by_key(|&(entity, _)| entity);
+    expected.sort_by_key(|&(entity, _)| entity);
+    assert_eq!(seen, expected);
+    for &(entity, ..) in &cases {
+        assert_eq!(body_of(&mut app, entity), None);
+    }
+    assert_eq!(body_count(&app), 0);
+
+    step(&mut app, 3, 3);
+    assert_eq!(failures(&app).len(), cases.len());
+
+    let &(partial, _, _, partial_transform) = cases
+        .iter()
+        .find(|&&(_, motion, mask, _)| motion == RigidBody::Dynamic && mask == 7)
+        .ok_or("GATE broken: no dynamic mask-7 case")?;
+    app.world_mut()
+        .entity_mut(partial)
+        .insert(partial_transform);
+    step(&mut app, 1, 1);
+    assert_eq!(
+        failures(&app)[cases.len()..],
+        [(partial, missing(6))],
+        "only the partially restored entity is reported again"
+    );
+
+    for &(entity, _, mask, transform) in &cases {
+        let mut entity_mut = app.world_mut().entity_mut(entity);
+        if mask & 1 != 0 && entity != partial {
+            entity_mut.insert(transform);
+        }
+        if mask & 2 != 0 {
+            entity_mut.insert(LinearVelocity(Vec3::ZERO));
+        }
+        if mask & 4 != 0 {
+            entity_mut.insert(AngularVelocity(Vec3::ZERO));
+        }
+    }
+    step(&mut app, 1, 1);
+    for &(entity, ..) in &cases {
+        assert!(
+            body_of(&mut app, entity).is_some(),
+            "{entity} has no body after its inputs came back"
+        );
+    }
+    assert_eq!(body_count(&app), 21);
+    assert_eq!(failures(&app).len(), cases.len() + 1);
+    Ok(())
+}
+
+#[test]
+fn missing_creation_inputs_follow_both_pauses() -> TestResult {
+    let mut app = law_app(JoltSettings::default());
+    collect::<BodyCreationFailed>(&mut app);
+
+    app.insert_resource(PhysicsPaused(true));
+    let first = spawn_ball(&mut app, Vec3::Y * 5.0);
+    remove_inputs(&mut app, first, 1);
+    step(&mut app, 1, 1);
+    let failures = collected::<BodyCreationFailed>(&app);
+    assert_eq!(failures.len(), 1, "Prepare runs while physics is paused");
+    assert_eq!((failures[0].entity, failures[0].error), (first, missing(1)));
+
+    app.insert_resource(PhysicsPaused(false));
+    set_virtual_paused(&mut app, true);
+    let second = spawn_ball(&mut app, Vec3::new(5.0, 5.0, 0.0));
+    remove_inputs(&mut app, second, 2);
+    for _ in 0..3 {
+        step(&mut app, 1, 0);
+        assert_eq!(collected::<BodyCreationFailed>(&app).len(), 1);
+    }
+    set_virtual_paused(&mut app, false);
+    step(&mut app, 1, 1);
+    let failures = collected::<BodyCreationFailed>(&app);
+    assert_eq!(failures.len(), 2);
+    assert_eq!(
+        (failures[1].entity, failures[1].error),
+        (second, missing(2))
+    );
+    assert_eq!(body_count(&app), 0);
+    Ok(())
 }

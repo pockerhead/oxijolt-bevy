@@ -11,6 +11,7 @@ use crate::diagnostics::{
 };
 use crate::engine::Engine;
 use crate::error::JoltInitError;
+use crate::jobs::JobSystemChoice;
 use crate::ownership::SpawnCounter;
 use crate::resource::JoltWorld;
 use crate::schedule::{
@@ -23,14 +24,16 @@ use crate::systems::{
 /// Configuration of [`JoltPlugin`].
 ///
 /// The world settings are oxijolt's own [`WorldSettings`]: gravity (m/s², Y-up, default Jolt's
-/// `(0, -9.81, 0)`), the body, pair and contact-constraint limits, the temporary allocator size and the
-/// job system. The plugin applies gravity only through these settings and adds none of its own.
-/// `JoltSettings::default()` uses `WorldSettings::default()` and one collision step per physics
-/// step.
+/// `(0, -9.81, 0)`), the body, pair and contact-constraint limits and the temporary allocator size.
+/// The plugin applies gravity only through these settings and adds none of its own. The job system
+/// comes from [`JoltSettings::jobs`], which replaces any job system set in `world`.
+/// `JoltSettings::default()` uses `WorldSettings::default()`, one collision step per physics step
+/// and [`JobSystemChoice::default`].
 #[derive(Clone, Debug)]
 pub struct JoltSettings {
     world: WorldSettings,
     substeps: u32,
+    jobs: JobSystemChoice,
 }
 
 impl Default for JoltSettings {
@@ -41,9 +44,14 @@ impl Default for JoltSettings {
 
 impl JoltSettings {
     /// Settings that create the physics world from `world`, with one collision step per physics
-    /// step. Nothing is validated here; validation happens in [`JoltPlugin::new`].
+    /// step. Nothing is validated here; validation happens in [`JoltPlugin::new`]. The job system set
+    /// in `world` (if any) is replaced by [`jobs`](Self::jobs).
     pub fn new(world: WorldSettings) -> Self {
-        Self { world, substeps: 1 }
+        Self {
+            world,
+            substeps: 1,
+            jobs: JobSystemChoice::default(),
+        }
     }
 
     /// The number of collision steps per physics step (default 1). Each physics step of
@@ -65,6 +73,30 @@ impl JoltSettings {
     /// ```
     pub fn substeps(mut self, substeps: u32) -> Self {
         self.substeps = substeps;
+        self
+    }
+
+    /// The job system the world runs Jolt's jobs on; default [`JobSystemChoice::default`].
+    ///
+    /// This is the source of truth: [`JoltPlugin::new`] applies it last, so it replaces any job
+    /// system chosen in the `WorldSettings` given to [`new`](Self::new) (`worker_threads`,
+    /// `single_threaded` or `job_system`). Errors are reported by [`JoltPlugin::new`]: an
+    /// out-of-range `JoltPool { workers }` gives `JoltInitError::World(WorldError::InvalidValue(_))`,
+    /// and `BevyCompute` without Bevy's `ComputeTaskPool` gives
+    /// [`JoltInitError::NoComputeTaskPool`].
+    ///
+    /// ```
+    /// use oxijolt_bevy::oxijolt::WorldError;
+    /// use oxijolt_bevy::{JobSystemChoice, JoltInitError, JoltPlugin, JoltSettings};
+    ///
+    /// assert!(JoltPlugin::new(JoltSettings::default().jobs(JobSystemChoice::SingleThreaded)).is_ok());
+    /// assert!(matches!(
+    ///     JoltPlugin::new(JoltSettings::default().jobs(JobSystemChoice::JoltPool { workers: 0 })),
+    ///     Err(JoltInitError::World(WorldError::InvalidValue(_)))
+    /// ));
+    /// ```
+    pub fn jobs(mut self, jobs: JobSystemChoice) -> Self {
+        self.jobs = jobs;
         self
     }
 }
@@ -112,12 +144,16 @@ impl JoltPlugin {
     /// [`WorldError::InvalidValue`](oxijolt::WorldError::InvalidValue) whose payload names it (for
     /// example `max_bodies` of 0, or a non-finite gravity); inconsistent collision layers give
     /// [`WorldError::InvalidLayers`](oxijolt::WorldError::InvalidLayers); a failed Jolt
-    /// initialisation or allocation gives the remaining variants.
+    /// initialisation or allocation gives the remaining variants; an out-of-range
+    /// [`JobSystemChoice::JoltPool`] `workers` gives `WorldError::InvalidValue` naming
+    /// `worker_threads`. [`JoltInitError::NoComputeTaskPool`] when [`JoltSettings::jobs`] is
+    /// [`JobSystemChoice::BevyCompute`] and Bevy's `ComputeTaskPool` does not exist yet.
     pub fn new(settings: JoltSettings) -> Result<Self, JoltInitError> {
         if !(1..=PhysicsWorld::MAX_COLLISION_STEPS).contains(&settings.substeps) {
             return Err(JoltInitError::InvalidSubsteps(settings.substeps));
         }
-        let world = PhysicsWorld::new(settings.world)?;
+        let world = settings.jobs.apply(settings.world)?;
+        let world = PhysicsWorld::new(world)?;
         Ok(Self {
             world: Mutex::new(Some(world)),
             substeps: settings.substeps,

@@ -31,6 +31,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Check the library alone (single-threaded bevy_tasks)
+        run: cargo check --locked --lib
+
       - name: Test
         run: cargo test --locked
 
@@ -90,7 +93,9 @@ jobs:
             removing_rigid_body_removes_the_body_and_readd_creates_a_new_one \
             seeded_sequences_keep_the_no_orphans_law stale_and_foreign_ids_map_to_none \
             unsupported_scale_and_child_bodies_are_rejected_until_corrected \
-            zero_tick_updates_keep_pending_hidden; do
+            zero_tick_updates_keep_pending_hidden \
+            missing_creation_inputs_are_a_typed_failure_for_every_motion_type \
+            missing_creation_inputs_follow_both_pauses; do
             bash ci/exact-test.sh "$name" --test law_no_orphans || exit 1
           done
 
@@ -99,8 +104,24 @@ jobs:
           for name in law_4_digests_are_equal_across_jobs_and_chunks \
             law4_requests_round_trip_or_are_rejected law4_reports_are_validated_strictly \
             law4_equality_ignores_metadata_and_sees_one_physics_field \
-            law4_missing_child_output_is_gate_broken; do
+            law4_missing_child_output_is_gate_broken law4_jobs_select_their_job_system_choice; do
             bash ci/exact-test.sh "$name" --test law_determinism || exit 1
+          done
+
+      - name: M5 job systems
+        run: |
+          for name in jobs::tests::default_workers_follow_available_parallelism \
+            jobs::tests::bevy_compute_concurrency_is_threads_plus_one_capped \
+            jobs::tests::every_choice_overrides_the_world_job_system \
+            jobs::tests::bevy_compute_adapter_receives_jolt_jobs \
+            jobs::tests::inline_queue_leaves_jobs_to_the_stepping_thread; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+          for name in bevy_compute_without_a_compute_pool_is_a_typed_init_error \
+            bevy_compute_steps_with_every_compute_thread_blocked \
+            saturation_missing_child_output_is_gate_broken saturation_reports_are_validated_strictly \
+            saturation_exit_codes_are_classified; do
+            bash ci/exact-test.sh "$name" --test bevy_compute || exit 1
           done
 
       - name: Law 5 time and sync

@@ -24,15 +24,16 @@ use crate::ownership::{BodyHandle, BodySync, CreationFailed, CreationSignature, 
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsPaused, PhysicsStep, StepConfig, TickPlan};
 
-/// Entities with authoring components and no native body yet.
+/// Entities with `RigidBody` and `Collider` and no native body yet; a missing creation input is
+/// reported.
 pub(crate) type Candidates = QueryState<
     (
         Entity,
         &'static RigidBody,
         &'static Collider,
-        &'static Transform,
-        &'static LinearVelocity,
-        &'static AngularVelocity,
+        Option<&'static Transform>,
+        Option<&'static LinearVelocity>,
+        Option<&'static AngularVelocity>,
         &'static SpawnOrder,
         Option<&'static StableId>,
         Has<ChildOf>,
@@ -78,14 +79,15 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
         let signature = CreationSignature {
             motion: *motion,
             collider: collider.desc_bits(),
-            translation: transform.translation.to_array().map(f32::to_bits),
-            rotation: transform.rotation.to_array().map(f32::to_bits),
-            scale: transform.scale.to_array().map(f32::to_bits),
-            linear: linear.0.to_array().map(f32::to_bits),
-            angular: angular.0.to_array().map(f32::to_bits),
+            translation: transform.map_or([0; 3], |t| t.translation.to_array().map(f32::to_bits)),
+            rotation: transform.map_or([0; 4], |t| t.rotation.to_array().map(f32::to_bits)),
+            scale: transform.map_or([0; 3], |t| t.scale.to_array().map(f32::to_bits)),
+            linear: linear.map_or([0; 3], |v| v.0.to_array().map(f32::to_bits)),
+            angular: angular.map_or([0; 3], |v| v.0.to_array().map(f32::to_bits)),
             stable: stable.map(|id| id.0),
             has_parent,
             has_order: order.0.is_some(),
+            present: [transform.is_some(), linear.is_some(), angular.is_some()],
         };
         if failed.is_some_and(|failed| failed.0 == signature) {
             continue;
@@ -234,9 +236,9 @@ fn attempt(
     entity: Entity,
     motion: RigidBody,
     collider: &Collider,
-    transform: &Transform,
-    linear: &LinearVelocity,
-    angular: &AngularVelocity,
+    transform: Option<&Transform>,
+    linear: Option<&LinearVelocity>,
+    angular: Option<&AngularVelocity>,
     order: &SpawnOrder,
     stable: Option<&StableId>,
     has_parent: bool,
@@ -247,6 +249,13 @@ fn attempt(
     if has_parent {
         return Attempt::Rejected(BodyCreationError::NotRoot);
     }
+    let (Some(transform), Some(linear), Some(angular)) = (transform, linear, angular) else {
+        return Attempt::Rejected(BodyCreationError::MissingComponents {
+            transform: transform.is_none(),
+            linear_velocity: linear.is_none(),
+            angular_velocity: angular.is_none(),
+        });
+    };
     if transform.scale != Vec3::ONE {
         return Attempt::Rejected(BodyCreationError::UnsupportedScale(transform.scale));
     }

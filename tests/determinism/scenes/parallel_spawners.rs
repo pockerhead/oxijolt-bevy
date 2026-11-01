@@ -6,7 +6,7 @@ use oxijolt_bevy::{Collider, PhysicsStep, RigidBody};
 
 use super::{GROUND, spawn_ground};
 use crate::determinism::record::Label;
-use crate::determinism::{Report, Request};
+use crate::determinism::{Jobs, Report, Request};
 
 const LAST_SPAWN_TICK: u64 = 5;
 const PER_TICK: u32 = 3;
@@ -61,7 +61,11 @@ pub fn expected(step: u64) -> Vec<u32> {
 
 pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
     for (request, report) in rows {
-        if report.meta.pool_threads != 2 {
+        // The producers interleave only on a pool of two threads or more; the `bevy1` rows have
+        // one thread by design and are compared against rows that interleave.
+        let minimum = if request.jobs == Jobs::Bevy1 { 1 } else { 2 };
+        let threads = report.meta.pool_threads;
+        if threads != request.jobs.compute_threads() || threads < minimum {
             return Err(format!(
                 "{}: compute pool of {} threads",
                 request.encode(),

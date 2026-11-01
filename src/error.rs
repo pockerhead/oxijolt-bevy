@@ -22,6 +22,10 @@ pub enum JoltInitError {
     /// `1..=`[`PhysicsWorld::MAX_COLLISION_STEPS`](oxijolt::PhysicsWorld::MAX_COLLISION_STEPS)
     /// (4); the payload is the rejected value.
     InvalidSubsteps(u32),
+    /// [`JobSystemChoice::BevyCompute`](crate::JobSystemChoice::BevyCompute) was chosen and Bevy's
+    /// `ComputeTaskPool` does not exist yet: add `TaskPoolPlugin` (part of `MinimalPlugins` and
+    /// `DefaultPlugins`) to the app before calling [`JoltPlugin::new`](crate::JoltPlugin::new).
+    NoComputeTaskPool,
 }
 
 impl From<WorldError> for JoltInitError {
@@ -39,6 +43,10 @@ impl fmt::Display for JoltInitError {
                 "collision substeps must be in 1..={}, got {substeps}",
                 oxijolt::PhysicsWorld::MAX_COLLISION_STEPS
             ),
+            Self::NoComputeTaskPool => f.write_str(
+                "JobSystemChoice::BevyCompute needs Bevy's ComputeTaskPool: add TaskPoolPlugin \
+                 (MinimalPlugins or DefaultPlugins) to the app before JoltPlugin::new",
+            ),
         }
     }
 }
@@ -47,7 +55,7 @@ impl Error for JoltInitError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::World(error) => Some(error),
-            Self::InvalidSubsteps(_) => None,
+            Self::InvalidSubsteps(_) | Self::NoComputeTaskPool => None,
         }
     }
 }

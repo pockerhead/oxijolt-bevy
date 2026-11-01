@@ -1,6 +1,9 @@
 //! Law 4: determinism. One binary gives bit-identical per-tick physics digests (raw `BodyId`,
-//! native pose and velocity bits, active flag) for Jolt's thread pool with 1 and 4 workers and
-//! without worker threads, and for 1 and 7 fixed ticks per update, on every corpus scene.
+//! native pose and velocity bits, active flag) for Jolt's thread pool with 1 and 4 workers,
+//! without worker threads, and on Bevy's compute pool with 1 and 4 threads, and for 1 and 7 fixed
+//! ticks per update, on every corpus scene. Until oxijolt can read back a world's job system
+//! (pockerhead/oxijolt#10), `law4_jobs_select_their_job_system_choice` checks that each row asks
+//! for its job system.
 //!
 //! Each `(scene, jobs, chunk)` runs in its own child process of this binary (Bevy's task pools
 //! are process-global). The parent validates every report, then requires equality with the
@@ -41,6 +44,10 @@ fn compared_rows(scene: Scene) -> Vec<Request> {
         (Jobs::Pool4, 7),
         (Jobs::Single, 1),
         (Jobs::Single, 7),
+        (Jobs::Bevy1, 1),
+        (Jobs::Bevy1, 7),
+        (Jobs::Bevy4, 1),
+        (Jobs::Bevy4, 7),
     ];
     configs
         .into_iter()
@@ -61,7 +68,7 @@ fn control_row(scene: Scene) -> Option<Request> {
         scene,
         jobs: Jobs::Pool4,
         chunk: 7,
-        offset: 43,
+        offset: 71, // the first offset after the ten compared rows
         perturb: true,
     })
 }
@@ -274,6 +281,8 @@ fn law4_requests_round_trip_or_are_rejected() {
         "box_stack,pool1,1,0,0,0",
         "box_pile,pool1,1,0,0",
         "box_stack,pool2,1,0,0",
+        "box_stack,bevy2,1,0,0",
+        "box_stack,bevy,1,0,0",
         "box_stack,pool1,2,0,0",
         "box_stack,pool1,14,0,0",
         "box_stack,pool1,1,-1,0",
@@ -283,6 +292,24 @@ fn law4_requests_round_trip_or_are_rejected() {
         " box_stack,pool1,1,0,0",
     ] {
         assert!(Request::parse(bad).is_err(), "{bad:?} was accepted");
+    }
+}
+
+#[test]
+fn law4_jobs_select_their_job_system_choice() {
+    for jobs in Jobs::ALL {
+        let expected = match jobs {
+            Jobs::Pool1 => "jobs: JoltPool { workers: 1 }",
+            Jobs::Pool4 => "jobs: JoltPool { workers: 4 }",
+            Jobs::Single => "jobs: SingleThreaded",
+            Jobs::Bevy1 | Jobs::Bevy4 => "jobs: BevyCompute",
+        };
+        let settings = format!("{:?}", jobs.settings());
+        assert!(
+            settings.contains(expected),
+            "{}: {expected:?} not in {settings}",
+            jobs.name()
+        );
     }
 }
 

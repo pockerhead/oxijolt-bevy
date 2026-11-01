@@ -13,8 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxijolt::WorldSettings;
-use oxijolt_bevy::JoltSettings;
+use oxijolt_bevy::{JobSystemChoice, JoltSettings};
 
 /// Carries the encoded [`Request`] to the child.
 pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
@@ -74,7 +73,9 @@ impl Scene {
     }
 }
 
-/// The job configuration of the child's physics world.
+/// The job configuration of the child's physics world. Until oxijolt can read back a world's job
+/// system (pockerhead/oxijolt#10), the law cannot prove each row runs on its job system;
+/// `law4_jobs_select_their_job_system_choice` checks the harness side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Jobs {
     /// Jolt's thread pool with one worker.
@@ -83,16 +84,28 @@ pub enum Jobs {
     Pool4,
     /// No worker threads: every job runs on the stepping thread.
     Single,
+    /// Bevy's compute pool with one thread.
+    Bevy1,
+    /// Bevy's compute pool with four threads.
+    Bevy4,
 }
 
 impl Jobs {
-    pub const ALL: [Jobs; 3] = [Jobs::Pool1, Jobs::Pool4, Jobs::Single];
+    pub const ALL: [Jobs; 5] = [
+        Jobs::Pool1,
+        Jobs::Pool4,
+        Jobs::Single,
+        Jobs::Bevy1,
+        Jobs::Bevy4,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Jobs::Pool1 => "pool1",
             Jobs::Pool4 => "pool4",
             Jobs::Single => "single",
+            Jobs::Bevy1 => "bevy1",
+            Jobs::Bevy4 => "bevy4",
         }
     }
 
@@ -100,14 +113,30 @@ impl Jobs {
         Jobs::ALL.into_iter().find(|jobs| jobs.name() == name)
     }
 
-    /// The plugin settings of this configuration; everything else is `WorldSettings::default()`.
+    /// The plugin settings of this configuration; everything else is `JoltSettings::default()`.
     pub fn settings(self) -> JoltSettings {
-        let world = WorldSettings::default();
-        JoltSettings::new(match self {
-            Jobs::Pool1 => world.worker_threads(1),
-            Jobs::Pool4 => world.worker_threads(4),
-            Jobs::Single => world.single_threaded(),
+        JoltSettings::default().jobs(match self {
+            Jobs::Pool1 => JobSystemChoice::JoltPool { workers: 1 },
+            Jobs::Pool4 => JobSystemChoice::JoltPool { workers: 4 },
+            Jobs::Single => JobSystemChoice::SingleThreaded,
+            Jobs::Bevy1 | Jobs::Bevy4 => JobSystemChoice::BevyCompute,
         })
+    }
+
+    /// The compute thread count this configuration forces, `None` for the default split of
+    /// [`compute_pool_plugins`](crate::support::compute_pool_plugins).
+    pub fn compute_override(self) -> Option<usize> {
+        match self {
+            Jobs::Pool1 | Jobs::Pool4 | Jobs::Single => None,
+            Jobs::Bevy1 => Some(1),
+            Jobs::Bevy4 => Some(4),
+        }
+    }
+
+    /// The compute threads the child's pool has: `TaskPoolOptions::with_num_threads(4)` gives 2
+    /// (bevy_app 0.20.1) unless [`compute_override`](Self::compute_override) forces a count.
+    pub fn compute_threads(self) -> usize {
+        self.compute_override().unwrap_or(2)
     }
 }
 

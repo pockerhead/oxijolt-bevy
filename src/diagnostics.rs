@@ -204,6 +204,19 @@ pub enum BodyCreationError {
     /// The entity got its authoring components before the plugin was added, so it has no spawn
     /// order.
     MissingSpawnOrder,
+    /// The entity lacks a creation input: a body is created from its `Transform`,
+    /// [`LinearVelocity`](crate::LinearVelocity) and [`AngularVelocity`](crate::AngularVelocity).
+    /// `RigidBody` requires them, so this means they were removed before the body was created.
+    /// Each flag is `true` when that component is missing. Reported once per distinct inputs;
+    /// inserting the components again retries the creation.
+    MissingComponents {
+        /// `Transform` is missing.
+        transform: bool,
+        /// `LinearVelocity` is missing.
+        linear_velocity: bool,
+        /// `AngularVelocity` is missing.
+        angular_velocity: bool,
+    },
 }
 
 impl fmt::Display for BodyCreationError {
@@ -221,6 +234,26 @@ impl fmt::Display for BodyCreationError {
                 f,
                 "the entity has no spawn order: add JoltPlugin before spawning bodies"
             ),
+            Self::MissingComponents {
+                transform,
+                linear_velocity,
+                angular_velocity,
+            } => {
+                let missing: Vec<&str> = [
+                    (*transform, "Transform"),
+                    (*linear_velocity, "LinearVelocity"),
+                    (*angular_velocity, "AngularVelocity"),
+                ]
+                .into_iter()
+                .filter_map(|(is_missing, name)| is_missing.then_some(name))
+                .collect();
+                write!(
+                    f,
+                    "a body is created from Transform, LinearVelocity and AngularVelocity; \
+                     missing: {}",
+                    missing.join(", ")
+                )
+            }
         }
     }
 }

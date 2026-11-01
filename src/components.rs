@@ -23,6 +23,7 @@ use crate::ownership::{SpawnOrder, assign_spawn_seq_hook, collider_removed, rigi
 /// - the entity is a root (no `ChildOf`), else [`BodyCreationError::NotRoot`](crate::BodyCreationError::NotRoot);
 /// - `Transform.scale` is exactly `Vec3::ONE`, else
 ///   [`BodyCreationError::UnsupportedScale`](crate::BodyCreationError::UnsupportedScale);
+/// - the Transform, LinearVelocity and AngularVelocity are present, else [`BodyCreationError::MissingComponents`](crate::BodyCreationError::MissingComponents);
 /// - the plugin was added before the entity got this component, else
 ///   [`BodyCreationError::MissingSpawnOrder`](crate::BodyCreationError::MissingSpawnOrder).
 ///

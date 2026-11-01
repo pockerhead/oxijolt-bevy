@@ -46,6 +46,9 @@ pub(crate) struct CreationSignature {
     pub(crate) stable: Option<u64>,
     pub(crate) has_parent: bool,
     pub(crate) has_order: bool,
+    /// Whether `Transform`, `LinearVelocity` and `AngularVelocity` were present; the value bits of a
+    /// missing one are zero, so presence alone tells a re-insert of zero values from absence.
+    pub(crate) present: [bool; 3],
 }
 
 /// The bit cache of one live body (ADR 0001, D10): the motion type it was created with and the

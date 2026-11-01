@@ -58,6 +58,9 @@
 //!
 //! - A body is a root entity (no `ChildOf`) whose `Transform.scale` is exactly `Vec3::ONE`. Anything
 //!   else is reported as a [`BodyCreationFailed`] message and gets no native body.
+//! - Removing the `Transform`, [`LinearVelocity`] or [`AngularVelocity`] before the body exists gives
+//!   one [`BodyCreationFailed`] with `BodyCreationError::MissingComponents`; inserting them again
+//!   retries.
 //! - [`RigidBody`], [`Collider`], the `Transform` and the initial [`LinearVelocity`] and
 //!   [`AngularVelocity`] are read once, when the body is created. Later changes to `RigidBody` or
 //!   `Collider` are not applied; remove `RigidBody` and add it again for a new body.
@@ -81,6 +84,13 @@
 //!   only that component gets no input and no readback, until it is inserted again. Absence is
 //!   seen at fixed ticks only: a removal undone before the next fixed tick is not observed.
 //!
+//! # Job systems
+//!
+//! [`JoltSettings::jobs`] chooses where Jolt runs its jobs. The default [`JobSystemChoice`] is Jolt's
+//! own thread pool with one worker per core minus one; [`JobSystemChoice::BevyCompute`] shares Bevy's
+//! `ComputeTaskPool` instead (add `TaskPoolPlugin`, part of `MinimalPlugins`, first). Results are
+//! identical for every choice; the `job_systems` example compares them.
+//!
 //! # Features
 //!
 //! Each feature forwards the oxijolt feature of the same name:
@@ -100,6 +110,7 @@ mod convert;
 mod diagnostics;
 mod entities;
 mod error;
+mod jobs;
 mod ownership;
 mod plugin;
 mod resource;
@@ -120,6 +131,8 @@ pub use diagnostics::{
 pub use entities::JoltEntities;
 /// Why the plugin could not be created.
 pub use error::JoltInitError;
+/// The job system Jolt's jobs run on.
+pub use jobs::JobSystemChoice;
 /// The plugin and its settings.
 pub use plugin::{JoltPlugin, JoltSettings};
 /// Read-only access to the physics world.

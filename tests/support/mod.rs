@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use bevy::app::{PluginGroupBuilder, TaskPoolOptions, TaskPoolPlugin};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
@@ -45,6 +46,19 @@ pub fn app_from(plugins: impl PluginGroup, settings: JoltSettings) -> App {
     app.update();
     assert_eq!(ticks(&app), 0, "GATE broken: the first update ran a tick");
     app
+}
+
+/// `MinimalPlugins` with a total pool budget of 4 threads; `Some(n)` forces exactly `n` compute
+/// threads.
+pub fn compute_pool_plugins(compute: Option<usize>) -> PluginGroupBuilder {
+    let mut options = TaskPoolOptions::with_num_threads(4);
+    if let Some(n) = compute {
+        options.compute.min_threads = n;
+        options.compute.max_threads = n;
+    }
+    MinimalPlugins.set(TaskPoolPlugin {
+        task_pool_options: options,
+    })
 }
 
 /// Fixed ticks run so far.
