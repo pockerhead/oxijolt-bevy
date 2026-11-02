@@ -3,7 +3,8 @@
 //!
 //! Each `Prepare`, before the leaf body candidates:
 //! 1. roots that lost their body get a new incarnation; the roots marked dirty (hooks, observers,
-//!    changed members) are rescanned;
+//!    changed members) are rescanned, except held roots (a body and a `ChildOf`), which keep
+//!    their members, request no build and get no shape commit;
 //! 2. queued detach commands are validated against the fresh membership, and the active detach of
 //!    every root is checked again (target, members, scale, parent motion, destination);
 //! 3. every rescanned root whose wanted geometry changed requests one build on
@@ -31,7 +32,7 @@ use bevy::transform::components::Transform;
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
 use crate::compound_sync::{
     Build, BuildInputs, Built, CompoundMember, CompoundRoot, DirtyCompounds, LeafInput,
-    MemberInput, Snapshot, Wanted, build,
+    MemberInput, Snapshot, Wanted, build, is_held,
 };
 use crate::compounds::{
     CompoundError, CompoundRebuildFailed, DetachError, DetachFailed, DetachQueue,
@@ -216,11 +217,14 @@ fn lifecycle(world: &mut World, root: Entity) -> bool {
 }
 
 /// Rescans the members of `root`, keeps `CompoundMember` in step, and adds or drops its
-/// [`CompoundRoot`].
+/// [`CompoundRoot`]. A held root keeps its members as they are.
 fn refresh(world: &mut World, root: Entity) {
     let Ok(entity) = world.get_entity(root) else {
         return;
     };
+    if is_held(world, root) {
+        return;
+    }
     let is_root = entity.contains::<RigidBody>() && !entity.contains::<ChildOf>();
     let body = entity.get::<BodyHandle>().map(|handle| handle.0);
     let mut members = Vec::new();
@@ -355,12 +359,29 @@ fn refuse_invalid(world: &mut World, root: Entity, batch: &mut CompoundBatch) ->
 }
 
 /// Requests one build for `root` when its wanted geometry (its members and its active detach)
-/// differs from the last request and from the geometry it has.
+/// differs from the last request and from the geometry it has. A held root requests nothing,
+/// drops its waiting builds and reports [`CompoundError::NotRoot`] once per hold.
 fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut CompoundBatch) {
     let has_handle = world.get::<BodyHandle>(root).is_some();
+    let held = is_held(world, root);
     let Some(mut state) = world.get_mut::<CompoundRoot>(root) else {
         return;
     };
+    let held_reported = matches!(state.reported, Some((_, CompoundError::NotRoot)));
+    if held {
+        state.wanted = None;
+        if !held_reported {
+            state.reported = Some((state.revision, CompoundError::NotRoot));
+            batch.rebuild_failed.push(CompoundRebuildFailed {
+                parent: root,
+                error: CompoundError::NotRoot,
+            });
+        }
+        return;
+    }
+    if held_reported {
+        state.reported = None;
+    }
     let detach = if state.has_body && has_handle {
         state.detaches.front().cloned()
     } else {
@@ -536,7 +557,7 @@ fn reconcile(
     let detaching: BTreeSet<Entity> = batch.pending.iter().map(|p| p.root).collect();
     let mut properties = world.query::<(&RigidBody, PropertyQuery)>();
     for &(order, root) in ordered {
-        if detaching.contains(&root) {
+        if detaching.contains(&root) || is_held(world, root) {
             continue;
         }
         let (Some(state), Some(handle)) = (

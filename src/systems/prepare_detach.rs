@@ -14,7 +14,9 @@ use bevy::transform::components::Transform;
 use oxijolt::{BodyId, BodySettings, MotionType, ShapeError};
 
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
-use crate::compound_sync::{CompoundMember, CompoundRoot, ISLAND_REVISION, MemberInput, Snapshot};
+use crate::compound_sync::{
+    CompoundMember, CompoundRoot, ISLAND_REVISION, MemberInput, Snapshot, is_held,
+};
 use crate::compounds::{
     CompoundError, ConstraintBlocker, DetachError, DetachFailed, DetachQueue, DetachRequest,
 };
@@ -144,6 +146,9 @@ fn check_detach(
     if world.get::<CompoundRoot>(parent).is_none() {
         return Err((Some(parent), DetachError::NotCompoundChild(children[0])));
     }
+    if is_held(world, parent) {
+        return Err((Some(parent), DetachError::ParentNotRoot));
+    }
     if let DetachRequest::Collider { child, .. } = request
         && let Some(scale) = world.get::<Transform>(*child).map(|t| t.scale)
         && scale != Vec3::ONE
@@ -179,7 +184,7 @@ fn check_detach(
 }
 
 /// Why the active detach of `root` can no longer run, checked against its current members (the
-/// inputs its build reads), its motion type and the island's destination.
+/// inputs its build reads), its `ChildOf`, its motion type and the island's destination.
 pub(crate) fn revalidate(
     world: &World,
     root: Entity,
@@ -189,6 +194,9 @@ pub(crate) fn revalidate(
     let target = request.target();
     if world.get_entity(target).is_err() {
         return Some(DetachError::TargetGone(target));
+    }
+    if is_held(world, root) {
+        return Some(DetachError::ParentNotRoot);
     }
     let member = |child: Entity| members.iter().find(|m| m.entity == child);
     if let Some(child) = request
@@ -307,6 +315,7 @@ pub(crate) fn detach_error(error: CompoundError, target: Entity) -> DetachError 
         },
         CompoundError::UsedByConstraint(blockers) => DetachError::UsedByConstraint(blockers),
         CompoundError::Native(error) => DetachError::Native(error),
+        CompoundError::NotRoot => DetachError::ParentNotRoot,
     }
 }
 

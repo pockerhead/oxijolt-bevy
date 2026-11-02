@@ -220,6 +220,11 @@ pub enum DetachError {
     /// waiting on it, and every one accepted for it later while it stays so, is refused in the
     /// `Prepare` that sees it.
     ParentNotCreated,
+    /// The parent has a body and gained a `ChildOf`, when the command is applied or at any later
+    /// `Prepare` before the detach runs. Bodies are roots only: such a parent keeps its body and
+    /// its geometry, and refuses every detach (reported as
+    /// [`CompoundRebuildFailed`] with [`CompoundError::NotRoot`]), until it loses the `ChildOf`.
+    ParentNotRoot,
     /// Constraints use the parent body, so its shape cannot change. Every constraint that names
     /// the parent blocks it, enabled or [`JointDisabled`](crate::JointDisabled). Remove the joint
     /// entities and queue the command again, in the same update or later: the next `Prepare`
@@ -268,6 +273,7 @@ impl fmt::Display for DetachError {
             }
             Self::ParentGone => write!(f, "the parent stopped being a compound body"),
             Self::ParentNotCreated => write!(f, "the parent has no body and cannot get one"),
+            Self::ParentNotRoot => write!(f, "the parent has a ChildOf; bodies are roots only"),
             Self::EmptyParent => write!(f, "the parent would keep no child"),
             Self::Child { child, error } => write!(f, "child {child}: {error}"),
             Self::Native(error) => write!(f, "oxijolt refused the new body: {error}"),
@@ -325,6 +331,14 @@ pub enum CompoundError {
     UsedByConstraint(Vec<ConstraintBlocker>),
     /// oxijolt refused the new shape on the body.
     Native(BodyError),
+    /// The body gained a `ChildOf`. Bodies are roots only, so it is held as it is: it keeps its
+    /// native body, its geometry and its children's membership, gets no rebuild, and refuses
+    /// every detach with [`DetachError::ParentNotRoot`]. Reported once until it loses the `ChildOf`;
+    /// removing the `ChildOf` makes it a compound root again, rebuilt from its current
+    /// children. While held, its geometry still contains members removed since, so
+    /// [`JoltEntities::collider_of`](crate::JoltEntities::collider_of) can return an entity that no
+    /// longer exists.
+    NotRoot,
 }
 
 impl fmt::Display for CompoundError {
@@ -338,6 +352,7 @@ impl fmt::Display for CompoundError {
                 write!(f, "{} constraint(s) use the body", blockers.len())
             }
             Self::Native(error) => write!(f, "oxijolt refused the new shape: {error}"),
+            Self::NotRoot => write!(f, "the body has a ChildOf; bodies are roots only"),
         }
     }
 }

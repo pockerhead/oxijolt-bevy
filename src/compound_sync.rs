@@ -4,17 +4,23 @@
 //! A root is an entity with a `RigidBody` and no `ChildOf`. Its members are its direct children
 //! (`Children`) with a `Collider`, no `RigidBody` and a spawn sequence, ordered by
 //! `(OrderKey, SpawnSeq)`. Deeper descendants are ignored.
+//!
+//! A root with a body that gains `ChildOf` is held: it keeps its body, its geometry and its
+//! members, is neither rescanned nor rebuilt, and refuses detaches with
+//! [`DetachError::ParentNotRoot`], until it loses `ChildOf` again.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::{HookContext, Insert, Remove};
 use bevy::ecs::observer::On;
+use bevy::ecs::query::With;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Query, ResMut};
-use bevy::ecs::world::DeferredWorld;
+use bevy::ecs::world::{DeferredWorld, World};
 use bevy::math::{Quat, Vec3};
 use bevy::tasks::Task;
 use bevy::transform::components::Transform;
@@ -24,6 +30,7 @@ use crate::components::RigidBody;
 use crate::compounds::{CompoundError, DetachError, DetachFailed, DetachQueue, DetachRequest};
 use crate::convert::{quat_to_jolt, vec3_to_jolt};
 use crate::engine::{CompoundRevision, DetachShape, OrderKey, SpawnSeq};
+use crate::ownership::BodyHandle;
 
 /// Marks a collider as a member of the compound of `parent`. Written only by `Prepare`.
 ///
@@ -75,6 +82,37 @@ pub(crate) fn rigid_body_inserted(
     if let Ok(member) = members.get(on.entity) {
         dirty.0.insert(member.parent);
     }
+}
+
+/// Observer: a compound root that gains `ChildOf` is held, one that loses it is rescanned.
+pub(crate) fn root_parent_inserted(
+    on: On<Insert<ChildOf>>,
+    roots: Query<(), With<CompoundRoot>>,
+    mut dirty: ResMut<DirtyCompounds>,
+) {
+    if roots.contains(on.entity) {
+        dirty.0.insert(on.entity);
+    }
+}
+
+/// Observer: see [`root_parent_inserted`].
+pub(crate) fn root_parent_removed(
+    on: On<Remove<ChildOf>>,
+    roots: Query<(), With<CompoundRoot>>,
+    mut dirty: ResMut<DirtyCompounds>,
+) {
+    if roots.contains(on.entity) {
+        dirty.0.insert(on.entity);
+    }
+}
+
+/// Whether `root` is a held compound root: it has a body and a `ChildOf`.
+pub(crate) fn is_held(world: &World, root: Entity) -> bool {
+    world.get_entity(root).is_ok_and(|entity| {
+        entity.contains::<CompoundRoot>()
+            && entity.contains::<BodyHandle>()
+            && entity.contains::<ChildOf>()
+    })
 }
 
 /// One member as a build reads it.

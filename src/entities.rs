@@ -79,7 +79,10 @@ impl JoltEntities<'_, '_> {
     /// geometry, so it is valid for ids taken since the last
     /// [`PhysicsSystems::Prepare`](crate::PhysicsSystems::Prepare) (queries, the last step's
     /// contacts). `None` as for [`entity_of`](Self::entity_of), or for an id that leads to no
-    /// child of the current geometry.
+    /// child of the current geometry. The geometry still holds a child that was despawned or left
+    /// the compound until the rebuild lands, and for as long as the root is held
+    /// ([`CompoundError::NotRoot`](crate::CompoundError::NotRoot)), so the entity returned may no
+    /// longer exist.
     pub fn collider_of(&self, id: BodyId, sub_shape: SubShapeId) -> Option<Entity> {
         self.entity_of(id)?;
         Entity::try_from_bits(self.world.engine().collider_of(id, sub_shape)?)

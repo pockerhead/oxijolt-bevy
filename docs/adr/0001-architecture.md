@@ -301,7 +301,12 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
 - **Roots only in 0.1.** A `RigidBody` with `ChildOf` is not created; it gets a `BodyNotRoot` diagnostic.
   Reason: `GlobalTransform` propagates only in `PostStartup` and `PostUpdate`
   ([plugins.rs#L27-L46](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_transform/src/plugins.rs#L27-L46)),
-  so it is stale inside `FixedMain`. glTF and other non-body parents are revisited with M10.
+  so it is stale inside `FixedMain`. glTF and other non-body parents are revisited with M10. The check is at
+  creation: a body that gains a `ChildOf` later keeps its body. A compound root in that state is held
+  (amended after M10): it keeps its body, geometry and members, gets no rebuild or shape commit, reports
+  `CompoundError::NotRoot` once, and refuses every detach with `DetachError::ParentNotRoot` until it loses
+  the `ChildOf`. Removing its body instead was rejected: a body a constraint names cannot be removed, and the
+  plugin never removes joints.
 - **Compound children.** A `Collider` without `RigidBody` whose `ChildOf` is a body is a compound child (direct
   children only). Child order is `OrderKey`, then spawn order (amended in M10: a root's own `Collider` is the
   first child, at identity). `CompoundChild::user_data` holds the slot in the body's child table

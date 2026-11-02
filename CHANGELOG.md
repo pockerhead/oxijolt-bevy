@@ -76,6 +76,12 @@ All notable changes to this crate are documented here. The format follows
   detaches of a parent that stops being a compound body while they wait, and
   `DetachError::ParentNotCreated` those of a parent whose body creation is refused or whose geometry cannot
   be built.
+- A compound root with a body that gains a `ChildOf` is held: it keeps its body, its geometry and its
+  children, gets no rebuild, and is reported once as `CompoundRebuildFailed` with the new variant
+  `CompoundError::NotRoot`. Its waiting detaches, and any queued while it is held, are refused with the new
+  variant `DetachError::ParentNotRoot`. Removing the `ChildOf` rebuilds it from its current children. Before,
+  a waiting detach still ran from such a root, and the root then lost its children and reported
+  `CompoundError::EmptyParent` while its body kept their geometry.
 - `StepEvents::collider` and `StepEvents::collider_before_rebuild`, and `JoltEntities::collider_of`: the
   collider entity a body and sub-shape id lead to.
 - `JoltDiagnostics::compound_rebuilds()`, `stale_compound_builds()` and `late_compound_builds()`.

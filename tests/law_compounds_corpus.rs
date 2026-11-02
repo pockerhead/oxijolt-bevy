@@ -3,7 +3,8 @@
 //! is still waiting at the end of the run. While the commands wait, each sequence mixes `RigidBody`
 //! removal and re-insertion, root and child scale changes, parent motion-type changes, despawns of
 //! roots, children and destinations, `ChildOf`, `Collider` and children on an island destination,
-//! roots whose creation is refused and geometries that cannot be built.
+//! roots whose creation is refused, geometries that cannot be built, and roots that gain or lose a
+//! `ChildOf`.
 
 mod compounds_support;
 mod support;
@@ -124,7 +125,7 @@ fn detach(app: &mut App, scene: &mut Scene, child: Entity) {
 /// Applies one random edit.
 fn edit(app: &mut App, scene: &mut Scene, rng: &mut Rng) {
     let roots = Scene::alive(app, &scene.roots);
-    match rng.below(12) {
+    match rng.below(13) {
         0 | 1 => {
             let free = scene.free_children(app);
             if let Some(child) = rng.pick(&free) {
@@ -235,6 +236,17 @@ fn edit(app: &mut App, scene: &mut Scene, rng: &mut Rng) {
             let children = spawn_root(app, scene, x, if kind == 0 { 2.0 } else { 1.0 }, kind == 1);
             detach(app, scene, children[0]);
         }
+        12 => {
+            // A root gains a `ChildOf` (it is held while it has a body), or loses it again.
+            if let Some(root) = rng.pick(&roots) {
+                if app.world().get::<ChildOf>(root).is_some() {
+                    app.world_mut().entity_mut(root).remove::<ChildOf>();
+                } else {
+                    let other = app.world_mut().spawn(Transform::default()).id();
+                    app.world_mut().entity_mut(root).insert(ChildOf(other));
+                }
+            }
+        }
         _ => {
             if let Some(root) = rng.pick(&roots)
                 && let Some(mut transform) = app.world_mut().get_mut::<Transform>(root)
@@ -329,6 +341,7 @@ fn law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once() {
     for expected in [
         "ParentGone",
         "ParentNotCreated",
+        "ParentNotRoot",
         "TargetGone",
         "DestinationNotEmpty",
         "MovingParent",

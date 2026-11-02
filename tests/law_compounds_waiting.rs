@@ -3,18 +3,20 @@
 //! stops being a root (its `RigidBody` removed for good or added back later, the root despawned),
 //! the parent becomes a moving body, the child is despawned, an island's destination gains a
 //! `ChildOf`, a `Collider` or a child or is despawned, the parent's body creation is refused or its
-//! geometry cannot be built. A refused request does not hold back the next one on the same parent.
+//! geometry cannot be built, the root gains a `ChildOf` (held if it has a body), the target child
+//! gains its own `RigidBody`. A refused request does not hold back the next one on the same parent.
 
 mod compounds_support;
 mod support;
 
 use bevy::prelude::*;
+use oxijolt::FixedConstraintSettings;
 use oxijolt_bevy::{
-    BodyCreationFailed, CompoundRebuildFailed, DetachCollider, DetachError, DetachFailed,
-    DetachIsland, RigidBody,
+    BodyCreationError, BodyCreationFailed, Collider, CompoundError, CompoundRebuildFailed,
+    DetachCollider, DetachError, DetachFailed, DetachIsland, FixedJoint, RigidBody,
 };
 
-use compounds_support::{body_count, collider_below, cube, spawn_compound, tick, ticks};
+use compounds_support::{body_count, collider_below, cube, rebuilds, spawn_compound, tick, ticks};
 
 /// Latency of the waiting-detach tests, steps.
 const WAIT: u32 = 3;
@@ -481,6 +483,264 @@ fn law_8_a_detach_on_a_root_that_cannot_get_a_body_is_refused() {
         );
         assert_eq!(support::body_of(&mut app, children[0]), None, "{what}");
         assert_eq!(body_count(&app), 0, "{what}");
+        support::assert_d5(&mut app);
+    }
+}
+
+/// Gives `root` a `ChildOf` to a new entity.
+fn parent_root(app: &mut App, root: Entity) {
+    let other = app.world_mut().spawn(Transform::default()).id();
+    app.world_mut().entity_mut(root).insert(ChildOf(other));
+}
+
+/// The `CompoundRebuildFailed` messages so far, as `(parent, error)`.
+fn rebuild_failures(app: &App) -> Vec<(Entity, CompoundError)> {
+    support::collected::<CompoundRebuildFailed>(app)
+        .iter()
+        .map(|f| (f.parent, f.error.clone()))
+        .collect()
+}
+
+#[test]
+fn law_8_a_root_with_a_body_that_gains_a_parent_is_held() {
+    for before_edit in 1..=WAIT {
+        // An island and a collider detach wait when the root gains a `ChildOf`: each ends in one
+        // `ParentNotRoot`, and the root keeps its body, its geometry and its children.
+        let mut app = compounds_support::app(WAIT, false);
+        let (root, children) = building(&mut app);
+        let body = support::body_of(&mut app, root);
+        let destination = app.world_mut().spawn_empty().id();
+        island(&mut app, destination, vec![children[0], children[1]]);
+        detach(&mut app, children[2]);
+        ticks(&mut app, before_edit);
+        parent_root(&mut app, root);
+        ticks(&mut app, AFTER);
+        let what = format!("parented after {before_edit} tick(s)");
+        assert_failures(
+            &app,
+            root,
+            &[
+                (destination, DetachError::ParentNotRoot),
+                (children[2], DetachError::ParentNotRoot),
+            ],
+            &what,
+        );
+        assert_eq!(
+            rebuild_failures(&app),
+            [(root, CompoundError::NotRoot)],
+            "{what}"
+        );
+        assert_eq!(support::body_of(&mut app, root), body, "{what}");
+        assert_eq!(support::body_of(&mut app, destination), None, "{what}");
+        assert_eq!(support::body_of(&mut app, children[2]), None, "{what}");
+        assert_eq!(body_count(&app), 1, "{what}");
+        for (x, child) in [0.0, 4.0, 8.0].into_iter().zip(&children) {
+            assert_eq!(collider_below(&mut app, x, 0.0), Some(*child), "{what}");
+        }
+        support::assert_d5(&mut app);
+    }
+
+    // While held: a member edit is not published, and two commands on one child queued in one
+    // update are each refused at once, neither as an overlap.
+    let mut app = compounds_support::app(WAIT, false);
+    let (root, children) = building(&mut app);
+    parent_root(&mut app, root);
+    ticks(&mut app, 2);
+    app.world_mut()
+        .get_mut::<Transform>(children[0])
+        .expect("a transform")
+        .translation
+        .x = -4.0;
+    detach(&mut app, children[1]);
+    detach(&mut app, children[1]);
+    tick(&mut app);
+    assert_failures(
+        &app,
+        root,
+        &[
+            (children[1], DetachError::ParentNotRoot),
+            (children[1], DetachError::ParentNotRoot),
+        ],
+        "two commands while held",
+    );
+    ticks(&mut app, AFTER);
+    assert_eq!(collider_below(&mut app, 0.0, 0.0), Some(children[0]));
+    assert_eq!(collider_below(&mut app, -4.0, 0.0), None);
+    assert_eq!(rebuild_failures(&app), [(root, CompoundError::NotRoot)]);
+
+    // Released: the root is rebuilt from its current children and detaches run again.
+    app.world_mut().entity_mut(root).remove::<ChildOf>();
+    ticks(&mut app, AFTER);
+    assert_eq!(collider_below(&mut app, 0.0, 0.0), None);
+    assert_eq!(collider_below(&mut app, -4.0, 0.0), Some(children[0]));
+    detach(&mut app, children[1]);
+    ticks(&mut app, AFTER);
+    assert_eq!(failed(&app).len(), 2, "{:?}", failed(&app));
+    assert!(support::body_of(&mut app, children[1]).is_some());
+    assert_eq!(rebuild_failures(&app), [(root, CompoundError::NotRoot)]);
+
+    // Held again: reported again.
+    parent_root(&mut app, root);
+    ticks(&mut app, 2);
+    assert_eq!(
+        rebuild_failures(&app),
+        [
+            (root, CompoundError::NotRoot),
+            (root, CompoundError::NotRoot)
+        ]
+    );
+    support::assert_d5(&mut app);
+
+    // Held, released with nothing to rebuild, held again: reported once per hold.
+    let mut app = compounds_support::app(WAIT, false);
+    let (root, _) = building(&mut app);
+    for _ in 0..2 {
+        parent_root(&mut app, root);
+        ticks(&mut app, 2);
+        app.world_mut().entity_mut(root).remove::<ChildOf>();
+        ticks(&mut app, 2);
+    }
+    assert_eq!(
+        rebuild_failures(&app),
+        [
+            (root, CompoundError::NotRoot),
+            (root, CompoundError::NotRoot)
+        ]
+    );
+    assert_eq!(rebuilds(&app), 0);
+    support::assert_d5(&mut app);
+}
+
+#[test]
+fn law_8_a_root_without_a_body_that_gains_a_parent_is_not_held() {
+    // Only a root with a body is held. A detach waits on a root whose body is not created yet; the
+    // root then gains a `ChildOf`: it stops being a compound root, and the detach ends in one
+    // `ParentGone`, not `ParentNotRoot`.
+    let mut app = compounds_support::app(WAIT, false);
+    let (root, children) = spawn_compound(
+        &mut app,
+        RigidBody::Static,
+        at(0.0, 0.0, 0.0),
+        [0.0, 4.0, 8.0]
+            .map(|x| (cube(0.5), at(x, 0.0, 0.0)))
+            .to_vec(),
+    );
+    tick(&mut app);
+    detach(&mut app, children[1]);
+    tick(&mut app);
+    assert_eq!(
+        support::body_of(&mut app, root),
+        None,
+        "GATE broken: the root already has a body"
+    );
+    parent_root(&mut app, root);
+    ticks(&mut app, AFTER);
+    assert_one_failure(&app, children[1], root, DetachError::ParentGone, "bodiless");
+    assert_eq!(rebuild_failures(&app), []);
+    assert_eq!(body_count(&app), 0);
+    support::assert_d5(&mut app);
+}
+
+#[test]
+fn law_8_a_held_root_gets_no_shape_commit_after_its_constraints_go() {
+    // A rebuild blocked by a weld is built but not committed; the root is then held and the weld
+    // removed: the built geometry is not committed until the root loses its `ChildOf`.
+    let mut app = compounds_support::app(1, false);
+    let (root, children) = building(&mut app);
+    let ball = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.25).expect("valid sphere"),
+            at(20.0, 3.0, 0.0),
+        ))
+        .id();
+    let weld = FixedConstraintSettings::new(
+        oxijolt::RVec3::new(20.0, 3.0, 0.0),
+        oxijolt::Vec3::new(1.0, 0.0, 0.0),
+        oxijolt::Vec3::new(0.0, 1.0, 0.0),
+    );
+    let joint = app
+        .world_mut()
+        .spawn(FixedJoint::new(root, ball, weld))
+        .id();
+    ticks(&mut app, 2);
+    assert!(
+        support::joint_of(&mut app, joint).is_some(),
+        "GATE broken: no weld"
+    );
+    app.world_mut()
+        .get_mut::<Transform>(children[0])
+        .expect("a transform")
+        .translation
+        .x = -4.0;
+    ticks(&mut app, 3);
+    assert!(
+        matches!(
+            rebuild_failures(&app).as_slice(),
+            [(parent, CompoundError::UsedByConstraint(_))] if *parent == root
+        ),
+        "GATE broken: the weld did not block the rebuild: {:?}",
+        rebuild_failures(&app)
+    );
+    parent_root(&mut app, root);
+    tick(&mut app);
+    app.world_mut().despawn(joint);
+    ticks(&mut app, 4);
+    assert_eq!(collider_below(&mut app, 0.0, 0.0), Some(children[0]));
+    assert_eq!(collider_below(&mut app, -4.0, 0.0), None);
+
+    app.world_mut().entity_mut(root).remove::<ChildOf>();
+    ticks(&mut app, 4);
+    assert_eq!(collider_below(&mut app, -4.0, 0.0), Some(children[0]));
+    support::assert_d5(&mut app);
+}
+
+#[test]
+fn law_8_a_compound_child_that_gains_its_own_rigid_body_leaves_the_compound() {
+    // A child that is not waiting: the root is rebuilt without it, and it gets no body (it has a
+    // `ChildOf`).
+    let mut app = compounds_support::app(WAIT, false);
+    let (root, children) = building(&mut app);
+    app.world_mut()
+        .entity_mut(children[1])
+        .insert(RigidBody::Static);
+    ticks(&mut app, AFTER);
+    assert_eq!(collider_below(&mut app, 4.0, 0.0), None);
+    assert_eq!(collider_below(&mut app, 0.0, 0.0), Some(children[0]));
+    assert_eq!(support::body_of(&mut app, children[1]), None);
+    assert_eq!(body_count(&app), 1);
+    assert!(
+        support::collected::<BodyCreationFailed>(&app)
+            .iter()
+            .any(|f| f.entity == children[1] && f.error == BodyCreationError::NotRoot),
+        "{:?}",
+        support::collected::<BodyCreationFailed>(&app)
+    );
+    assert!(support::body_of(&mut app, root).is_some());
+    support::assert_d5(&mut app);
+
+    // The target of a waiting detach: one `NotCompoundChild`, and it gets no body.
+    for before_edit in 1..=WAIT {
+        let mut app = compounds_support::app(WAIT, false);
+        let (root, children) = building(&mut app);
+        detach(&mut app, children[1]);
+        ticks(&mut app, before_edit);
+        app.world_mut()
+            .entity_mut(children[1])
+            .insert(RigidBody::Static);
+        ticks(&mut app, AFTER);
+        let what = format!("RigidBody after {before_edit} tick(s)");
+        assert_one_failure(
+            &app,
+            children[1],
+            root,
+            DetachError::NotCompoundChild(children[1]),
+            &what,
+        );
+        assert_eq!(support::body_of(&mut app, children[1]), None, "{what}");
+        assert_eq!(body_count(&app), 1, "{what}");
+        assert_eq!(collider_below(&mut app, 4.0, 0.0), None, "{what}");
         support::assert_d5(&mut app);
     }
 }
