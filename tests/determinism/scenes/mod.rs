@@ -2,6 +2,7 @@
 //! tick, and the power witnesses the parent checks after the equality verdict.
 
 mod box_stack;
+mod breakable_tower;
 mod deferred_colliders;
 mod despawn_after_events;
 mod forces_and_impulses;
@@ -31,6 +32,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::DeferredColliders => deferred_colliders::install(app),
         Scene::LiveProperties => live_properties::install(app),
         Scene::Joints => joints::install(app),
+        Scene::BreakableTower => breakable_tower::install(app),
     }
 }
 
@@ -45,6 +47,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::DeferredColliders => deferred_colliders::expected(step),
         Scene::LiveProperties => live_properties::expected(step),
         Scene::Joints => joints::expected(step),
+        Scene::BreakableTower => breakable_tower::expected(step),
     };
     labels.sort_unstable();
     labels
@@ -54,6 +57,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
 pub fn expected_joint_labels(scene: Scene, step: u64) -> Vec<u32> {
     match scene {
         Scene::Joints => joints::expected_joints(step),
+        Scene::BreakableTower => breakable_tower::expected_joints(step),
         _ => Vec::new(),
     }
 }
@@ -75,8 +79,22 @@ pub fn layers(scene: Scene) -> Option<CollisionLayers> {
     (scene == Scene::LiveProperties).then(live_properties::layers)
 }
 
-/// The scene's power witnesses over the compared rows; `rows[0]` is the reference.
+/// The break cap a scene sets through `JoltSettings::with_max_breaks_per_step`, `None` for the
+/// default.
+pub fn max_breaks_per_step(scene: Scene) -> Option<u32> {
+    (scene == Scene::BreakableTower).then_some(breakable_tower::CAP)
+}
+
+/// The scene's power witnesses over the compared rows of one substeps group; `rows[0]` is the
+/// reference.
 pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String> {
+    let substeps = rows.first().ok_or("no rows")?.0.substeps;
+    if let Some((request, _)) = rows.iter().find(|(r, _)| r.substeps != substeps) {
+        return Err(format!(
+            "GATE broken: mixed substeps groups ({} in a group of {substeps})",
+            request.encode()
+        ));
+    }
     match scene {
         Scene::BoxStack => box_stack::witnesses(rows),
         Scene::ParallelSpawners => parallel_spawners::witnesses(rows),
@@ -86,6 +104,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::DeferredColliders => deferred_colliders::witnesses(rows),
         Scene::LiveProperties => live_properties::witnesses(rows),
         Scene::Joints => joints::witnesses(rows),
+        Scene::BreakableTower => breakable_tower::witnesses(rows),
     }
 }
 
@@ -98,13 +117,15 @@ fn row(rows: &[(Request, Report)], jobs: Jobs, chunk: u32) -> Result<&Report, St
 }
 
 /// A static ground slab whose top face is at y = 0.
-fn spawn_ground(world: &mut World) {
-    world.spawn((
-        RigidBody::Static,
-        Collider::cuboid(Vec3::new(40.0, 0.5, 40.0)).expect("valid ground"),
-        Transform::from_xyz(0.0, -0.5, 0.0),
-        Label(GROUND),
-    ));
+fn spawn_ground(world: &mut World) -> Entity {
+    world
+        .spawn((
+            RigidBody::Static,
+            Collider::cuboid(Vec3::new(40.0, 0.5, 40.0)).expect("valid ground"),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            Label(GROUND),
+        ))
+        .id()
 }
 
 /// A cube of half extent 0.5 m.

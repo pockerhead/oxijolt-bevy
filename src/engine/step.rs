@@ -60,6 +60,10 @@ impl Engine {
     /// Steps the world once and takes its events into a batch stamped `stamp`. The batch also holds
     /// the activations recorded since the last take (creation, wake, removal).
     ///
+    /// Immediately before the native step it records which breakable joints have an active
+    /// endpoint; after a successful step it adds the joints of the bodies the step put to sleep.
+    /// Together they are the joints the next break pass evaluates (empty after a failed step).
+    ///
     /// # Errors
     ///
     /// The native [`StepError`]; then the world did not advance and no event is taken.
@@ -70,7 +74,15 @@ impl Engine {
         stamp: u64,
     ) -> Result<StepReport, StepError> {
         self.deactivated.clear();
-        let report = self.world.step_with_collision_steps(dt, substeps)?;
+        self.breakables.begin_step();
+        self.breakables.snapshot(&self.world);
+        let report = match self.world.step_with_collision_steps(dt, substeps) {
+            Ok(report) => report,
+            Err(error) => {
+                self.breakables.begin_step();
+                return Err(error);
+            }
+        };
         let events = self.world.take_events();
         self.deactivated
             .extend(events.activations.iter().filter_map(|event| match event {
@@ -79,6 +91,7 @@ impl Engine {
             }));
         self.deactivated.sort_by_key(|id| id.to_raw());
         self.deactivated.dedup();
+        self.breakables.admit_deactivated(&self.deactivated);
         self.facts.push(StepFacts {
             step: stamp,
             maintenance: false,

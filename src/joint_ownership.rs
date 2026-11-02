@@ -4,9 +4,10 @@ use bevy::ecs::component::Component;
 use bevy::ecs::lifecycle::HookContext;
 use bevy::ecs::world::DeferredWorld;
 use bevy::log::error;
-use oxijolt::AnyConstraintId;
+use oxijolt::{AnyConstraintId, ConstraintType};
 
-use crate::engine::Engine;
+use crate::breakables::{BreakableJoint, BreakableJointError};
+use crate::engine::{Engine, SolverValues};
 use crate::joints::JointAuthoring;
 use crate::ownership::assign_spawn_seq;
 use crate::resource::JoltWorld;
@@ -27,6 +28,63 @@ pub(crate) struct JointHandle(pub(crate) AnyConstraintId);
 pub(crate) struct JointSync {
     pub(crate) enabled: bool,
     pub(crate) authored: JointAuthoring,
+}
+
+/// The breakable state `Prepare` last applied for one entity with [`BreakableJoint`]: the native
+/// joint it registered, the value it saw, and what came of it, so each value is handled and
+/// reported once.
+#[derive(Component, Clone, Copy, Debug)]
+#[component(clone_behavior = Ignore)]
+pub(crate) struct BreakableSync {
+    pub(crate) joint: Option<AnyConstraintId>,
+    pub(crate) authored: BreakableJoint,
+    pub(crate) outcome: BreakableOutcome,
+}
+
+impl BreakableSync {
+    /// Value equality with bit-equal floats.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.joint == other.joint
+            && self.authored.same_bits(&other.authored)
+            && self.outcome.same(&other.outcome)
+    }
+}
+
+/// What `Prepare` did with a [`BreakableJoint`] value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BreakableOutcome {
+    /// Registered for the joint in [`BreakableSync::joint`].
+    Registered,
+    /// The value is invalid.
+    Rejected(BreakableJointError),
+    /// The entity holds a joint kind that cannot break.
+    Unsupported(ConstraintType),
+    /// No native fixed joint yet (or several kinds); retried every `Prepare`.
+    Waiting,
+}
+
+impl BreakableOutcome {
+    /// Equality by variant and kind; a rejection's error follows from the value, so its payload is
+    /// not compared (it may be NaN).
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Registered, Self::Registered)
+            | (Self::Rejected(_), Self::Rejected(_))
+            | (Self::Waiting, Self::Waiting) => true,
+            (Self::Unsupported(a), Self::Unsupported(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// The solver values of one native joint: the values it had after creation (`baseline`, read before
+/// the plugin's first write to it) and the values last applied.
+#[derive(Component, Clone, Copy, Debug)]
+#[component(clone_behavior = Ignore)]
+pub(crate) struct JointSolverSync {
+    pub(crate) joint: AnyConstraintId,
+    pub(crate) baseline: SolverValues,
+    pub(crate) applied: SolverValues,
 }
 
 /// The creation inputs of a joint creation that failed or was rejected, so it is retried only

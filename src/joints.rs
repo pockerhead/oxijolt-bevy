@@ -443,6 +443,8 @@ impl RackAndPinionJoint {
 ///   creation; removing it allows a new creation attempt.
 /// - The plugin inserts it on an orphaned joint ([`JointOrphaned`](crate::JointOrphaned)), so the
 ///   orphan is not recreated against whatever its entities hold next.
+/// - The break pass inserts it on a joint that broke ([`JointBroken`](crate::JointBroken)); the
+///   native joint is already disabled then, and removing the marker enables it again.
 ///
 /// Toggling it is not an edit of the joint's settings and is not reported. Changes are applied in
 /// ascending native constraint id order, never in entity order.

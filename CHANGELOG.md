@@ -11,8 +11,8 @@ All notable changes to this crate are documented here. The format follows
 - `JoltSettings::jobs(choice)` is renamed `JoltSettings::with_jobs(choice)`, and
   `JoltSettings::substeps(n)` is renamed `JoltSettings::with_substeps(n)`. The names `jobs()` and
   `substeps()` are now read-only getters.
-- The `Debug` output of `JoltSettings` changed (it now holds the layer table). Read the settings through the
-  getters instead of parsing `Debug`.
+- The `Debug` output of `JoltSettings` changed (it now holds the layer table and the break cap). Read the
+  settings through the getters instead of parsing `Debug`.
 - The layer table of `JoltSettings` (`with_layers`, default `CollisionLayers::default()`) replaces any table
   set on the `WorldSettings` given to `JoltSettings::new`, as the job system already did.
 - `BodyInputError` has new variants, one per property: `Friction`, `Restitution`, `CollisionLayer`,
@@ -46,6 +46,17 @@ All notable changes to this crate are documented here. The format follows
 - `OwnershipReport::live_joints_without_handle` and `OwnershipReport::invalid_joint_handles`, both checked by
   `is_consistent()`.
 - Example `joints`.
+- `BreakableJoint { max_force, max_torque, confirm_steps }` on a `FixedJoint`: the weld breaks (native
+  disable, `JointDisabled`, one `JointBroken` message) after `confirm_steps` consecutive samples over a limit,
+  with force and torque taken over the last collision step (`dt / substeps`, any substep count). Invalid
+  limits are reported once as `BreakableJointRejected` (`BreakableJointError`); a `BreakableJoint` on another
+  joint kind is reported once as `UnsupportedBreakable`.
+- `JoltSettings::with_max_breaks_per_step` and the getter `max_breaks_per_step()` (default `u32::MAX`): the
+  most welds one physics step breaks, the most severe first.
+- `JoltDiagnostics::breakables_visited()`: breakable joints evaluated in the last break pass.
+- `JointSolverOverrides { priority, velocity_steps_override, position_steps_override }` on any joint kind,
+  applied at creation and live through oxijolt's per-constraint solver setters.
+- Example `breakables`.
 
 ### Changed
 

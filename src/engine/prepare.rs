@@ -209,6 +209,7 @@ impl Engine {
             Ok(()) => {
                 self.joints.remove(id.to_raw());
                 self.joint_removals.remove(&id);
+                self.deregister_breakable(id);
                 report.removed_joints.push((owner, id));
                 if !requested {
                     report

@@ -7,6 +7,7 @@ use bevy::ecs::message::{message_update_system, signal_message_update_system};
 use bevy::ecs::schedule::IntoScheduleConfigs;
 use oxijolt::{CollisionLayers, PhysicsWorld, WorldSettings};
 
+use crate::breakables::{BreakableJointRejected, JointBroken, UnsupportedBreakable};
 use crate::diagnostics::{
     BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, JoltDiagnostics,
 };
@@ -23,8 +24,8 @@ use crate::schedule::{
     PhysicsPaused, PhysicsStep, PhysicsSystems, StepConfig, TickPlan, step_executed, tick_steps,
 };
 use crate::systems::{
-    prepare, publish_events, reset_frame_counters, step, sync_from_physics, sync_properties,
-    sync_to_physics,
+    break_joints, prepare, publish_events, reset_frame_counters, step, sync_from_physics,
+    sync_properties, sync_to_physics,
 };
 
 /// Configuration of [`JoltPlugin`].
@@ -35,10 +36,12 @@ use crate::systems::{
 /// comes from [`JoltSettings::with_jobs`], which replaces any job system set in `world`, and the
 /// collision layer table from [`JoltSettings::with_layers`], which replaces any table set in
 /// `world`. `JoltSettings::default()` uses `WorldSettings::default()`, one collision step per
-/// physics step, [`JobSystemChoice::default`] and [`CollisionLayers::default`].
+/// physics step, [`JobSystemChoice::default`], [`CollisionLayers::default`] and no cap on joint
+/// breaks per step.
 ///
 /// Every builder-set value reads back through a getter: [`jobs`](Self::jobs),
-/// [`substeps`](Self::substeps), [`layers`](Self::layers) and [`world`](Self::world).
+/// [`substeps`](Self::substeps), [`layers`](Self::layers),
+/// [`max_breaks_per_step`](Self::max_breaks_per_step) and [`world`](Self::world).
 ///
 /// ```
 /// use oxijolt_bevy::oxijolt::CollisionLayers;
@@ -57,6 +60,7 @@ pub struct JoltSettings {
     substeps: u32,
     jobs: JobSystemChoice,
     layers: CollisionLayers,
+    max_breaks_per_step: u32,
 }
 
 impl Default for JoltSettings {
@@ -76,6 +80,7 @@ impl JoltSettings {
             substeps: 1,
             jobs: JobSystemChoice::default(),
             layers: CollisionLayers::default(),
+            max_breaks_per_step: u32::MAX,
         }
     }
 
@@ -164,6 +169,25 @@ impl JoltSettings {
         self
     }
 
+    /// The most [`BreakableJoint`](crate::BreakableJoint)s that break in one physics step; default
+    /// `u32::MAX` (no cap). When more joints are confirmed over their limits in a step, the ones
+    /// with the highest `max(force / max_force, torque / max_torque)` break, ties by ascending
+    /// native constraint id; the others break later only if they stay over their limits. 0 means
+    /// nothing breaks, while sampling and confirmation still run.
+    ///
+    /// ```
+    /// use oxijolt_bevy::JoltSettings;
+    ///
+    /// assert_eq!(JoltSettings::default().max_breaks_per_step(), u32::MAX);
+    /// let settings = JoltSettings::default().with_max_breaks_per_step(16);
+    /// assert_eq!(settings.max_breaks_per_step(), 16);
+    /// ```
+    #[must_use]
+    pub fn with_max_breaks_per_step(mut self, max: u32) -> Self {
+        self.max_breaks_per_step = max;
+        self
+    }
+
     /// The job system the plugin applies, set by [`with_jobs`](Self::with_jobs).
     pub fn jobs(&self) -> JobSystemChoice {
         self.jobs
@@ -179,6 +203,12 @@ impl JoltSettings {
     /// It replaces any table on [`world`](Self::world).
     pub fn layers(&self) -> &CollisionLayers {
         &self.layers
+    }
+
+    /// The cap on joint breaks per physics step, set by
+    /// [`with_max_breaks_per_step`](Self::with_max_breaks_per_step).
+    pub fn max_breaks_per_step(&self) -> u32 {
+        self.max_breaks_per_step
     }
 
     /// The base world settings as given to [`new`](Self::new). The plugin replaces their job
@@ -221,6 +251,7 @@ impl JoltSettings {
 pub struct JoltPlugin {
     world: Mutex<Option<PhysicsWorld>>,
     substeps: u32,
+    max_breaks_per_step: u32,
 }
 
 impl JoltPlugin {
@@ -249,6 +280,7 @@ impl JoltPlugin {
         Ok(Self {
             world: Mutex::new(Some(world)),
             substeps: settings.substeps,
+            max_breaks_per_step: settings.max_breaks_per_step,
         })
     }
 }
@@ -269,6 +301,7 @@ impl Plugin for JoltPlugin {
         app.insert_resource(JoltWorld::new(Engine::new(world)))
             .insert_resource(StepConfig {
                 substeps: self.substeps,
+                max_breaks_per_step: self.max_breaks_per_step,
             })
             .init_resource::<SpawnCounter>()
             .init_resource::<PhysicsStep>()
@@ -282,6 +315,9 @@ impl Plugin for JoltPlugin {
             .add_message::<JointRemovalFailed>()
             .add_message::<JointOrphaned>()
             .add_message::<JointLiveChangeUnsupported>()
+            .add_message::<UnsupportedBreakable>()
+            .add_message::<BreakableJointRejected>()
+            .add_message::<JointBroken>()
             .add_message::<CollisionStart>()
             .add_message::<CollisionEnd>()
             .add_message::<StepEvents>()
@@ -319,6 +355,9 @@ impl Plugin for JoltPlugin {
                         .run_if(step_executed),
                     publish_events
                         .in_set(PhysicsSystems::Events)
+                        .run_if(step_executed),
+                    break_joints
+                        .in_set(PhysicsSystems::Breakables)
                         .run_if(step_executed),
                 ),
             )

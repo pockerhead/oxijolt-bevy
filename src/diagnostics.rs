@@ -51,9 +51,17 @@ pub struct JoltDiagnostics {
     pub(crate) duplicate_stable_ids: Vec<(StableId, Vec<Entity>)>,
     pub(crate) joint_removal_failures: Vec<JointRemovalFailure>,
     pub(crate) duplicate_joint_stable_ids: Vec<(StableId, Vec<Entity>)>,
+    pub(crate) breakables_visited: usize,
 }
 
 impl JoltDiagnostics {
+    /// How many breakable joints the last executed break pass evaluated: registered, enabled, and
+    /// with an endpoint active before the step or put to sleep by it. Sleeping joints and joints
+    /// woken by a collision inside the step are not counted. Unchanged on ticks without a step.
+    pub fn breakables_visited(&self) -> usize {
+        self.breakables_visited
+    }
+
     /// The report of the last executed step, `None` before the first one. A report that is not
     /// [`is_complete`](StepReport::is_complete) means Jolt dropped contacts because a fixed-size
     /// buffer of the world settings was full.

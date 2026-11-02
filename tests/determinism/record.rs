@@ -8,9 +8,10 @@ use bevy::prelude::*;
 use bevy::tasks::ComputeTaskPool;
 use oxijolt::BodyId;
 use oxijolt_bevy::{
-    BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, CollisionEnd, CollisionSide,
-    CollisionStart, JointCreationFailed, JointImpulses, JointOrphaned, JointRemovalFailed,
-    JoltDiagnostics, JoltEntities, JoltWorld, PhysicsStep, PhysicsSystems, StepEvents,
+    BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, BreakableJointRejected, CollisionEnd,
+    CollisionSide, CollisionStart, JointBroken, JointCreationFailed, JointImpulses, JointOrphaned,
+    JointRemovalFailed, JoltDiagnostics, JoltEntities, JoltWorld, PhysicsStep, PhysicsSystems,
+    StepEvents, UnsupportedBreakable,
 };
 
 use super::{
@@ -119,6 +120,9 @@ pub fn build(request: &Request) -> App {
     support::collect::<JointCreationFailed>(&mut app);
     support::collect::<JointRemovalFailed>(&mut app);
     support::collect::<JointOrphaned>(&mut app);
+    support::collect::<UnsupportedBreakable>(&mut app);
+    support::collect::<BreakableJointRejected>(&mut app);
+    support::collect::<JointBroken>(&mut app);
     let mut recording = Recording::default();
     recording.meta.pool_threads = pool_threads;
     app.insert_resource(recording)
@@ -142,6 +146,7 @@ struct Messages<'w, 's> {
     batches: MessageReader<'w, 's, StepEvents>,
     starts: MessageReader<'w, 's, CollisionStart>,
     ends: MessageReader<'w, 's, CollisionEnd>,
+    broken: MessageReader<'w, 's, JointBroken>,
 }
 
 /// The label of the entity with `bits`, from first sightings; `u64::MAX` for an unknown entity.
@@ -158,11 +163,13 @@ fn side_entity(side: CollisionSide) -> Entity {
     }
 }
 
-/// Encodes the tick's event stream: raw batches, then Ends, then Starts, each in reader order.
+/// Encodes the tick's event stream: raw batches, then Ends, then Starts, then Brokens, each in
+/// reader order.
 /// The side labels of each message go to `meta.probes` as `(step, index, "end_labels" or
 /// "start_labels", [label1, label2])`, outside the digest.
 fn record_events(
     messages: &mut Messages,
+    entities: &JoltEntities,
     step: u64,
     recording: &mut Recording,
 ) -> Vec<events::EventDigest> {
@@ -184,6 +191,13 @@ fn record_events(
     }
     for (index, kind, labels) in probes {
         recording.probe(step, index, kind, labels.to_vec());
+    }
+    for broken in messages.broken.read() {
+        let joint = entities.joint_of(broken.joint).map(|id| id.to_raw());
+        let bodies = broken
+            .bodies
+            .map(|entity| entities.body_of(entity).map(BodyId::to_raw));
+        digests.push(events::broken(broken, joint, bodies));
     }
     digests
 }
@@ -276,7 +290,7 @@ fn record(
         recording.seen.insert(label);
         recording.meta.entities.push((label, bits));
     }
-    let events = record_events(&mut messages, step, &mut recording);
+    let events = record_events(&mut messages, &bodies, step, &mut recording);
     recording.ticks.push(TickDigest {
         step,
         bodies: digests,
@@ -314,6 +328,9 @@ pub fn run(request: &Request) -> Report {
         joint_creation_failed: support::collected::<JointCreationFailed>(&app).len() as u64,
         joint_removal_failed: support::collected::<JointRemovalFailed>(&app).len() as u64,
         joint_orphaned: support::collected::<JointOrphaned>(&app).len() as u64,
+        unsupported_breakable: support::collected::<UnsupportedBreakable>(&app).len() as u64,
+        breakable_rejected: support::collected::<BreakableJointRejected>(&app).len() as u64,
+        joint_broken: support::collected::<JointBroken>(&app).len() as u64,
     };
     let mut recording = app
         .world_mut()

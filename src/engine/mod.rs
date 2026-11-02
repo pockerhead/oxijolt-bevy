@@ -4,8 +4,10 @@
 //! without an `App` and could move into its own crate unchanged. The boundary is checked by
 //! `tests/gate_engine_bevy_free.rs`.
 
+mod breakables;
 mod closure;
 mod contacts;
+mod joint_solver;
 mod joints;
 mod order;
 mod prepare;
@@ -19,7 +21,9 @@ mod table;
 mod tests;
 mod world;
 
+pub(crate) use breakables::Limits;
 pub(crate) use contacts::{ContactIssue, EndFact, StartFact, StartImpact};
+pub(crate) use joint_solver::SolverValues;
 pub(crate) use joints::RawJointImpulse;
 pub(crate) use order::{OrderKey, SpawnSeq, StableId};
 pub(crate) use report::{CreationError, CreationObject, NativeObject, PrepareReport, RemovalError};

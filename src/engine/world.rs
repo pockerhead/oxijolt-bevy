@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use oxijolt::{AnyConstraintId, BodyId, EventSettings, PhysicsWorld};
 
+use super::breakables::Breakables;
 use super::contacts::ActivePairs;
 use super::request::{BodyRequest, JointRequest};
 use super::step::StepFacts;
@@ -41,6 +42,8 @@ pub(crate) struct Engine {
     pub(super) contacts: ActivePairs,
     /// How many times prepare optimized the broad phase.
     pub(super) broad_phase_optimizations: u64,
+    /// The breakable registry and the joints the last step made eligible.
+    pub(super) breakables: Breakables,
 }
 
 impl Engine {
@@ -68,6 +71,7 @@ impl Engine {
             facts: Vec::new(),
             contacts: ActivePairs::default(),
             broad_phase_optimizations: 0,
+            breakables: Breakables::default(),
         }
     }
 

@@ -129,8 +129,9 @@ pub fn parse(f: &[&str]) -> Result<JointDigest, String> {
     if f.len() < 5 || f[0] != "joint" {
         return Err(format!("bad joint record {:?}", f.first()));
     }
-    let raw = super::hex(f[1], 8)? as u32;
-    let kind = u8::try_from(super::decimal(f[2])?).map_err(|err| format!("joint kind: {err}"))?;
+    let raw = super::codec::hex(f[1], 8)? as u32;
+    let kind =
+        u8::try_from(super::codec::decimal(f[2])?).map_err(|err| format!("joint kind: {err}"))?;
     let arity = *ARITY
         .get(usize::from(kind))
         .ok_or_else(|| format!("unknown joint kind {kind}"))?;
@@ -139,7 +140,7 @@ pub fn parse(f: &[&str]) -> Result<JointDigest, String> {
         "1" => true,
         other => return Err(format!("joint enabled flag {other:?}")),
     };
-    let n = usize::try_from(super::decimal(f[4])?).map_err(|err| err.to_string())?;
+    let n = usize::try_from(super::codec::decimal(f[4])?).map_err(|err| err.to_string())?;
     if n != arity {
         return Err(format!(
             "joint kind {kind} has {arity} fields, the record says {n}"
@@ -153,7 +154,7 @@ pub fn parse(f: &[&str]) -> Result<JointDigest, String> {
     }
     let impulses = f[5..]
         .iter()
-        .map(|w| super::hex(w, 8).map(|v| v as u32))
+        .map(|w| super::codec::hex(w, 8).map(|v| v as u32))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(JointDigest {
         raw,

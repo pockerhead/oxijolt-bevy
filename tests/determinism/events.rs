@@ -1,9 +1,11 @@
-//! The canonical event stream of law 4: every raw batch ([`StepEvents`]) and every collision
-//! message of a tick, encoded as tagged words. Floats are their bits (`Real` through
+//! The canonical event stream of law 4: every raw batch ([`StepEvents`]), every collision
+//! message and every [`JointBroken`] of a tick, encoded as tagged words. Floats are their bits (`Real` through
 //! [`real_bits`]), never `Debug` text; no `Entity` bits and no `user_data` enter a word.
 
 use oxijolt::{ActivationEvent, CollisionEstimate, ContactEvent, ContactSettings, SubShapeIdPair};
-use oxijolt_bevy::{CollisionEnd, CollisionSide, CollisionStart, ImpactEstimate, StepEvents};
+use oxijolt_bevy::{
+    CollisionEnd, CollisionSide, CollisionStart, ImpactEstimate, JointBroken, StepEvents,
+};
 
 use super::record::real_bits;
 
@@ -22,6 +24,8 @@ pub const ACTIVATION: u8 = 5;
 pub const START: u8 = 6;
 /// A `CollisionEnd` message: `key, step, side1, side2` (0 Live, 1 Removed).
 pub const END: u8 = 7;
+/// A `JointBroken` message: `joint raw, body1 raw, body2 raw, force bits, torque bits, step`.
+pub const BROKEN: u8 = 8;
 
 /// `CollisionStart` impact tags.
 pub const ESTIMATED: u64 = 0;
@@ -205,6 +209,23 @@ pub fn end(end: &CollisionEnd) -> EventDigest {
     EventDigest { tag: END, words }
 }
 
+/// A `JointBroken`: the raw ids of its joint and bodies (`u64::MAX` when one is not mapped), the
+/// force and torque bits and the step.
+pub fn broken(message: &JointBroken, joint: Option<u32>, bodies: [Option<u32>; 2]) -> EventDigest {
+    let raw = |id: Option<u32>| id.map_or(u64::MAX, u64::from);
+    EventDigest {
+        tag: BROKEN,
+        words: vec![
+            raw(joint),
+            raw(bodies[0]),
+            raw(bodies[1]),
+            f(message.force),
+            f(message.torque),
+            message.step,
+        ],
+    }
+}
+
 /// Reads words of a record front to back.
 struct Cursor<'a> {
     words: &'a [u64],
@@ -305,6 +326,7 @@ pub fn check(tag: u8, words: &[u64]) -> Result<(), String> {
             c.flag()?;
             c.flag()?;
         }
+        BROKEN => c.skip(6)?,
         _ => return Err(format!("unknown event tag {tag}")),
     }
     if c.at != words.len() {
@@ -354,6 +376,13 @@ impl EventDigest {
             self.tag
         );
         self.words[4]
+    }
+
+    /// A Broken's step, force and torque.
+    pub fn broken(&self) -> (u64, f32, f32) {
+        assert_eq!(self.tag, BROKEN, "GATE broken: break data of a non-Broken");
+        let float = |word: u64| f32::from_bits(word as u32);
+        (self.words[5], float(self.words[3]), float(self.words[4]))
     }
 
     /// An End's side tags (0 Live, 1 Removed).

@@ -1,9 +1,14 @@
 //! The plugin's systems, one module per physics phase.
 
+#[cfg(test)]
+mod breakable_tests;
+mod breakables;
 mod events;
 #[cfg(test)]
 mod joint_tests;
 mod prepare;
+mod prepare_breakables;
+mod prepare_joint_solver;
 mod prepare_joints;
 mod properties;
 #[cfg(test)]
@@ -14,6 +19,7 @@ mod sync_to;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use breakables::break_joints;
 pub(crate) use events::publish_events;
 pub(crate) use prepare::prepare;
 pub(crate) use properties::sync_properties;

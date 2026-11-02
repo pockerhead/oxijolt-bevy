@@ -64,7 +64,7 @@ fn request(owner: u64, stable: Option<u64>, bodies: [u64; 2], desc: JointDesc) -
 /// owner 1, dynamic bodies are owners 2..=13, joints the constants above. The gear couples hinges
 /// on bodies 8 and 9, the rack and pinion a hinge on 10 and a slider on 11, the pulley hangs 12 and
 /// 13.
-fn nine_kinds(engine: &mut Engine) -> TestResult {
+pub(super) fn nine_kinds(engine: &mut Engine) -> TestResult {
     let shape = cube()?;
     engine.queue_body(body(
         &shape,

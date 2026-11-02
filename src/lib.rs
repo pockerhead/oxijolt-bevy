@@ -110,6 +110,18 @@
 //! - [`JointDisabled`] is also a live toggle: it disables the native constraint without removing it.
 //! - [`JointImpulses`] reads the typed raw impulses ([`JointImpulse`]) of the last executed step;
 //!   [`JoltEntities::joint_of`] and [`JoltEntities::entity_of_joint`] map joints to entities.
+//! - [`JointSolverOverrides`] sets a joint's solver priority and velocity and position step
+//!   overrides, at creation and live.
+//!
+//! # Breakable joints
+//!
+//! [`BreakableJoint`] makes a [`FixedJoint`] break when its force (N) or torque (N·m) stays over
+//! the caller's limits for `confirm_steps` consecutive steps. Force and torque are the last
+//! collision step's impulses divided by `dt / substeps`, for any substep count. A broken joint is
+//! disabled natively, gets [`JointDisabled`] and one [`JointBroken`] message, written in
+//! [`PhysicsSystems::Breakables`]; at most [`JoltSettings::max_breaks_per_step`] break per step, in
+//! a deterministic order. An invalid value is reported as [`BreakableJointRejected`], one on
+//! another joint kind as [`UnsupportedBreakable`].
 //!
 //! # Collision events
 //!
@@ -148,6 +160,7 @@
 
 mod engine;
 
+mod breakables;
 mod components;
 mod convert;
 mod diagnostics;
@@ -158,6 +171,7 @@ mod jobs;
 mod joint_diagnostics;
 mod joint_impulses;
 mod joint_ownership;
+mod joint_solver;
 mod joints;
 mod ownership;
 mod plugin;
@@ -167,6 +181,10 @@ mod resource;
 mod schedule;
 mod systems;
 
+/// Breakable fixed joints and their messages.
+pub use breakables::{
+    BreakableJoint, BreakableJointError, BreakableJointRejected, JointBroken, UnsupportedBreakable,
+};
 /// The components bodies are authored and controlled with.
 pub use components::{
     AngularVelocity, Collider, ExternalForce, ExternalImpulse, ExternalTorque, LinearVelocity,
@@ -194,6 +212,8 @@ pub use joint_diagnostics::{
 };
 /// Typed raw impulse readouts of live joints.
 pub use joint_impulses::{JointImpulse, JointImpulses};
+/// Per-joint solver overrides.
+pub use joint_solver::JointSolverOverrides;
 /// The joint components and the live toggle.
 pub use joints::{
     DistanceJoint, FixedJoint, GearJoint, HingeJoint, JointDisabled, PointJoint, PulleyJoint,

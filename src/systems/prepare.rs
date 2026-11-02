@@ -26,6 +26,8 @@ use crate::ownership::{BodyHandle, BodySync, CreationFailed, CreationSignature, 
 use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsPaused, PhysicsStep, StepConfig, TickPlan};
+use crate::systems::prepare_breakables::{BreakableEntities, StaleBreakables, sync_breakables};
+use crate::systems::prepare_joint_solver::{SolverJoints, StaleSolverJoints, sync_joint_solver};
 use crate::systems::prepare_joints::{
     JointCandidates, LiveJoints, apply_joint_outcomes, gather_joints, record_joint_diagnostics,
     sync_live_joints,
@@ -56,8 +58,16 @@ enum Attempt {
     Rejected(BodyCreationError),
 }
 
+/// The queries of the per-joint options: breakables and solver overrides.
+pub(crate) type JointOptionQueries<'a> = (
+    &'a mut BreakableEntities,
+    &'a mut StaleBreakables,
+    &'a mut SolverJoints,
+    &'a mut StaleSolverJoints,
+);
+
 /// Decides the tick, removes and creates native bodies and joints, attaches handles, applies the
-/// joint toggle and reports failures.
+/// joint toggle, the solver overrides and the breakable registry, and reports failures.
 ///
 /// Exclusive, so nothing runs between a native creation and its handle insert: at an update
 /// boundary no live record lacks its handle. Expected failures are reported, never returned.
@@ -66,6 +76,7 @@ pub(crate) fn prepare(
     candidates: &mut Candidates,
     joint_candidates: &mut JointCandidates,
     live_joints: &mut LiveJoints,
+    (breakables, stale_breakables, solver_joints, stale_solver): JointOptionQueries<'_>,
 ) -> Result {
     let paused = world.resource::<PhysicsPaused>().0;
     let dt = world
@@ -262,6 +273,8 @@ pub(crate) fn prepare(
     let (joint_orphaned, joint_creation_failed) = apply_joint_outcomes(world, joints, &report);
     let joint_removal_failed = record_joint_diagnostics(world, &report);
     let joint_live_changes = sync_live_joints(world, live_joints);
+    sync_joint_solver(world, solver_joints, stale_solver);
+    let breakable_messages = sync_breakables(world, breakables, stale_breakables);
 
     for message in removal_failed {
         warn!(
@@ -283,6 +296,12 @@ pub(crate) fn prepare(
         world.write_message(message);
     }
     for message in joint_live_changes {
+        world.write_message(message);
+    }
+    for message in breakable_messages.rejected {
+        world.write_message(message);
+    }
+    for message in breakable_messages.unsupported {
         world.write_message(message);
     }
     Ok(())

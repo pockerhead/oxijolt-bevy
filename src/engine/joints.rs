@@ -104,7 +104,8 @@ impl Engine {
 
     /// Enables or disables live owned joints natively, ascending by raw id whatever the order of
     /// `changes`. Ids without a live record are skipped. Each native call wakes the joint's bodies
-    /// that can move. Returns the calls in the order they were applied.
+    /// that can move. A successful disable resets the joint's breakable confirmation. Returns the
+    /// calls in the order they were applied.
     ///
     /// # Errors
     ///
@@ -115,18 +116,20 @@ impl Engine {
         mut changes: Vec<(AnyConstraintId, bool)>,
     ) -> Vec<(AnyConstraintId, bool, Result<(), ConstraintError>)> {
         changes.sort_by_key(|(id, _)| id.to_raw());
-        changes
+        let applied: Vec<_> = changes
             .into_iter()
             .filter(|&(id, _)| self.joints.owner_of(id).is_some())
             .map(|(id, enabled)| (id, enabled, set_enabled(&mut self.world, id, enabled)))
-            .collect()
+            .collect();
+        for (id, enabled, result) in &applied {
+            if !enabled && result.is_ok() {
+                self.reset_breakable(*id);
+            }
+        }
+        applied
     }
 
     /// Whether a live owned joint is enabled natively. Pending, stale and foreign ids give `None`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the engine's own tests")
-    )]
     pub(crate) fn is_joint_enabled(&self, id: AnyConstraintId) -> Option<bool> {
         self.joints.owner_of(id)?;
         let world = &self.world;
@@ -226,7 +229,7 @@ impl Engine {
 }
 
 /// Sets the enabled state of `id`, dispatched on its kind.
-fn set_enabled(
+pub(super) fn set_enabled(
     world: &mut PhysicsWorld,
     id: AnyConstraintId,
     enabled: bool,
@@ -260,10 +263,6 @@ fn set_enabled_as<K: ConstraintKind>(
 }
 
 /// Whether `id`, a constraint of kind `K`, is enabled natively.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the engine's own tests")
-)]
 fn enabled<K: ConstraintKind>(world: &PhysicsWorld, id: AnyConstraintId) -> Option<bool> {
     let constraint = world.constraint(id.downcast::<K>()?).ok()?;
     Some(constraint.is_enabled())

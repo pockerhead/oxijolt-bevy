@@ -339,6 +339,76 @@ jobs:
       - name: Example joints
         run: cargo run --locked --example joints
 
+      - name: M9 breakables and solver overrides (engine and systems)
+        run: |
+          for name in engine::tests::breakables::severity_turns_infinite_limits_off_and_overflow_into_max \
+            engine::tests::breakables::confirm_counts_consecutive_steps_and_restarts_after_a_gap \
+            engine::tests::breakables::select_ranks_by_severity_then_raw_id_and_caps \
+            engine::tests::breakables::register_takes_endpoints_from_the_native_joint_and_rejects_other_kinds \
+            engine::tests::breakables::hanging_load_breaks_at_any_substep_count \
+            engine::tests::breakables::equal_limits_keep_the_count_and_changed_limits_or_disabling_reset_it \
+            engine::tests::breakables::native_removal_drops_the_registration \
+            engine::tests::breakables::snapshot_polls_only_registered_endpoints \
+            engine::tests::breakables::failed_native_disable_keeps_the_entry_and_reports_no_break \
+            engine::tests::breakables::a_failed_step_leaves_nothing_eligible \
+            engine::tests::joint_solver::every_kind_reads_and_writes_its_solver_values \
+            engine::tests::joint_solver::creation_values_read_back_and_stale_ids_are_skipped \
+            engine::tests::joint_solver::equal_values_wake_nothing \
+            systems::breakable_tests::hanging_weld_breaks_once_with_message_and_marker \
+            systems::breakable_tests::invalid_and_unsupported_values_are_reported_once \
+            systems::breakable_tests::solver_overrides_apply_live_and_restore_the_creation_values; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+
+      - name: Law 10 breakables
+        run: |
+          for name in force_is_the_length_of_the_impulse_vector \
+            torque_is_the_length_of_the_rotation_impulse force_is_measured_over_the_collision_step \
+            confirmation_needs_consecutive_over_limit_samples a_disabled_joint_is_not_evaluated \
+            an_under_limit_sample_resets_the_count \
+            a_changed_value_restarts_the_count_and_an_equal_one_keeps_it disabling_resets_the_count \
+            the_cap_breaks_the_most_severe_first_and_ties_by_raw_id \
+            cap_zero_breaks_nothing_and_the_default_breaks_every_candidate \
+            a_break_disables_natively_marks_and_reports_once \
+            a_sample_exactly_at_the_limit_is_not_over_and_one_ulp_above_is; do
+            bash ci/exact-test.sh "$name" --test law_breakables || exit 1
+          done
+          for name in a_stale_sample_after_a_wake_by_impact_is_skipped_at_substeps_1 \
+            a_stale_sample_after_a_wake_by_impact_is_skipped_at_substeps_2 \
+            a_fresh_sample_after_a_wake_inside_the_step_is_skipped_at_substeps_2 \
+            an_impulse_applied_before_the_step_makes_the_joint_evaluated \
+            a_solver_override_change_makes_the_joint_evaluated \
+            creation_in_prepare_wakes_its_bodies_and_a_body_touching_a_sleeper_does_not \
+            sleeping_joints_are_not_evaluated_or_broken \
+            the_sample_of_the_step_that_puts_a_body_to_sleep_is_counted \
+            a_gap_of_sleeping_steps_restarts_the_count either_endpoint_wakes_the_joint; do
+            bash ci/exact-test.sh "$name" --test law_breakables_freshness || exit 1
+          done
+          for name in invalid_thresholds_are_rejected_typed_and_corrected_values_register \
+            a_rejection_is_reported_once_per_distinct_value \
+            every_non_fixed_kind_is_unsupported_and_stays_live \
+            the_registration_follows_the_native_joint a_cloned_weld_gets_its_own_registration \
+            ticks_that_do_not_step_neither_sample_nor_break; do
+            bash ci/exact-test.sh "$name" --test law_breakables_lifecycle || exit 1
+          done
+          for name in a_welded_tower_with_a_static_margin_stands \
+            a_beam_breaks_a_surviving_weld_once_a_support_is_gone; do
+            bash ci/exact-test.sh "$name" --test law_breakables_tower || exit 1
+          done
+
+      - name: Joint solver overrides
+        run: |
+          for name in overrides_apply_at_creation_and_live_on_every_kind \
+            none_and_removal_restore_the_creation_values boundary_values_reach_the_native_joint \
+            an_equal_value_wakes_nothing_and_a_change_wakes_the_pair \
+            a_recreated_joint_gets_the_overrides_on_its_new_baseline \
+            a_cloned_joint_shares_no_solver_state; do
+            bash ci/exact-test.sh "$name" --test law_joint_solver || exit 1
+          done
+
+      - name: Example breakables
+        run: cargo run --locked --example breakables
+
       - name: Clippy (double-precision)
         run: cargo clippy --locked --all-targets --features double-precision -- -D warnings
 

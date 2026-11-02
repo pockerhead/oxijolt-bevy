@@ -4,13 +4,14 @@
 //! kind, native enabled flag, impulse readout bits) for Jolt's thread pool with 1 and 4
 //! workers,
 //! without worker threads, and on Bevy's compute pool with 1 and 4 threads, and for 1 and 7 fixed
-//! ticks per update, on every corpus scene. Until oxijolt can read back a world's job system
+//! ticks per update, on every corpus scene, at 1 and at 2 collision steps per physics step (each
+//! substeps group compared within itself). Until oxijolt can read back a world's job system
 //! (pockerhead/oxijolt#10), `law4_jobs_select_their_job_system_choice` checks that each row asks
 //! for its job system.
 //!
-//! Each `(scene, jobs, chunk)` runs in its own child process of this binary (Bevy's task pools
-//! are process-global). The parent validates every report, then requires equality with the
-//! `(pool1, chunk 1)` row, then checks that the scenes had power: a 1-ulp control diverges, entity
+//! Each `(scene, substeps, jobs, chunk)` runs in its own child process of this binary (Bevy's task
+//! pools are process-global). The parent validates every report, then requires equality with the
+//! `(pool1, chunk 1)` row of the same substeps, then checks that the scenes had power: a 1-ulp control diverges, entity
 //! bits differ between rows, the labelled body and joint populations are as scripted, no diagnostic
 //! fired besides the scripted orphans, and each scene's witnesses hold.
 
@@ -40,8 +41,14 @@ fn law4_child() {
         .unwrap_or_else(|err| panic!("GATE broken: cannot write {out}: {err}"));
 }
 
-/// The compared rows of a scene: `(pool1, 1)` first, as the reference.
-fn compared_rows(scene: Scene) -> Vec<Request> {
+/// Collision steps per physics step of the two groups.
+const SUBSTEPS: [u32; 2] = [1, 2];
+
+/// Rows per substeps group: ten compared rows and one control, each with its own offset.
+const GROUP_OFFSETS: u32 = 77;
+
+/// The compared rows of a scene at `substeps`: `(pool1, 1)` first, as the reference.
+fn compared_rows(scene: Scene, substeps: u32) -> Vec<Request> {
     let configs = [
         (Jobs::Pool1, 1),
         (Jobs::Pool1, 7),
@@ -61,53 +68,67 @@ fn compared_rows(scene: Scene) -> Vec<Request> {
             scene,
             jobs,
             chunk,
-            offset: 1 + 7 * row,
+            offset: 1 + 7 * row + GROUP_OFFSETS * (substeps - 1),
             perturb: false,
+            substeps,
         })
         .collect()
 }
 
-/// The sensitivity control of a scene: a perturbed input that must diverge from the reference.
-fn control_row(scene: Scene) -> Option<Request> {
+/// The sensitivity control of a scene at `substeps`: a perturbed input that must diverge from the
+/// reference of its group.
+fn control_row(scene: Scene, substeps: u32) -> Option<Request> {
     (scene == Scene::BoxStack).then_some(Request {
         scene,
         jobs: Jobs::Pool4,
         chunk: 7,
-        offset: 71, // the first offset after the ten compared rows
+        // the first offset after the ten compared rows of the group
+        offset: 71 + GROUP_OFFSETS * (substeps - 1),
         perturb: true,
+        substeps,
     })
 }
 
 #[test]
 fn law_4_digests_are_equal_across_jobs_and_chunks() {
     for scene in Scene::ALL {
-        let mut rows = Vec::new();
-        for request in compared_rows(scene) {
-            match run_child(&request) {
-                Ok(report) => rows.push((request, report)),
-                Err(err) => panic!("GATE broken: {err}"),
-            }
+        for substeps in SUBSTEPS {
+            law_4_group(scene, substeps);
         }
-        let control = control_row(scene).map(|request| match run_child(&request) {
-            Ok(report) => (request, report),
+    }
+}
+
+/// Law 4 for one scene and one substeps group: equality first, then power.
+fn law_4_group(scene: Scene, substeps: u32) {
+    let mut rows = Vec::new();
+    for request in compared_rows(scene, substeps) {
+        match run_child(&request) {
+            Ok(report) => rows.push((request, report)),
             Err(err) => panic!("GATE broken: {err}"),
-        });
-
-        let (reference_request, reference) = &rows[0];
-        for (request, report) in &rows[1..] {
-            if let Some(divergence) = first_divergence(reference, report) {
-                panic!(
-                    "law 4 violated: {} {} vs {}: {divergence}",
-                    scene.name(),
-                    request.encode(),
-                    reference_request.encode()
-                );
-            }
         }
+    }
+    let control = control_row(scene, substeps).map(|request| match run_child(&request) {
+        Ok(report) => (request, report),
+        Err(err) => panic!("GATE broken: {err}"),
+    });
 
-        if let Err(err) = power(scene, &rows, control.as_ref()) {
-            panic!("GATE broken: {} has no power: {err}", scene.name());
+    let (reference_request, reference) = &rows[0];
+    for (request, report) in &rows[1..] {
+        if let Some(divergence) = first_divergence(reference, report) {
+            panic!(
+                "law 4 violated: {} {} vs {}: {divergence}",
+                scene.name(),
+                request.encode(),
+                reference_request.encode()
+            );
         }
+    }
+
+    if let Err(err) = power(scene, &rows, control.as_ref()) {
+        panic!(
+            "GATE broken: {} at substeps {substeps} has no power: {err}",
+            scene.name()
+        );
     }
 }
 
@@ -147,7 +168,17 @@ fn power(
         if report.precision != Precision::current() {
             return Err(format!("{name}: precision {:?}", report.precision));
         }
-        if report.meta.diag != scenes::expected_diag(scene) {
+        let broken = report
+            .ticks
+            .iter()
+            .flat_map(|tick| &tick.events)
+            .filter(|event| event.tag == events::BROKEN)
+            .count() as u64;
+        let expected = Diag {
+            joint_broken: broken,
+            ..scenes::expected_diag(scene)
+        };
+        if report.meta.diag != expected {
             return Err(format!("{name}: diagnostics {:?}", report.meta.diag));
         }
         if report.ticks.len() as u64 != scene.ticks() {
@@ -228,6 +259,7 @@ fn sample_request() -> Request {
         chunk: 7,
         offset: 12,
         perturb: false,
+        substeps: 2,
     }
 }
 
@@ -243,7 +275,7 @@ fn sample_body(raw: u32, seed: u32) -> BodyDigest {
 }
 
 /// One event of every tag, each with a valid layout.
-fn sample_events() -> [EventDigest; 7] {
+fn sample_events() -> [EventDigest; 8] {
     let key = [0x0080_0000, 0xffff_ffff, 0x0080_0001, 0xffff_ffff];
     let words = |parts: &[&[u64]]| parts.concat();
     let manifold = words(&[
@@ -289,7 +321,23 @@ fn sample_events() -> [EventDigest; 7] {
             tag: events::END,
             words: words(&[&key, &[1, 0, 1]]),
         },
+        sample_broken(3, 1000.5, 2),
     ]
+}
+
+/// A `BROKEN` record of joint `raw` between the sample's two bodies.
+fn sample_broken(raw: u64, force: f32, step: u64) -> EventDigest {
+    EventDigest {
+        tag: events::BROKEN,
+        words: vec![
+            raw,
+            0x0080_0000,
+            0x0080_0001,
+            u64::from(force.to_bits()),
+            u64::from(2.25f32.to_bits()),
+            step,
+        ],
+    }
 }
 
 fn sample_joint(raw: u32, kind: u8, enabled: bool, seed: u32) -> JointDigest {
@@ -303,7 +351,16 @@ fn sample_joint(raw: u32, kind: u8, enabled: bool, seed: u32) -> JointDigest {
 }
 
 fn sample_report() -> Report {
-    let [batch, added, persisted, removed, activation, start, end] = sample_events();
+    let [
+        batch,
+        added,
+        persisted,
+        removed,
+        activation,
+        start,
+        end,
+        broken,
+    ] = sample_events();
     Report {
         request: sample_request(),
         precision: Precision::F32,
@@ -320,7 +377,7 @@ fn sample_report() -> Report {
             TickDigest {
                 step: 2,
                 bodies: vec![sample_body(0x0080_0001, 3)],
-                events: vec![batch, end, start],
+                events: vec![batch, end, start, broken, sample_broken(4, 750.0, 2)],
                 joints: vec![sample_joint(2, determinism::joints::GEAR, true, 30)],
             },
         ],
@@ -357,6 +414,9 @@ fn sample_report() -> Report {
                 joint_creation_failed: 4,
                 joint_removal_failed: 5,
                 joint_orphaned: 6,
+                unsupported_breakable: 7,
+                breakable_rejected: 8,
+                joint_broken: 9,
             },
             pool_threads: 2,
         },
@@ -369,33 +429,45 @@ fn law4_requests_round_trip_or_are_rejected() {
         for jobs in Jobs::ALL {
             for chunk in [1, 7] {
                 for perturb in [false, true] {
-                    let request = Request {
-                        scene,
-                        jobs,
-                        chunk,
-                        offset: 43,
-                        perturb,
-                    };
-                    assert_eq!(Request::parse(&request.encode()), Ok(request));
+                    for substeps in SUBSTEPS {
+                        let request = Request {
+                            scene,
+                            jobs,
+                            chunk,
+                            offset: 43,
+                            perturb,
+                            substeps,
+                        };
+                        assert_eq!(Request::parse(&request.encode()), Ok(request));
+                    }
                 }
             }
         }
     }
+    assert_eq!(
+        Request::parse("box_stack,pool1,1,0,0,1").map(|r| r.substeps),
+        Ok(1),
+        "GATE broken: the base of the rejection cases does not parse"
+    );
     for bad in [
         "",
-        "box_stack,pool1,1,0",
+        "box_stack,pool1,1,0,0",
+        "box_stack,pool1,1,0,0,1,0",
+        "box_pile,pool1,1,0,0,1",
+        "box_stack,pool2,1,0,0,1",
+        "box_stack,bevy2,1,0,0,1",
+        "box_stack,bevy,1,0,0,1",
+        "box_stack,pool1,2,0,0,1",
+        "box_stack,pool1,14,0,0,1",
+        "box_stack,pool1,1,-1,0,1",
+        "box_stack,pool1,1,+1,0,1",
+        "box_stack,pool1,1,0,2,1",
+        "box_stack,pool1,1,0,true,1",
+        " box_stack,pool1,1,0,0,1",
         "box_stack,pool1,1,0,0,0",
-        "box_pile,pool1,1,0,0",
-        "box_stack,pool2,1,0,0",
-        "box_stack,bevy2,1,0,0",
-        "box_stack,bevy,1,0,0",
-        "box_stack,pool1,2,0,0",
-        "box_stack,pool1,14,0,0",
-        "box_stack,pool1,1,-1,0",
-        "box_stack,pool1,1,+1,0",
-        "box_stack,pool1,1,0,2",
-        "box_stack,pool1,1,0,true",
-        " box_stack,pool1,1,0,0",
+        "box_stack,pool1,1,0,0,3",
+        "box_stack,pool1,1,0,0,",
+        "box_stack,pool1,1,0,0,02",
     ] {
         assert!(Request::parse(bad).is_err(), "{bad:?} was accepted");
     }
@@ -429,8 +501,16 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 3\n", "law5 3\n")),
-        ("wrong protocol", replace("law4 3\n", "law4 2\n")),
+        ("wrong magic", replace("law4 4\n", "law5 4\n")),
+        ("wrong protocol", replace("law4 4\n", "law4 3\n")),
+        (
+            "bad request substeps",
+            replace("single,7,12,0,2", "single,7,12,0,3"),
+        ),
+        (
+            "request without substeps",
+            replace("single,7,12,0,2", "single,7,12,0"),
+        ),
         ("bad request echo", replace("single,7,", "single,3,")),
         (
             "unknown precision",
@@ -459,7 +539,10 @@ fn law4_reports_are_validated_strictly() {
         ),
         (
             "duplicate diag",
-            replace("meta pool 2\n", "meta pool 2\nmeta diag 0 0 0 0 0 0 0\n"),
+            replace(
+                "meta pool 2\n",
+                "meta pool 2\nmeta diag 0 0 0 0 0 0 0 0 0 0\n",
+            ),
         ),
         ("missing pool", replace("meta pool 2\n", "")),
         ("probe count", replace("pose 2", "pose 3")),
@@ -536,9 +619,26 @@ fn law4_reports_are_validated_strictly() {
         ("joint labels count", replace("joints 2 1", "joints 2 2")),
         (
             "short diag",
-            replace("meta diag 0 1 2 3 4 5 6\n", "meta diag 0 1 2 3\n"),
+            replace(
+                "meta diag 0 1 2 3 4 5 6 7 8 9\n",
+                "meta diag 0 1 2 3 4 5 6\n",
+            ),
         ),
-        ("unknown event tag", replace("event 4 4 ", "event 8 4 ")),
+        ("unknown event tag", replace("event 4 4 ", "event 9 4 ")),
+        (
+            "broken record too short",
+            replace(
+                "event 8 6 0000000000000003 0000000000800000 ",
+                "event 8 5 0000000000000003 ",
+            ),
+        ),
+        (
+            "broken record too long",
+            replace(
+                "event 8 6 0000000000000003 ",
+                "event 8 7 0000000000000000 0000000000000003 ",
+            ),
+        ),
         ("event word count", replace("event 4 4 ", "event 4 5 ")),
         (
             "truncated event",
@@ -651,6 +751,31 @@ fn law4_equality_ignores_metadata_and_sees_one_physics_field() {
             "{field}: {divergence}"
         );
     }
+
+    for word in 0..6 {
+        let mut other = sample_report();
+        other.ticks[1].events[3].words[word] ^= 1;
+        let divergence = first_divergence(&reference, &other)
+            .unwrap_or_else(|| panic!("one BROKEN word {word} differs: no divergence"));
+        assert!(
+            divergence.contains("tick 2") && divergence.contains("event 3"),
+            "BROKEN word {word}: {divergence}"
+        );
+    }
+    let mut other = sample_report();
+    other.ticks[1].events.swap(3, 4);
+    let divergence = first_divergence(&reference, &other).expect("two breaks swapped");
+    assert!(
+        divergence.contains("tick 2") && divergence.contains("event 3"),
+        "{divergence}"
+    );
+    let mut other = sample_report();
+    other.ticks[1].events.remove(3);
+    let divergence = first_divergence(&reference, &other).expect("one break fewer");
+    assert!(
+        divergence.contains("tick 2") && divergence.contains("event count"),
+        "{divergence}"
+    );
 
     let mut other = sample_report();
     other.ticks.pop();

@@ -19,7 +19,11 @@ use bevy::ecs::system::Res;
 ///   to sleep, in `BodyId` order.
 /// - `Events`: writes [`CollisionStart`](crate::CollisionStart), [`CollisionEnd`](crate::CollisionEnd)
 ///   and [`StepEvents`](crate::StepEvents); order after it to react within the tick.
-/// - `Breakables`: the ordering point for the breakable-joint pass.
+/// - `Breakables`: the break pass of [`BreakableJoint`](crate::BreakableJoint)s: evaluates the
+///   joints the step made eligible in ascending native constraint id, disables at most
+///   [`JoltSettings::max_breaks_per_step`](crate::JoltSettings::max_breaks_per_step) of the
+///   confirmed over-limit ones and writes [`JointBroken`](crate::JointBroken); order after it to
+///   react within the tick.
 ///
 /// Gameplay in `FixedUpdate` reads the last tick's results and writes this tick's inputs.
 ///
@@ -44,7 +48,7 @@ pub enum PhysicsSystems {
     SyncFromPhysics,
     /// Writes the collision messages and the raw event batches.
     Events,
-    /// The ordering point for the breakable-joint pass.
+    /// The break pass of breakable joints.
     Breakables,
 }
 
@@ -99,10 +103,11 @@ impl PhysicsStep {
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PhysicsPaused(pub bool);
 
-/// The collision steps per physics step, from the plugin's settings.
+/// The collision steps per physics step and the break cap, from the plugin's settings.
 #[derive(Resource, Debug)]
 pub(crate) struct StepConfig {
     pub(crate) substeps: u32,
+    pub(crate) max_breaks_per_step: u32,
 }
 
 /// What the current tick does, decided by `Prepare`.

@@ -433,42 +433,66 @@ game's measurements.
   rack and pinion have `total_lambda` (`constraint/coupling.rs` lines 241-249 and 407-412 [src][oj-coupling14]).
   A generic projection would be wrong. All nine M8 kinds expose typed raw readouts (`JointImpulses`); a
   `BreakableJoint` on another kind is a typed `UnsupportedBreakable` diagnostic.
-- **Substeps.** `total_lambda*` are the last collision step's (`world.rs` lines 640-641 [src][oj-world],
-  `constraint/world.rs` lines 263-283 [src][oj-cworld]): the force over that collision step is the readout
-  divided by `dt / substeps`. With `substeps == 1` the collision step is the whole step. The initial scope keeps
-  automatic breaking to `substeps == 1`: any `BreakableJoint` present with `substeps > 1` is a typed
-  configuration diagnostic and the pass does not run. Widening to `substeps > 1` waits on a later ADR. Raw
-  readouts stay available at any substep count. Force = |`total_lambda_position`| / dt, torque =
-  |`total_lambda_rotation`| / dt (vector lengths, `substeps == 1`).
-- **Evaluated set.** Constraints of bodies awake after the step plus bodies in this tick's `Deactivated` facts
-  (solved this step), deduplicated, ascending raw id; disabled ones and joints without `BreakableJoint` are
-  skipped. A sleeping constraint keeps old readouts (`constraint/world.rs` lines 281-283 [src][oj-cworld]) and is
-  not evaluated.
+- **Substeps (amended in M9).** `total_lambda*` are the last collision step's (`world.rs` lines 640-641
+  [src][oj-world], `constraint/world.rs` lines 263-283 [src][oj-cworld]): the force over that collision step is
+  the readout divided by `dt / substeps`. With `substeps == 1` the collision step is the whole step. Breaking
+  runs at any substep count: force = |`total_lambda_position`| / (dt / substeps), torque =
+  |`total_lambda_rotation`| / (dt / substeps) (vector lengths). The game held towers through substeps where
+  solver iterations helped less, so a `substeps == 1` restriction would leave breaking unusable for buildings;
+  the earlier typed configuration diagnostic for `substeps > 1` is dropped.
+- **Evaluated set (amended in M9).** Jolt solves only the constraints that were active when each collision step
+  began (`PhysicsSystem.cpp` line 734, the snapshot taken again for every collision step at line 479
+  [src][sys-ps]). A body woken by a collision inside a step is awake afterwards although its joints were not
+  solved in that step, so its readout can be stale. The plugin takes an activity snapshot of the endpoints of
+  registered breakable joints immediately before calling `step` (after `Prepare` and `SyncToPhysics`, which
+  wake bodies themselves: creation of a joint, teleports, impulses, layer changes, live mass, solver override
+  changes). A breakable constraint is evaluated if at least one endpoint was active in that snapshot, plus the
+  bodies of this step's `Deactivated` facts; deduplicated, ascending raw id; disabled joints and joints without
+  `BreakableJoint` are skipped. Bodies woken by a collision inside the step are not evaluated and their
+  confirmation count is not touched: with `substeps > 1` such a joint may have been solved in a later collision
+  step of the same update (fresh sample) or not at all (stale sample), and one `step` call cannot tell them
+  apart. This is conservative: it never breaks on a stale sample, and a fresh one is evaluated on the next step,
+  at most one step (1/64 s at 64 Hz) late; the game accepted that delay. Creating a body next to a sleeping one
+  wakes only the new body (`body/access.rs` line 74 [src][oj-access]), so its sleeping neighbour wakes inside
+  the step and is evaluated on the next. Only endpoints of registered breakable joints are polled
+  (`body/handle.rs` line 98 [src][oj-handle]), never the whole active set. A sleeping constraint keeps old
+  readouts (`constraint/world.rs` lines 281-283 [src][oj-cworld]) and is not evaluated. Known edge: with a
+  collision step of 0.5 s or longer, a body woken inside a step can also fall asleep in it (sleep is checked in
+  the last collision step against a 0.5 s timer, `PhysicsSystem.cpp` lines 2517-2519 [src][sys-ps]; activation
+  resets that timer, `BodyManager.cpp` line 511 [src][sys-bm]) and the `Deactivated` union then admits its
+  stale sample; such step lengths are not a destruction configuration.
 - **Confirmation.** Per joint `(count, last_step)`. A sample counts only if `last_step == PhysicsStep - 1`;
-  otherwise the count restarts at 1. An under-threshold sample, disabling, a replaced config or a changed
-  `BreakableJoint` reset it. Validation at insert: thresholds finite and > 0, or `f32::INFINITY` (never on that
+  otherwise the count restarts at 1. An under-threshold sample, disabling, or a changed `BreakableJoint` value
+  reset it; re-inserting an equal value keeps the count (equality by value, amended in M9). Validation at insert: thresholds finite and > 0, or `f32::INFINITY` (never on that
   axis); NaN or <= 0 rejected with a typed diagnostic; `confirm_steps >= 1`.
 - **Selection.** Candidates are sorted by `max(force / max_force, torque / max_torque)` descending (via
   `total_cmp`), then by raw `ConstraintId` ascending; at most `max_breaks_per_step` are taken. Each one gets
   `set_enabled(false)` (`constraint/world.rs` line 395 [src][oj-cworld]), `JointDisabled`, and a
   `JointBroken { joint, bodies, force, torque, step }` message. Removal is the user's choice. Thresholds come
   from the caller (no materials in the plugin).
-- **Solver knobs.** Per-constraint iteration overrides wait on pockerhead/oxijolt#7; substeps and the global
-  `velocity_steps` / `position_steps` (`world/settings.rs` lines 239 and 249 [src][oj-settings]) are the
-  knobs. The game measured that substeps help more than solver iterations.
+- **Solver knobs (amended in M9).** Substeps and the global `velocity_steps` / `position_steps`
+  (`world/settings.rs` lines 239 and 249 [src][oj-settings]) are the world knobs; the game measured that
+  substeps help more than solver iterations. Per joint, an optional `JointSolverOverrides { priority,
+  velocity_steps_override, position_steps_override }` component on any joint kind is applied at creation and
+  live through the setters pockerhead/oxijolt#7 shipped in 1.5.0 (`constraint/solver.rs` lines 175, 186 and
+  198 [src][oj-solver]); `None` or removal restores the native joint's creation values. The island takes the
+  maximum iteration count, so a game can strengthen load-bearing welds without touching the whole world.
 
 **Alternatives.**
 - A "k times own tick load" threshold: the game measured false breaks while unconverged and after support
   removal.
 - An EMA filter: an unmeasured parameter.
 - Impulse thresholds: units change with dt and substeps.
-- Breaking at `substeps > 1` (dividing by `dt / substeps`): the correct conversion for the last collision
-  step, but outside the initial scope; recorded as a possible later change.
+- Breaking only at `substeps == 1` (the first version of this decision): rejected in M9, as it would make
+  breaking unusable for buildings that need substeps.
+- Evaluating by activity after the step: admits stale readouts of bodies woken by a collision inside the step.
+- Per-collision-step readouts from oxijolt: not needed for a delay of at most one step.
 
-**Consequences.** Breaking is deterministic and capped by the user's setting. Games that need substeps and
-breaking together wait for a later ADR.
+**Consequences.** Breaking is deterministic and capped by the user's setting, at any substep count. A break
+after a wake by impact comes at most one step late.
 
-**Gate.** Law 10 (`tests/law_breakables.rs`); law 4's corpus includes a breakable fixed-joint tower collapse.
+**Gate.** Law 10 (`tests/law_breakables.rs` and its companions), at substeps 1 and 2; law 4's corpus includes a
+breakable fixed-joint tower collapse and every law-4 row runs at substeps 1 and 2.
 
 ### D10. Pose authority and input sync
 
@@ -791,13 +815,13 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 1 | Ordering, `src/engine/tests/ordering.rs` (in-crate) | same pending set in permuted arrival orders gives the same ids; `Stable` before `Spawn`; duplicate `StableId` diagnostic; index reuse | sort by arrival order |
 | 2 | Removal closure, `src/engine/tests/removal.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids | drop the reverse-reference step; remove bodies before constraints |
 | 3 | No orphans, `tests/law_no_orphans.rs` | seeded spawn/despawn/remove/re-add sequences of bodies, joints, couplings, compound children, hierarchy despawn, joint and body in the same frame in both orders, creation failure, `Time<Virtual>` paused despawn, zero-tick updates, `PhysicsPaused`; D5 clauses (1)-(4) after every update, via read-only diagnostics | skip the removal hook; skip the coupling closure |
-| 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, live property changes (M7) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
+| 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, live property changes (M7) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
 | 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients) | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
 | 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing | remove the revision guard; commit the parent rebuild before body creation succeeds |
 | 9 | Interpolation, `tests/law_interpolation.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses | remove the restore; skip the history shift on unchanged ticks |
-| 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; `substeps > 1` and non-fixed kinds rejected; standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
+| 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; non-fixed kinds rejected; rows at substeps 1 and 2; evaluated set from the pre-step snapshot (bodies woken by a collision inside the step skipped, stale and fresh cases evaluated the next step; plugin wakes before the step evaluated at once); standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
 | 11 | Settle, `tests/law_settle.rs` | box stack, pyramid, fixed-joint tower, compound on a plane; whole-trajectory finite and peak bounds; final sleep by a stated tick; resting depth vs analytic half-extent; baselines named by cargo profile | disable sleeping in the implementation |
 | 12 | Engine is Bevy-free, `tests/gate_engine_bevy_free.rs` | non-empty `src/engine/**/*.rs`; no `bevy` path or alias | plant `use bevy_ecs`; an empty directory gives "GATE broken" |
 | 13 | Public API, CI from the first release | `cargo public-api` or `cargo-semver-checks` diff; rustdoc on every `pub` item | n/a (diff tool) |
@@ -822,7 +846,7 @@ workers, law 4; settle, law 11.
 | Game point 1 | breakable threshold from caller, N-tick confirmation, per-step cap | D9 |
 | Game point 2 | check only constraints of awake bodies (full pass over 40k costs ~3 ms) | D9 |
 | Game point 3 | cheap static compound to bodies transition, `from_children` rebuild | D6 |
-| Game point 4 | substeps help more than solver iterations; per-constraint overrides wait on #7 | D3, D9 |
+| Game point 4 | substeps help more than solver iterations; per-joint overrides through #7 (`JointSolverOverrides`, M9) | D3, D9 |
 | Game point 5 | missing post-creation setters (#8); whether a mask issue is needed | D12, D13 |
 
 Coverage of the topics this ADR had to decide: crate layout (D1); the sets prepare, sync to physics, step,
@@ -843,7 +867,7 @@ each one is wrapped by the milestone of the decision it affects.
 | [pockerhead/oxijolt#4](https://github.com/pockerhead/oxijolt/issues/4) | Add a glam033 feature for Bevy 0.20 | D14 conversion | shipped: feature `glam033` (`Cargo.toml` line 60 [src][oj-cargo], `glam_interop/conversions.rs` lines 24-67 [src][oj-glam]); `convert` uses it |
 | [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | open; no wasm target (oxijolt-sys `build/targets.rs` lines 78-82 [src][sys-targets]) |
 | [pockerhead/oxijolt#6](https://github.com/pockerhead/oxijolt/issues/6) | Soft body skinned constraints | soft body (later) | shipped: `SoftBodyInvBind`, `SoftBodySkinWeight`, `SoftBodySkinned` (`soft_body/skin.rs` lines 58, 132 and 175 [src][oj-skin]) |
-| [pockerhead/oxijolt#7](https://github.com/pockerhead/oxijolt/issues/7) | Expose per-constraint solver overrides | D9 | shipped: `constraint_priority`, `velocity_steps_override`, `position_steps_override` and their setters (`constraint/solver.rs` lines 73, 92 and 103; setters at lines 175, 186 and 198 [src][oj-solver]) |
+| [pockerhead/oxijolt#7](https://github.com/pockerhead/oxijolt/issues/7) | Expose per-constraint solver overrides | D9 | shipped: `constraint_priority`, `velocity_steps_override`, `position_steps_override` and their setters (`constraint/solver.rs` lines 73, 92 and 103; setters at lines 175, 186 and 198 [src][oj-solver]); wrapped in M9 (`JointSolverOverrides`, D9 amended) |
 | [pockerhead/oxijolt#8](https://github.com/pockerhead/oxijolt/issues/8) | Runtime setters for body properties | D12, D13 | shipped: `BodyMut` setters (`body/properties.rs` lines 158-476 [src][oj-props]); wrapped in M7 (D12, D13 amended) |
 | [pockerhead/oxijolt#9](https://github.com/pockerhead/oxijolt/issues/9) | Public getter for the constraints a gear / rack-and-pinion references | D4 removal closure | shipped: `gear1_constraint`, `gear2_constraint`, `pinion_constraint`, `rack_constraint` (`constraint/coupling.rs` lines 256-267 and 449-462 [src][oj-coupling]) |
 | [pockerhead/oxijolt#10](https://github.com/pockerhead/oxijolt/issues/10) | Read back the job system and concurrency a PhysicsWorld was created with | law 4 gate (D8) | open; the gate cannot prove that the Pool4 and Single rows run on different job systems |
@@ -884,9 +908,11 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
   `JointImpulses` is a read-only `SystemParam` that reads lazily; its values belong to the last executed step
   and do not change on a tick without a step. `JointDisabled` is a live toggle (applied in ascending raw-id
   order at the next `Prepare`) and, on an entity without a native joint, holds back creation.
-- **M9 Breakables** (M8, M6): D9. AC: law 10; a standing fixed-joint tower with stated thresholds does not
-  break; support removal breaks within a stated window; the cap holds; the visited-set count excludes
-  sleepers; `substeps > 1` and non-fixed kinds rejected.
+- **M9 Breakables** (M8, M6): D9. AC: law 10 at substeps 1 and 2; a standing fixed-joint tower with stated
+  thresholds does not break; support removal breaks within a stated window; the cap holds; the visited-set
+  count excludes sleepers and bodies woken inside the step; non-fixed kinds rejected; per-joint solver
+  overrides at creation and live; law 4 at substeps 1 and 2 with a breakable tower. (Done: D9 amended for
+  substeps, the pre-step evaluated set, value-based config equality and `JointSolverOverrides`.)
 - **M10 Compounds and detach** (M3, M6; M8 for detach with joints): D6. AC: law 8; hits and events name the
   child; a stale async result is dropped; one rebuild per changed parent; a detached body sits at the child's
   world pose within 1e-5 m; the velocity and mass policy holds; a failed detach commits nothing.
@@ -900,7 +926,7 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
   compiles; tests run headless.
 - **Later, outside 0.1**: contact hooks (immutable step snapshot), owner extension and adoption, character,
   soft body (kinematic-vertex pins until #6), ragdoll, vehicles, wider hierarchy and scale, breaking for more
-  joint kinds and `substeps > 1`, floating origin, a wasm spike after #5.
+  joint kinds, floating origin, a wasm spike after #5.
 
 ## Source files
 

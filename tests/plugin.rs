@@ -149,12 +149,21 @@ fn settings_getters_return_what_the_builders_set() -> Result<(), Box<dyn Error>>
     assert_eq!(default.jobs(), JobSystemChoice::default());
     assert_eq!(default.substeps(), 1);
     assert_eq!(default.layers(), &CollisionLayers::default());
+    assert_eq!(default.max_breaks_per_step(), u32::MAX);
 
     let settings = JoltSettings::new(WorldSettings::default().gravity(GRAVITY))
         .with_jobs(JobSystemChoice::SingleThreaded)
         .with_substeps(3)
-        .with_layers(three_layers());
+        .with_layers(three_layers())
+        .with_max_breaks_per_step(4);
     assert_eq!(settings.jobs(), JobSystemChoice::SingleThreaded);
+    assert_eq!(settings.max_breaks_per_step(), 4);
+    assert_eq!(
+        JoltSettings::default()
+            .with_max_breaks_per_step(0)
+            .max_breaks_per_step(),
+        0
+    );
     assert_eq!(settings.substeps(), 3);
     assert_eq!(settings.layers(), &three_layers());
     assert_eq!(settings.layers().object_layer_count(), 3);
