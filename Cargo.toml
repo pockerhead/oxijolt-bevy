@@ -25,6 +25,12 @@ bevy_tasks = { version = "0.20.1", default-features = false, features = ["multi_
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [[bench]]
 name = "job_systems"
 harness = false
