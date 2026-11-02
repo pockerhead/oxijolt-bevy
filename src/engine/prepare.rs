@@ -1,6 +1,7 @@
 //! Queueing, the prepare pass that applies the queues natively, and the ownership check.
 
 use std::mem;
+use std::time::Instant;
 
 use oxijolt::{
     AnyConstraintId, BodyId, ConstraintId, ConstraintKind, HingeConstraint, MotionType,
@@ -88,7 +89,8 @@ impl Engine {
     /// by `(key, spawn)` and creates bodies, then non-coupling joints, then couplings. Between the
     /// bodies and the joints, compound shape commits and detach transactions run, each in the
     /// parent's `(key, spawn)` order (see the `compounds` module), so joints can name a detached
-    /// body in the same prepare. Failed creations are consumed, not retried. When a static body was created, removed or moved since
+    /// body in the same prepare. A detach transaction carries every output of its parent and
+    /// publishes the parent's geometry once. Failed creations are consumed, not retried. When a static body was created, removed or moved since
     /// the last optimization, the broad phase is optimized once at the end.
     pub(crate) fn prepare(&mut self) -> PrepareReport {
         let mut report = PrepareReport::default();
@@ -152,7 +154,9 @@ impl Engine {
                 .any(|slot| slot.state == SlotState::PendingRemoval);
 
         if mem::take(&mut self.statics_dirty) {
+            let start = Instant::now();
             self.world.optimize_broad_phase();
+            report.detach_profile.optimize += start.elapsed();
             self.broad_phase_optimizations += 1;
         }
         report

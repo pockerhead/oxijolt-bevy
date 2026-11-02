@@ -26,9 +26,26 @@ pub fn settings(latency: u32, gravity: bool) -> JoltSettings {
         .with_compound_latency(NonZeroU32::new(latency).expect("GATE broken: zero latency"))
 }
 
+/// The settings of a law-8 app on `world` with the given build latency and collision steps.
+pub fn settings_with_world(world: WorldSettings, latency: u32, substeps: u32) -> JoltSettings {
+    JoltSettings::new(world)
+        .with_compound_latency(NonZeroU32::new(latency).expect("GATE broken: zero latency"))
+        .with_substeps(substeps)
+}
+
 /// A law-8 app collecting the compound and creation messages.
 pub fn app(latency: u32, gravity: bool) -> App {
-    let mut app = support::app(settings(latency, gravity));
+    app_from_settings(settings(latency, gravity))
+}
+
+/// [`app`] with `substeps` collision steps per tick.
+pub fn app_with(latency: u32, gravity: bool, substeps: u32) -> App {
+    app_from_settings(settings(latency, gravity).with_substeps(substeps))
+}
+
+/// A law-8 app on `settings`, collecting the compound and creation messages.
+pub fn app_from_settings(settings: JoltSettings) -> App {
+    let mut app = support::app(settings);
     support::collect::<DetachFailed>(&mut app);
     support::collect::<CompoundRebuildFailed>(&mut app);
     support::collect::<BodyCreationFailed>(&mut app);

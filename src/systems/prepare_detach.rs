@@ -1,7 +1,13 @@
 //! The detach half of `Prepare`: validation of the queued commands, the transactions of
-//! admitted detach builds, and the ECS side of a committed detach.
+//! admitted detach batches, and the ECS side of their outcomes.
+//!
+//! A batch is every valid request queued on a parent when its build is requested, in the
+//! `(key, spawn)` order of the targets read at that moment. One transaction per parent runs it:
+//! the outputs are created in that order, the parent publishes its remainder once, and each
+//! request ends in a commit, a typed failure, or stays queued for a retry (missing body, stale
+//! base, owner taken). Requests leave the parent's queue by target, never by position.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
 
@@ -15,27 +21,36 @@ use oxijolt::{BodyId, BodySettings, MotionType, ShapeError};
 
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
 use crate::compound_sync::{
-    CompoundMember, CompoundRoot, ISLAND_REVISION, MemberInput, Snapshot, is_held,
+    BuiltBatch, CompoundMember, CompoundRoot, DirtyCompounds, ISLAND_REVISION, MemberInput,
+    Snapshot, is_held,
 };
 use crate::compounds::{
     CompoundError, ConstraintBlocker, DetachError, DetachFailed, DetachQueue, DetachRequest,
 };
 use crate::convert::{quat_from_jolt, translation_from_jolt};
-use crate::engine::{Blocker, CompoundRevision, DetachShape, DetachTxn, OrderKey, SpawnSeq};
+use crate::engine::{
+    Blocker, CompoundCommitError, CompoundRevision, DetachBatchOutcome, DetachOutput, DetachShape,
+    DetachTxn, OrderKey, SpawnSeq,
+};
 use crate::ownership::{BodyHandle, BodySync, SpawnOrder, assign_spawn_seq};
 use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::systems::prepare::creation_signature;
-use crate::systems::prepare_compounds::{CompoundBatch, order_of};
+use crate::systems::prepare_compounds::CompoundBatch;
 
-/// A detach transaction queued this `Prepare`, with what its success changes in the ECS.
+/// The detach transaction of one parent queued this `Prepare`, with what its outcomes change in
+/// the ECS.
 pub(crate) struct PendingDetach {
     pub(crate) root: Entity,
+    /// The parent's members the batch was built from.
+    pub(crate) snapshot: Snapshot,
+    /// The outputs, in captured order.
+    pub(crate) outputs: Vec<PendingOutput>,
+}
+
+/// One output of a [`PendingDetach`].
+pub(crate) struct PendingOutput {
     pub(crate) request: DetachRequest,
-    /// The parent's members after the detach.
-    pub(crate) remainder: Snapshot,
-    /// The parent's geometry after the detach.
-    pub(crate) remainder_revision: Arc<CompoundRevision>,
     /// The island's members and geometry, for a [`DetachRequest::Island`].
     pub(crate) island: Option<(Snapshot, Arc<CompoundRevision>)>,
     /// The new body's resolved properties.
@@ -183,13 +198,14 @@ fn check_detach(
     Ok(parent)
 }
 
-/// Why the active detach of `root` can no longer run, checked against its current members (the
-/// inputs its build reads), its `ChildOf`, its motion type and the island's destination.
+/// Why a queued detach of `root` can no longer run, checked against its current members (the
+/// inputs its build reads, by entity), its `ChildOf`, its motion type and the island's
+/// destination.
 pub(crate) fn revalidate(
     world: &World,
     root: Entity,
     request: &DetachRequest,
-    members: &[MemberInput],
+    members: &BTreeMap<Entity, &MemberInput>,
 ) -> Option<DetachError> {
     let target = request.target();
     if world.get_entity(target).is_err() {
@@ -198,7 +214,7 @@ pub(crate) fn revalidate(
     if is_held(world, root) {
         return Some(DetachError::ParentNotRoot);
     }
-    let member = |child: Entity| members.iter().find(|m| m.entity == child);
+    let member = |child: Entity| members.get(&child).copied();
     if let Some(child) = request
         .children()
         .into_iter()
@@ -228,31 +244,34 @@ pub(crate) fn revalidate(
     }
 }
 
-/// A detach build taken at its eligibility tick, waiting for its transaction.
-pub(crate) struct AdmittedDetach {
+/// A detach batch taken at its eligibility tick, waiting for its transaction.
+pub(crate) struct AdmittedBatch {
     pub(crate) root: Entity,
     pub(crate) order: (OrderKey, SpawnSeq),
-    pub(crate) request: DetachRequest,
+    /// The requests of the batch, in captured order.
+    pub(crate) requests: Vec<DetachRequest>,
+    /// The parent's members the batch was built from.
     pub(crate) snapshot: Snapshot,
-    pub(crate) remainder: Arc<CompoundRevision>,
-    pub(crate) output: DetachShape,
-    pub(crate) local: (oxijolt::Vec3, oxijolt::Quat),
+    pub(crate) built: BuiltBatch,
 }
 
-/// Builds the transaction of an admitted detach.
-pub(crate) fn queue_detach(world: &mut World, detach: AdmittedDetach, batch: &mut CompoundBatch) {
-    let Some(body) = world.get::<BodyHandle>(detach.root).map(|handle| handle.0) else {
-        // The root lost its body this tick; the next incarnation asks again.
+/// Builds the one transaction of an admitted batch, an output per accepted command.
+///
+/// A target whose properties cannot be read (it was despawned, which revalidation excludes) fails
+/// alone with [`DetachError::TargetGone`]; the planned remainder is then rebuilt for the outputs
+/// that stay. A root that lost its body this tick queues nothing: its next incarnation asks again.
+pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mut CompoundBatch) {
+    let AdmittedBatch {
+        root,
+        order,
+        requests,
+        snapshot,
+        built,
+    } = admitted;
+    let Some(mut planned) = built.planned else {
         return;
     };
-    let target = detach.request.target();
-    let motion = detach.request.motion();
-    let properties = world
-        .query::<PropertyQuery>()
-        .get(world, target)
-        .map(|item| item.resolve(motion))
-        .ok();
-    let Some(properties) = properties else {
+    let Some(body) = world.get::<BodyHandle>(root).map(|handle| handle.0) else {
         return;
     };
     let base = world
@@ -260,34 +279,105 @@ pub(crate) fn queue_detach(world: &mut World, detach: AdmittedDetach, batch: &mu
         .engine()
         .compound_of(body)
         .map(|revision| revision.revision);
-    let (key, _) = order_of(world, target);
-    let settings = properties.apply(new_settings(motion), motion);
-    let children = detach.request.children();
-    let island = match &detach.output {
-        DetachShape::Island(revision) => {
-            Some((detach.snapshot.only(&children), Arc::clone(revision)))
+    let mut query = world.query::<PropertyQuery>();
+    let mut outputs = Vec::new();
+    let mut pending = Vec::new();
+    let mut gone = BTreeSet::new();
+    let by_target: BTreeMap<Entity, &DetachRequest> =
+        requests.iter().map(|r| (r.target(), r)).collect();
+    for output in built.outputs {
+        let target = output.target;
+        let Some(request) = by_target.get(&target).map(|&r| r.clone()) else {
+            continue;
+        };
+        let motion = request.motion();
+        let Ok(properties) = query.get(world, target).map(|item| item.resolve(motion)) else {
+            gone.insert(target);
+            continue;
+        };
+        let settings = properties.apply(new_settings(motion), motion);
+        let island = match &output.shape {
+            DetachShape::Island(revision) => {
+                let children: BTreeSet<Entity> = request.children().into_iter().collect();
+                Some((snapshot.only(&children), Arc::clone(revision)))
+            }
+            DetachShape::Leaf(_) => None,
+        };
+        outputs.push(DetachOutput {
+            owner: target.to_bits(),
+            key: output.order,
+            parts: output.parts,
+            shape: output.shape,
+            settings,
+            local: output.local,
+        });
+        pending.push(PendingOutput {
+            request,
+            island,
+            properties,
+        });
+    }
+    let mut failed: Vec<(Entity, DetachError)> = gone
+        .iter()
+        .map(|&target| (target, DetachError::TargetGone(target)))
+        .collect();
+    if !gone.is_empty() && !outputs.is_empty() {
+        let taken: BTreeSet<usize> = outputs
+            .iter()
+            .flat_map(|output| output.parts.iter().copied())
+            .collect();
+        let kept = built
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| !taken.contains(slot))
+            .map(|(_, part)| part);
+        match CompoundRevision::from_parts(kept, planned.revision) {
+            Ok(revision) => planned = revision,
+            Err(error) => {
+                failed.extend(pending.drain(..).map(|output| {
+                    let target = output.request.target();
+                    (target, detach_error(CompoundError::Compound(error), target))
+                }));
+                outputs.clear();
+            }
         }
-        DetachShape::Leaf(_) => None,
-    };
+    }
+    if !failed.is_empty() {
+        let targets: BTreeSet<Entity> = failed.iter().map(|(target, _)| *target).collect();
+        if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
+            state.detaches.retain(|r| !targets.contains(&r.target()));
+            state.wanted = None;
+        }
+        batch
+            .detach_failed
+            .extend(failed.into_iter().map(|(target, error)| DetachFailed {
+                target,
+                parent: Some(root),
+                error,
+            }));
+        world.resource_mut::<DirtyCompounds>().0.insert(root);
+    }
+    if outputs.is_empty() {
+        return;
+    }
+    batch
+        .incoming
+        .extend(pending.iter().map(|o| o.request.target()));
     batch.detaches.push(DetachTxn {
-        parent: detach.root.to_bits(),
-        order: detach.order,
+        parent: root.to_bits(),
+        order,
         base,
-        remainder: Some(Arc::clone(&detach.remainder)),
-        owner: target.to_bits(),
-        key,
-        shape: detach.output,
-        settings,
-        local: detach.local,
+        revision: planned.revision,
+        parts: built.parts,
+        planned,
+        certified: built.certified,
+        outputs,
     });
-    batch.incoming.insert(target);
     batch.pending.push(PendingDetach {
-        root: detach.root,
-        request: detach.request,
-        remainder: detach.snapshot.without(&children),
-        remainder_revision: detach.remainder,
-        island,
-        properties,
+        root,
+        snapshot,
+        outputs: pending,
     });
 }
 
@@ -338,18 +428,90 @@ pub(crate) fn public_blockers(list: &[Blocker]) -> Vec<ConstraintBlocker> {
         .collect()
 }
 
-/// The ECS side of a committed detach: the parent keeps its remainder, the target becomes a body
-/// at its native pose with zero velocities, and an island's children move to it.
-pub(crate) fn apply_detach(world: &mut World, detach: &PendingDetach, id: BodyId) {
-    if let Some(mut state) = world.get_mut::<CompoundRoot>(detach.root) {
-        state.detaches.pop_front();
-        state.wanted = None;
-        state.snapshot = detach.remainder.clone();
-        state.latest = Some((
-            detach.remainder.clone(),
-            Arc::clone(&detach.remainder_revision),
-        ));
+/// The ECS side of one detach transaction's outcome: every committed or finally failed request
+/// leaves the parent's queue (by target), the others stay for a retry; the parent's bookkeeping
+/// is updated once; then each committed target, in captured order, becomes its body.
+pub(crate) fn apply_batch(
+    world: &mut World,
+    pending: &PendingDetach,
+    outcome: &DetachBatchOutcome,
+    failed: &mut Vec<DetachFailed>,
+) {
+    let root = pending.root;
+    let mut committed = Vec::new();
+    let mut done = BTreeSet::new();
+    let mut breach = false;
+    let by_owner: BTreeMap<u64, &PendingOutput> = pending
+        .outputs
+        .iter()
+        .map(|o| (o.request.target().to_bits(), o))
+        .collect();
+    for result in &outcome.outputs {
+        let Some(&output) = by_owner.get(&result.owner) else {
+            continue;
+        };
+        let target = output.request.target();
+        breach |= result.breach;
+        let error = match &result.result {
+            Ok(id) => {
+                committed.push((output, *id));
+                done.insert(target);
+                continue;
+            }
+            Err(error) => error,
+        };
+        let error = match error {
+            CompoundCommitError::MovingParent(motion) => {
+                DetachError::MovingParent(motion_of(*motion))
+            }
+            CompoundCommitError::UsedByConstraint(list) => {
+                DetachError::UsedByConstraint(public_blockers(list))
+            }
+            CompoundCommitError::Native(error) => DetachError::Native(*error),
+            CompoundCommitError::Remainder(error) => DetachError::Child {
+                child: target,
+                error: *error,
+            },
+            // Not a refusal of the request: it is built again at the next `Prepare`.
+            CompoundCommitError::MissingBody
+            | CompoundCommitError::Stale { .. }
+            | CompoundCommitError::OwnerTaken => continue,
+        };
+        done.insert(target);
+        failed.push(DetachFailed {
+            target,
+            parent: Some(root),
+            error,
+        });
     }
+    if breach {
+        error!(
+            "detach from {root}: the parent refused its remainder after new bodies were created; \
+             the new bodies were removed again"
+        );
+    }
+    if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
+        state.detaches.retain(|r| !done.contains(&r.target()));
+        state.wanted = None;
+        if let Some(published) = &outcome.published {
+            let children: BTreeSet<Entity> = committed
+                .iter()
+                .flat_map(|(output, _)| output.request.children())
+                .collect();
+            let remainder = pending.snapshot.without(&children);
+            state.snapshot = remainder.clone();
+            state.latest = Some((remainder, Arc::clone(published)));
+        }
+    }
+    world.resource_mut::<DirtyCompounds>().0.insert(root);
+    for (output, id) in committed {
+        apply_output(world, output, id);
+    }
+}
+
+/// The ECS side of a committed output: the target becomes a body at its native pose with zero
+/// velocities, and an island's children move to it.
+fn apply_output(world: &mut World, detach: &PendingOutput, id: BodyId) {
     let pose = world
         .resource::<JoltWorld>()
         .engine()

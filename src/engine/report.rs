@@ -2,7 +2,7 @@
 
 use oxijolt::{AnyConstraintId, BodyError, BodyId, ConstraintError, ConstraintType};
 
-use super::compounds::{DetachOutcome, ShapeCommitOutcome};
+use super::compounds::{DetachBatchOutcome, DetachProfile, ShapeCommitOutcome};
 use super::order::StableId;
 
 /// Several objects of one creation batch share a stable identity. They were created in `SpawnSeq`
@@ -148,8 +148,10 @@ pub(crate) struct PrepareReport {
     pub(crate) pending_after: bool,
     /// The compound shape commits applied or refused.
     pub(crate) shape_commits: Vec<ShapeCommitOutcome>,
-    /// The detach transactions run or refused.
-    pub(crate) detaches: Vec<DetachOutcome>,
+    /// The detach transactions run or refused, one per parent, each with one outcome per output.
+    pub(crate) detach_batches: Vec<DetachBatchOutcome>,
+    /// Where the detach transactions and the broad-phase optimization spent their time.
+    pub(crate) detach_profile: DetachProfile,
 }
 
 /// The ownership tables compared with the native world. Every list is ascending by raw id.

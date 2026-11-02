@@ -32,6 +32,19 @@ use crate::components::RigidBody;
 /// command accepted by a `Prepare` ends in exactly one of the two, whatever changes while it waits
 /// (the child, the parent, a destination).
 ///
+/// Batches: every valid [`DetachCollider`] and [`DetachIsland`] queued on one parent when its
+/// geometry build is requested runs in the same `Prepare`, with one parent rebuild (counted once
+/// in [`JoltDiagnostics::compound_rebuilds`](crate::JoltDiagnostics::compound_rebuilds)) and one
+/// new body per command. The new bodies are created in the `(StableId, spawn)` order of the
+/// targets, read when the batch is formed. A command accepted while its parent's batch is being
+/// built waits for the next batch. Each command fails alone: a failed one (for example a body
+/// oxijolt refuses) changes nothing for itself, its children stay in the parent, and the others
+/// still commit. When the world is full, the commands that fit commit in that order and every
+/// later one fails with [`DetachError::Native`]`(TooManyBodies)`. A parent whose children,
+/// together with its origin, span more than about
+/// [`limits::MAX_SHAPE_EXTENT`](oxijolt::limits::MAX_SHAPE_EXTENT) (2 km) on an axis runs one
+/// command per `Prepare` instead, in the same order.
+///
 /// If the child does not exist when the command is applied, [`DetachFailed`] with
 /// [`DetachError::TargetGone`] is written instead; the command never panics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +66,8 @@ pub struct DetachCollider {
 /// local `Transform`s (scaled children stay scaled), and the parent loses them, all in one
 /// `Prepare` before the step. The new body's properties come from the destination's own property
 /// components, with defaults otherwise. A failed detach commits nothing and is reported as one
-/// [`DetachFailed`] with `target` the destination.
+/// [`DetachFailed`] with `target` the destination. It joins its parent's batch like
+/// [`DetachCollider`], ordered by the destination's `(StableId, spawn)`.
 ///
 /// If the destination does not exist when the command is applied, [`DetachFailed`] with
 /// [`DetachError::TargetGone`] is written instead; the command never panics.
@@ -231,7 +245,10 @@ pub enum DetachError {
     /// removes their native constraints before it runs detaches. The plugin never removes or
     /// recreates joints itself.
     UsedByConstraint(Vec<ConstraintBlocker>),
-    /// The parent would keep no child: detach leaves at least one.
+    /// The parent would keep no child: detach leaves at least one. In a batch of a parent without
+    /// a collider of its own, the command that would take its last children (the last in
+    /// creation order that does) is refused; it is decided when the batch is built, so it stays
+    /// refused even if a creation failure later leaves a child.
     EmptyParent,
     /// A child's shape could not be built into the new geometry (for example an invalid scale).
     Child {

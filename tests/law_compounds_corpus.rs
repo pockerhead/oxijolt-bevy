@@ -4,7 +4,12 @@
 //! removal and re-insertion, root and child scale changes, parent motion-type changes, despawns of
 //! roots, children and destinations, `ChildOf`, `Collider` and children on an island destination,
 //! roots whose creation is refused, geometries that cannot be built, and roots that gain or lose a
-//! `ChildOf`.
+//! `ChildOf`. Batches of several detaches of one parent in one tick (some with a creation that
+//! fails) and destinations that become bodies of their own (a user body is never a commit) are
+//! part of the mix, and a collider detach refused while the sequence edits is queued once more in
+//! the update that reported the refusal; then each command on a target ends once, so the target
+//! ends as many times as it was targeted. The corpus runs at one and at two collision steps per
+//! tick.
 
 mod compounds_support;
 mod support;
@@ -12,7 +17,7 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::prelude::*;
-use oxijolt_bevy::{DetachCollider, DetachError, DetachFailed, DetachIsland, RigidBody};
+use oxijolt_bevy::{DetachCollider, DetachError, DetachFailed, DetachIsland, Mass, RigidBody};
 
 use compounds_support::{cube, spawn_compound, tick};
 
@@ -65,10 +70,17 @@ struct Scene {
     bodiless: Vec<Entity>,
     /// Island destinations.
     destinations: Vec<Entity>,
-    /// The target of every command, each targeted once, in issue order.
+    /// The target of every command in issue order; a refused collider detach targets its child
+    /// again once.
     targets: Vec<Entity>,
+    /// Children whose refused detach was queued again.
+    requeued: BTreeSet<Entity>,
     /// Targets seen with a body after an update.
     committed: BTreeSet<Entity>,
+    /// Destinations that became bodies of their own: their body is never a commit.
+    tainted: BTreeSet<Entity>,
+    /// The parent of each command's children when it was issued.
+    parent_of: BTreeMap<Entity, Entity>,
 }
 
 impl Scene {
@@ -93,27 +105,48 @@ fn at(x: f32) -> Transform {
     Transform::from_xyz(x, 0.0, 0.0)
 }
 
-/// Spawns a static root at `x` with three cube children; `scale` is the root's scale, `invalid`
-/// gives the last child a zero scale.
-fn spawn_root(app: &mut App, scene: &mut Scene, x: f32, scale: f32, invalid: bool) -> Vec<Entity> {
+/// Spawns a static root at `x` with `count` cube children 2 m apart; `scale` is the root's scale,
+/// `invalid` gives the last child a zero scale.
+fn spawn_root(
+    app: &mut App,
+    scene: &mut Scene,
+    x: f32,
+    count: usize,
+    scale: f32,
+    invalid: bool,
+) -> Vec<Entity> {
     let last = if invalid { Vec3::ZERO } else { Vec3::ONE };
+    let children = (0..count)
+        .map(|k| {
+            let local = at(2.0 * k as f32);
+            let local = if k + 1 == count {
+                local.with_scale(last)
+            } else {
+                local
+            };
+            (cube(0.5), local)
+        })
+        .collect();
     let (root, children) = spawn_compound(
         app,
         RigidBody::Static,
         Transform::from_xyz(x, 0.0, 0.0).with_scale(Vec3::splat(scale)),
-        vec![
-            (cube(0.5), at(0.0)),
-            (cube(0.5), at(2.0)),
-            (cube(0.5), at(4.0).with_scale(last)),
-        ],
+        children,
     );
     scene.roots.push(root);
     scene.children.extend(&children);
     children
 }
 
+fn parent(app: &App, child: Entity) -> Option<Entity> {
+    app.world().get::<ChildOf>(child).map(ChildOf::parent)
+}
+
 fn detach(app: &mut App, scene: &mut Scene, child: Entity) {
     scene.targets.push(child);
+    if let Some(parent) = parent(app, child) {
+        scene.parent_of.insert(child, parent);
+    }
     app.world_mut()
         .commands()
         .entity(child)
@@ -125,7 +158,7 @@ fn detach(app: &mut App, scene: &mut Scene, child: Entity) {
 /// Applies one random edit.
 fn edit(app: &mut App, scene: &mut Scene, rng: &mut Rng) {
     let roots = Scene::alive(app, &scene.roots);
-    match rng.below(13) {
+    match rng.below(15) {
         0 | 1 => {
             let free = scene.free_children(app);
             if let Some(child) = rng.pick(&free) {
@@ -145,16 +178,7 @@ fn edit(app: &mut App, scene: &mut Scene, rng: &mut Rng) {
                     .collect();
                 children.extend(rng.pick(&siblings));
             }
-            let destination = app.world_mut().spawn_empty().id();
-            scene.destinations.push(destination);
-            scene.targets.push(destination);
-            app.world_mut()
-                .commands()
-                .entity(destination)
-                .queue(DetachIsland {
-                    children,
-                    motion: RigidBody::Dynamic,
-                });
+            island(app, scene, children);
         }
         3 => {
             if let Some(root) = rng.pick(&roots) {
@@ -232,9 +256,46 @@ fn edit(app: &mut App, scene: &mut Scene, rng: &mut Rng) {
             // A new root, scaled, with an invalid child or plain, with a detach queued before its
             // body exists.
             let kind = rng.below(3);
-            let x = 10.0 * scene.roots.len() as f32;
-            let children = spawn_root(app, scene, x, if kind == 0 { 2.0 } else { 1.0 }, kind == 1);
+            let x = 20.0 * scene.roots.len() as f32;
+            let scale = if kind == 0 { 2.0 } else { 1.0 };
+            let children = spawn_root(app, scene, x, 3, scale, kind == 1);
             detach(app, scene, children[0]);
+        }
+        13 => {
+            // A batch in one tick on a live root: two or three collider detaches and an island of
+            // two, with a creation that fails on one of the colliders half the time.
+            if let Some(root) = rng.pick(&roots) {
+                let mut free: Vec<Entity> = scene
+                    .free_children(app)
+                    .into_iter()
+                    .filter(|&child| parent(app, child) == Some(root))
+                    .collect();
+                let count = free.len().min(2 + rng.below(2));
+                let colliders: Vec<Entity> = free.drain(..count).collect();
+                let failing = (rng.below(2) == 0).then(|| rng.pick(&colliders)).flatten();
+                for &child in &colliders {
+                    if Some(child) == failing {
+                        app.world_mut().entity_mut(child).insert(Mass(0.0));
+                    }
+                    detach(app, scene, child);
+                }
+                if free.len() >= 2 {
+                    island(app, scene, free[..2].to_vec());
+                }
+            }
+        }
+        14 => {
+            // A destination that has no body yet becomes a body of its own.
+            let destinations: Vec<Entity> = Scene::alive(app, &scene.destinations)
+                .into_iter()
+                .filter(|destination| !scene.committed.contains(destination))
+                .collect();
+            if let Some(destination) = rng.pick(&destinations) {
+                scene.tainted.insert(destination);
+                app.world_mut()
+                    .entity_mut(destination)
+                    .insert((RigidBody::Dynamic, cube(0.1)));
+            }
         }
         12 => {
             // A root gains a `ChildOf` (it is held while it has a body), or loses it again.
@@ -257,14 +318,60 @@ fn edit(app: &mut App, scene: &mut Scene, rng: &mut Rng) {
     }
 }
 
-/// One tick, then every target with a body is recorded as committed.
-fn tick_and_record(app: &mut App, scene: &mut Scene) {
-    tick(app);
-    for &target in &scene.targets {
-        if !scene.committed.contains(&target) && support::body_of(app, target).is_some() {
-            scene.committed.insert(target);
+/// An island detach of `children` to a new empty destination.
+fn island(app: &mut App, scene: &mut Scene, children: Vec<Entity>) {
+    let destination = app.world_mut().spawn_empty().id();
+    scene.destinations.push(destination);
+    scene.targets.push(destination);
+    if let Some(parent) = children.first().and_then(|&child| parent(app, child)) {
+        scene.parent_of.insert(destination, parent);
+    }
+    app.world_mut()
+        .commands()
+        .entity(destination)
+        .queue(DetachIsland {
+            children,
+            motion: RigidBody::Dynamic,
+        });
+}
+
+/// Queues once more the collider detach of every child refused in `failures` that is still a
+/// child, at most once per child.
+fn requeue_refused(app: &mut App, scene: &mut Scene, failures: &[DetachFailed]) {
+    for failure in failures {
+        let child = failure.target;
+        if scene.children.contains(&child)
+            && !scene.requeued.contains(&child)
+            && app.world().get_entity(child).is_ok()
+            && parent(app, child).is_some()
+        {
+            scene.requeued.insert(child);
+            detach(app, scene, child);
         }
     }
+}
+
+/// One tick, then every untainted target with a body is recorded as committed. Returns whether
+/// one parent had a commit and a `Native` failure in this tick (a partial batch).
+fn tick_and_record(app: &mut App, scene: &mut Scene) -> bool {
+    let seen = support::collected::<DetachFailed>(app).len();
+    tick(app);
+    let mut parents = BTreeSet::new();
+    for &target in &scene.targets {
+        if !scene.committed.contains(&target)
+            && !scene.tainted.contains(&target)
+            && support::body_of(app, target).is_some()
+        {
+            scene.committed.insert(target);
+            parents.extend(scene.parent_of.get(&target).copied());
+        }
+    }
+    support::collected::<DetachFailed>(app)[seen..]
+        .iter()
+        .any(|f| {
+            matches!(f.error, DetachError::Native(_))
+                && f.parent.is_some_and(|p| parents.contains(&p))
+        })
 }
 
 /// The name of an error's variant.
@@ -279,28 +386,46 @@ fn kind(error: &DetachError) -> String {
 
 #[test]
 fn law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once() {
+    corpus(1);
+}
+
+#[test]
+fn law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once_at_two_substeps() {
+    corpus(2);
+}
+
+/// The corpus at `substeps` collision steps per tick.
+fn corpus(substeps: u32) {
     let mut violations = Vec::new();
     let mut d5 = Vec::new();
     let mut kinds: BTreeMap<String, u32> = BTreeMap::new();
     let mut commits = 0;
     let mut commands = 0;
+    let mut partial_batches = 0;
+    let mut requeues = 0;
     for seed in SEEDS {
         let mut rng = Rng::new(seed);
-        let mut app = compounds_support::app(WAIT, false);
+        let mut app = compounds_support::app_with(WAIT, false, substeps);
         let mut scene = Scene::default();
-        spawn_root(&mut app, &mut scene, 0.0, 1.0, false);
-        spawn_root(&mut app, &mut scene, 10.0, 1.0, false);
+        spawn_root(&mut app, &mut scene, 0.0, 6, 1.0, false);
+        spawn_root(&mut app, &mut scene, 20.0, 6, 1.0, false);
+        let mut record = |app: &mut App, scene: &mut Scene| {
+            partial_batches += u32::from(tick_and_record(app, scene));
+        };
         for _ in 0..=2 * WAIT {
-            tick_and_record(&mut app, &mut scene);
+            record(&mut app, &mut scene);
         }
         for _ in 0..EDIT_TICKS {
             for _ in 0..rng.below(3) {
                 edit(&mut app, &mut scene, &mut rng);
             }
-            tick_and_record(&mut app, &mut scene);
+            let seen = support::collected::<DetachFailed>(&app).len();
+            record(&mut app, &mut scene);
+            let refused = support::collected::<DetachFailed>(&app)[seen..].to_vec();
+            requeue_refused(&mut app, &mut scene, &refused);
         }
         for _ in 0..SETTLE {
-            tick_and_record(&mut app, &mut scene);
+            record(&mut app, &mut scene);
         }
 
         let failed = support::collected::<DetachFailed>(&app);
@@ -310,20 +435,25 @@ fn law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once() {
             }
             *kinds.entry(kind(&failure.error)).or_default() += 1;
         }
+        let mut issued: BTreeMap<Entity, usize> = BTreeMap::new();
         for &target in &scene.targets {
+            *issued.entry(target).or_default() += 1;
+        }
+        for (&target, &issues) in &issued {
             let failures: Vec<&DetachFailed> =
                 failed.iter().filter(|f| f.target == target).collect();
             let committed = scene.committed.contains(&target);
-            if usize::from(committed) + failures.len() != 1 {
+            let ended = usize::from(committed) + failures.len();
+            if ended != issues {
                 violations.push(format!(
-                    "seed {seed}: the command on {target} ended {} time(s): committed {committed}, \
-                     failures {failures:?}",
-                    usize::from(committed) + failures.len()
+                    "seed {seed}: the {issues} command(s) on {target} ended {ended} time(s): \
+                     committed {committed}, failures {failures:?}"
                 ));
             }
         }
         commits += scene.committed.len();
         commands += scene.targets.len();
+        requeues += scene.requeued.len();
         d5.extend(
             support::check_d5(&mut app)
                 .into_iter()
@@ -346,10 +476,19 @@ fn law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once() {
         "DestinationNotEmpty",
         "MovingParent",
         "ScaledCollider",
+        "Native",
     ] {
         assert!(
             kinds.contains_key(expected),
             "GATE broken: the corpus never produced {expected}: {kinds:?} ({commands} commands)"
         );
     }
+    assert!(
+        partial_batches > 0,
+        "GATE broken: no batch of the corpus committed some commands and failed one creation"
+    );
+    assert!(
+        requeues > 0,
+        "GATE broken: no refused command of the corpus was queued again"
+    );
 }

@@ -6,16 +6,27 @@
 //! publishes at most one geometry per parent per prepare: a second commit of an owner in one batch
 //! is dropped (the highest revision wins), and a detach whose parent was republished earlier in the
 //! same prepare fails its base-revision check.
+//!
+//! A detach transaction carries every output of one parent (a batch) and publishes the parent's
+//! remainder once. Outputs are created one by one in their `(key, spawn)` order; a failed creation
+//! changes nothing and fails only that output. The parent then gets the remainder of the outputs
+//! that were created: the planned one when all were, one built inline from the transaction's parts
+//! when only some were, none when no output was created. Several outputs need an
+//! extent-certified transaction (every subset of the parent's children builds), so the inline
+//! remainder cannot fail; no supported path removes a created body.
 
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::mem;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use oxijolt::{
     Activation, AnyConstraintId, BodyError, BodyId, BodySettings, MotionType, Quat, RVec3, Real,
-    Shape, SubShapeId, Vec3, WorldEvents,
+    Shape, ShapeError, SubShapeId, Vec3, WorldEvents,
 };
 
+use super::compound_parts::CompoundPart;
 use super::order::{OrderKey, SpawnSeq};
 use super::report::PrepareReport;
 use super::world::Engine;
@@ -105,12 +116,15 @@ pub(crate) enum DetachShape {
     Island(Arc<CompoundRevision>),
 }
 
-/// Takes children off a static compound body into one new body, at the next prepare.
+/// Takes children off a static compound body into new bodies, one per output, at the next prepare.
 ///
-/// The transaction creates the new body first and then gives the parent its remainder shape. A
-/// failed creation changes nothing; the parent's `set_shape` cannot fail after the prechecks (a
-/// static body that cannot move, held by no constraint, accepts any compound of primitives), and
-/// if it does anyway the new body is removed again and the outcome is flagged as a breach.
+/// The transaction creates the outputs first, one by one in `key` order, and then gives the parent
+/// the remainder of the outputs it created, in one `set_shape`. A failed creation changes nothing
+/// and fails only its output. The parent's `set_shape` cannot fail after the prechecks (a static
+/// body that cannot move, held by no constraint, accepts any compound of primitives), and the
+/// inline remainder of a partial batch cannot fail for a certified transaction; if either fails
+/// anyway, the bodies created by the transaction are removed again and every outcome is flagged as
+/// a breach.
 #[derive(Clone, Debug)]
 pub(crate) struct DetachTxn {
     /// The owner of the parent body.
@@ -120,12 +134,29 @@ pub(crate) struct DetachTxn {
     /// The parent revision the remainder was built from; the transaction runs only while it is
     /// still the parent's current one.
     pub(crate) base: Option<u64>,
-    /// The parent's geometry without the detached children; `None` when nothing would remain.
-    pub(crate) remainder: Option<Arc<CompoundRevision>>,
+    /// The revision number of the parent's remainder, planned or built inline.
+    pub(crate) revision: u64,
+    /// The parent's current children, in the order of its build: outputs name theirs by index.
+    pub(crate) parts: Arc<[CompoundPart]>,
+    /// The parent's geometry without the children of every output.
+    pub(crate) planned: Arc<CompoundRevision>,
+    /// Whether every subset of `parts` builds (the extent certificate). A transaction of several
+    /// outputs must be certified.
+    pub(crate) certified: bool,
+    /// The new bodies; the engine runs them in `key` order whatever the order here.
+    pub(crate) outputs: Vec<DetachOutput>,
+}
+
+/// One new body of a detach transaction.
+#[derive(Clone, Debug)]
+pub(crate) struct DetachOutput {
     /// The owner of the new body.
     pub(crate) owner: u64,
-    /// The creation key the new body is recorded with.
-    pub(crate) key: OrderKey,
+    /// The `(key, spawn)` of the new body: outputs are created in this order, and the body is
+    /// recorded with `key`.
+    pub(crate) key: (OrderKey, SpawnSeq),
+    /// The parent's children this output takes, as indices into the transaction's `parts`.
+    pub(crate) parts: Vec<usize>,
     /// The new body's shape.
     pub(crate) shape: DetachShape,
     /// The new body's settings without pose and velocities, which the transaction sets.
@@ -159,12 +190,13 @@ pub(crate) enum CompoundCommitError {
     MovingParent(MotionType),
     /// Constraints use the body, ascending by raw id.
     UsedByConstraint(Vec<Blocker>),
-    /// A detach that would leave the parent without children.
-    EmptyParent,
     /// The owner of the new body already holds a body.
     OwnerTaken,
     /// The native call failed.
     Native(BodyError),
+    /// The parent's remainder of a partial detach batch did not build: a breach of the extent
+    /// certificate, not a supported path.
+    Remainder(ShapeError),
 }
 
 /// The outcome of one shape commit.
@@ -178,19 +210,68 @@ pub(crate) struct ShapeCommitOutcome {
     pub(crate) result: Result<BodyId, CompoundCommitError>,
 }
 
-/// The outcome of one detach transaction.
+/// The outcome of one output of a detach transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DetachOutcome {
     /// The owner of the parent body.
     pub(crate) parent: u64,
     /// The owner of the new body.
     pub(crate) owner: u64,
-    /// The new body, or why nothing changed.
+    /// The new body, or why it was not created.
     pub(crate) result: Result<BodyId, CompoundCommitError>,
-    /// True when the parent's `set_shape` failed after the new body was created: an invariant
-    /// breach, not a supported path. The new body was removed again.
+    /// True when the parent's remainder failed (inline build or `set_shape`) after outputs were
+    /// created: an invariant breach, not a supported path. The bodies the transaction created
+    /// were removed again.
     pub(crate) breach: bool,
 }
+
+/// The outcome of one detach transaction: at most one publication of the parent and one outcome
+/// per output, in the outputs' `key` order.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DetachBatchOutcome {
+    /// The owner of the parent body.
+    pub(crate) parent: u64,
+    /// The parent's new geometry; `None` when no output was created (the parent is unchanged).
+    pub(crate) published: Option<Arc<CompoundRevision>>,
+    /// One outcome per output.
+    pub(crate) outputs: Vec<DetachOutcome>,
+}
+
+/// Where the detach transactions of one prepare spent their time, for profiling. Wall-clock
+/// durations: they differ between runs and carry no physics state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DetachProfile {
+    /// The transactions run.
+    pub(crate) batches: u32,
+    /// Their outputs.
+    pub(crate) outputs: u32,
+    /// The outputs created.
+    pub(crate) created: u32,
+    /// The creation loops, summed over the transactions.
+    pub(crate) create: Duration,
+    /// The parents' `set_shape` calls.
+    pub(crate) set_shape: Duration,
+    /// The inline remainder builds of partial batches.
+    pub(crate) remainder: Duration,
+    /// The broad-phase optimization at the end of the prepare.
+    pub(crate) optimize: Duration,
+}
+
+/// An output created by a transaction whose parent has not taken its remainder yet.
+struct Created {
+    /// The output's index in the sorted outputs.
+    index: usize,
+    /// The new body.
+    id: BodyId,
+    /// The body's shape, for its record.
+    shape: Arc<Shape>,
+    /// The body's compound revision, for an island.
+    compound: Option<Arc<CompoundRevision>>,
+}
+
+/// The message of the engine contract a transaction of several uncertified outputs breaks.
+const UNCERTIFIED_BATCH: &str =
+    "a detach batch of several outputs needs an extent-certified parent";
 
 impl Engine {
     /// Queues a shape commit for the next prepare. No native call.
@@ -269,17 +350,8 @@ impl Engine {
         let mut batch = mem::take(&mut self.detaches);
         batch.sort_by_key(|txn| txn.order);
         for txn in batch {
-            let (parent, owner) = (txn.parent, txn.owner);
-            let (result, breach) = match self.detach(txn) {
-                Ok(id) => (Ok(id), false),
-                Err((error, breach)) => (Err(error), breach),
-            };
-            report.detaches.push(DetachOutcome {
-                parent,
-                owner,
-                result,
-                breach,
-            });
+            let outcome = self.detach(txn, &mut report.detach_profile);
+            report.detach_batches.push(outcome);
         }
     }
 
@@ -311,72 +383,206 @@ impl Engine {
         Ok(id)
     }
 
-    /// One detach transaction: prechecks, create the new body, then give the parent its
-    /// remainder. The error carries the breach flag.
-    fn detach(&mut self, txn: DetachTxn) -> Result<BodyId, (CompoundCommitError, bool)> {
-        let parent = self.check_detach(&txn).map_err(|error| (error, false))?;
-        let remainder = txn
-            .remainder
-            .ok_or((CompoundCommitError::EmptyParent, false))?;
-        let body = self
-            .world
-            .body(parent)
-            .map_err(|error| (CompoundCommitError::Native(error), false))?;
-        let (position, rotation) = compose(body.position(), body.rotation(), txn.local);
-        let settings = txn
-            .settings
-            .position(position)
-            .rotation(rotation)
-            .linear_velocity(Vec3::ZERO)
-            .angular_velocity(Vec3::ZERO)
-            .user_data(txn.owner);
-        let (shape, compound) = match txn.shape {
-            DetachShape::Leaf(shape) => (shape, None),
-            DetachShape::Island(revision) => (Arc::clone(&revision.shape), Some(revision)),
+    /// One detach transaction: the parent's prechecks once, the outputs created one by one in
+    /// `key` order, then the parent's remainder of the created outputs in one `set_shape`.
+    ///
+    /// A failed precheck fails every output and changes nothing. A failed creation fails only its
+    /// output (`create_body` changes nothing when it fails); once the world is full, every later
+    /// output fails with `TooManyBodies` without a native call. With no output created the parent
+    /// is not touched. The remainder is the planned one when every output was created, otherwise
+    /// it is built inline from the parts the created outputs do not take.
+    fn detach(&mut self, txn: DetachTxn, profile: &mut DetachProfile) -> DetachBatchOutcome {
+        let mut outputs = txn.outputs;
+        outputs.sort_by_key(|output| output.key);
+        profile.batches += 1;
+        profile.outputs += u32::try_from(outputs.len()).unwrap_or(u32::MAX);
+        let outcome = |outputs: &[DetachOutput],
+                       results: Vec<Result<BodyId, CompoundCommitError>>,
+                       breach: bool,
+                       published: Option<Arc<CompoundRevision>>| {
+            DetachBatchOutcome {
+                parent: txn.parent,
+                published,
+                outputs: outputs
+                    .iter()
+                    .zip(results)
+                    .map(|(output, result)| DetachOutcome {
+                        parent: txn.parent,
+                        owner: output.owner,
+                        result,
+                        breach,
+                    })
+                    .collect(),
+            }
+        };
+        let all = |error: CompoundCommitError| vec![Err(error); outputs.len()];
+
+        // Engine contract: only a certified parent can take a partial remainder of several
+        // outputs. Unreachable from the ECS side, which covers one request when uncertified.
+        debug_assert!(txn.certified || outputs.len() <= 1, "{UNCERTIFIED_BATCH}");
+        if !txn.certified && outputs.len() > 1 {
+            let error = CompoundCommitError::Remainder(ShapeError::InvalidValue(UNCERTIFIED_BATCH));
+            return outcome(&outputs, all(error), true, None);
+        }
+        let parent = match self.check_parent(txn.parent, txn.base) {
+            Ok(parent) => parent,
+            Err(error) => return outcome(&outputs, all(error), false, None),
+        };
+        let (position, rotation) = match self.world.body(parent) {
+            Ok(body) => (body.position(), body.rotation()),
+            Err(error) => {
+                let error = CompoundCommitError::Native(error);
+                return outcome(&outputs, all(error), false, None);
+            }
         };
 
-        // Creation first: `create_body` changes nothing when it fails.
-        let id = self
-            .world
-            .create_body(&shape, &settings)
-            .map_err(|error| (CompoundCommitError::Native(error), false))?;
+        // Creation first, in `key` order: a failed `create_body` changes nothing.
+        let start = Instant::now();
+        let mut results = Vec::with_capacity(outputs.len());
+        let mut created: Vec<Created> = Vec::new();
+        let mut created_owners = BTreeSet::new();
+        let mut full = false;
+        for (index, output) in outputs.iter().enumerate() {
+            let taken =
+                self.bodies.is_reserved(output.owner) || created_owners.contains(&output.owner);
+            if taken {
+                results.push(Err(CompoundCommitError::OwnerTaken));
+                continue;
+            }
+            if full {
+                // The room never grows inside the pass.
+                results.push(Err(CompoundCommitError::Native(BodyError::TooManyBodies)));
+                continue;
+            }
+            let (position, rotation) = compose(position, rotation, output.local);
+            let settings = output
+                .settings
+                .clone()
+                .position(position)
+                .rotation(rotation)
+                .linear_velocity(Vec3::ZERO)
+                .angular_velocity(Vec3::ZERO)
+                .user_data(output.owner);
+            let (shape, compound) = match &output.shape {
+                DetachShape::Leaf(shape) => (Arc::clone(shape), None),
+                DetachShape::Island(revision) => {
+                    (Arc::clone(&revision.shape), Some(Arc::clone(revision)))
+                }
+            };
+            match self.world.create_body(&shape, &settings) {
+                Ok(id) => {
+                    created_owners.insert(output.owner);
+                    created.push(Created {
+                        index,
+                        id,
+                        shape,
+                        compound,
+                    });
+                    results.push(Ok(id));
+                }
+                Err(error) => {
+                    full |= error == BodyError::TooManyBodies;
+                    results.push(Err(CompoundCommitError::Native(error)));
+                }
+            }
+        }
+        profile.create += start.elapsed();
+        if created.is_empty() {
+            return outcome(&outputs, results, false, None);
+        }
+
+        let remainder = if created.len() == outputs.len() {
+            Arc::clone(&txn.planned)
+        } else {
+            let start = Instant::now();
+            let taken: BTreeSet<usize> = created
+                .iter()
+                .flat_map(|c| outputs[c.index].parts.iter().copied())
+                .collect();
+            let built = CompoundRevision::from_parts(
+                txn.parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !taken.contains(index))
+                    .map(|(_, part)| part),
+                txn.revision,
+            );
+            profile.remainder += start.elapsed();
+            match built {
+                Ok(remainder) => remainder,
+                Err(error) => {
+                    let error = CompoundCommitError::Remainder(error);
+                    let results = self.undo_creations(&created, results, &error);
+                    return outcome(&outputs, results, true, None);
+                }
+            }
+        };
+
+        let start = Instant::now();
         let committed = self
             .world
             .body_mut(parent)
             .and_then(|mut body| body.set_shape(&remainder.shape, None, Activation::DontActivate));
+        profile.set_shape += start.elapsed();
         if let Err(error) = committed {
-            // Unreachable under the prechecks; undo the creation so nothing stays changed.
-            let _ = self.world.remove_body(id);
-            return Err((CompoundCommitError::Native(error), true));
+            let error = CompoundCommitError::Native(error);
+            let results = self.undo_creations(&created, results, &error);
+            return outcome(&outputs, results, true, None);
         }
 
-        let is_static = self
-            .world
-            .body(id)
-            .is_ok_and(|body| body.motion_type() == MotionType::Static);
-        let republished = compound.is_some();
-        self.bodies
-            .insert(id, txn.owner, txn.key, is_static, shape, compound);
-        if republished {
-            self.republished.insert(id);
+        profile.created += u32::try_from(created.len()).unwrap_or(u32::MAX);
+        for created in created {
+            let is_static = self
+                .world
+                .body(created.id)
+                .is_ok_and(|body| body.motion_type() == MotionType::Static);
+            let output = &outputs[created.index];
+            let republished = created.compound.is_some();
+            self.bodies.insert(
+                created.id,
+                output.owner,
+                output.key.0,
+                is_static,
+                created.shape,
+                created.compound,
+            );
+            if republished {
+                self.republished.insert(created.id);
+            }
+            self.statics_dirty |= is_static;
         }
-        self.statics_dirty |= is_static;
-        self.publish_shape(parent, remainder);
-        Ok(id)
+        self.publish_shape(parent, Arc::clone(&remainder));
+        outcome(&outputs, results, false, Some(remainder))
     }
 
-    /// The prechecks of a detach, without any mutation; the parent's live body on success.
-    fn check_detach(&self, txn: &DetachTxn) -> Result<BodyId, CompoundCommitError> {
+    /// The breach path: removes the bodies a transaction created, in reverse creation order, and
+    /// gives each of their outputs `error`. Unreachable under the prechecks and the certificate.
+    fn undo_creations(
+        &mut self,
+        created: &[Created],
+        mut results: Vec<Result<BodyId, CompoundCommitError>>,
+        error: &CompoundCommitError,
+    ) -> Vec<Result<BodyId, CompoundCommitError>> {
+        for created in created.iter().rev() {
+            let _ = self.world.remove_body(created.id);
+            results[created.index] = Err(error.clone());
+        }
+        results
+    }
+
+    /// The prechecks of a detach transaction's parent `owner` built against revision `base`,
+    /// without any mutation; the parent's live body on success.
+    fn check_parent(&self, owner: u64, base: Option<u64>) -> Result<BodyId, CompoundCommitError> {
         let parent = self
             .bodies
-            .body_of(txn.parent)
+            .body_of(owner)
             .ok_or(CompoundCommitError::MissingBody)?;
         let slot = self
             .bodies
             .get(parent)
             .ok_or(CompoundCommitError::MissingBody)?;
         let current = slot.compound.as_ref().map(|r| r.revision);
-        if current != txn.base {
+        if current != base {
             return Err(CompoundCommitError::Stale { current });
         }
         let motion = self
@@ -388,9 +594,6 @@ impl Engine {
             return Err(CompoundCommitError::MovingParent(motion));
         }
         self.check_unconstrained(parent)?;
-        if self.bodies.is_reserved(txn.owner) {
-            return Err(CompoundCommitError::OwnerTaken);
-        }
         Ok(parent)
     }
 

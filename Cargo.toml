@@ -35,5 +35,9 @@ debug = false
 name = "job_systems"
 harness = false
 
+[[bench]]
+name = "detach_batch"
+harness = false
+
 [lints.rust]
 missing_docs = "warn"

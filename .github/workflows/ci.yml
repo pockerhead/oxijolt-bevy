@@ -445,6 +445,29 @@ jobs:
             bash ci/exact-test.sh "$name" --lib || exit 1
           done
 
+      - name: Detach batches (engine and pure build)
+        run: |
+          for name in engine::tests::detach_batch::batch_creates_outputs_in_key_order_whatever_the_input_order \
+            engine::tests::detach_batch::all_success_uses_the_planned_remainder \
+            engine::tests::detach_batch::one_failed_creation_keeps_its_children_in_the_parent \
+            engine::tests::detach_batch::failures_at_both_ends_and_all_failed \
+            engine::tests::detach_batch::capacity_commits_the_outputs_that_fit_in_order \
+            engine::tests::detach_batch::prechecks_fail_or_retry_the_whole_batch \
+            engine::tests::detach_batch::owner_taken_retries_only_that_output \
+            engine::tests::detach_batch::motion_types_and_island_outputs \
+            engine::tests::detach_batch::forged_certificate_reaches_the_breach_path \
+            engine::tests::detach_batch::uncertified_transaction_with_two_outputs_is_refused_by_the_engine_contract \
+            compound_sync::tests::the_extent_certificate_rejects_the_three_spheres_and_accepts_a_small_parent \
+            compound_sync::tests::outputs_follow_the_captured_keys_not_the_issue_order \
+            compound_sync::tests::a_leafless_parent_refuses_the_last_command_that_would_empty_it \
+            compound_sync::tests::an_island_output_takes_its_children_in_member_order \
+            compound_sync::tests::the_planned_remainder_is_the_compound_of_the_remainder_snapshot \
+            compound_sync::tests::an_uncertified_parent_covers_the_first_request_only \
+            compound_sync::tests::certified_compounds_build_every_subset \
+            compound_sync::tests::certified_parents_with_massless_children_build_every_subset; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+
       - name: Law 8 compounds
         run: |
           for name in law_8_children_are_ordered_by_stable_id_then_spawn_order \
@@ -482,7 +505,26 @@ jobs:
             law_8_a_compound_child_that_gains_its_own_rigid_body_leaves_the_compound; do
             bash ci/exact-test.sh "$name" --test law_compounds_waiting || exit 1
           done
+          for name in law_8_a_batch_commits_in_one_prepare_with_one_publication \
+            law_8_one_invalid_command_fails_alone \
+            law_8_one_failing_creation_fails_alone \
+            law_8_capacity_commits_the_commands_that_fit \
+            law_8_an_all_failed_batch_changes_nothing_and_wakes_nothing \
+            law_8_a_leafless_parent_keeps_the_last_command_in_order \
+            law_8_later_commands_wait_for_the_next_batch \
+            law_8_a_parent_wider_than_the_extent_certificate_detaches_one_command_per_prepare \
+            law_8_two_parents_share_capacity_in_parent_order \
+            law_8_constraint_removed_and_batch_requeued_in_one_update \
+            law_8_a_destination_that_gains_a_rigid_body_fails_once \
+            law_8_a_destination_stable_id_change_keeps_the_captured_order \
+            law_8_a_replaced_root_collider_does_not_widen_the_certificate \
+            law_8_a_massless_remainder_does_not_widen_the_certificate \
+            law_8_a_refused_command_queued_again_at_once_ends_again \
+            detach_profile_event_reports_the_batch; do
+            bash ci/exact-test.sh "$name" --test law_compounds_batch || exit 1
+          done
           bash ci/exact-test.sh law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once --test law_compounds_corpus || exit 1
+          bash ci/exact-test.sh law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once_at_two_substeps --test law_compounds_corpus || exit 1
 
       - name: Law 3 no orphans with compounds
         run: bash ci/exact-test.sh seeded_compound_sequences_keep_the_no_orphans_law --test law_no_orphans_compounds

@@ -2,9 +2,9 @@
 //! in a commit or exactly one typed `DetachFailed`, whatever changes while it waits: the root
 //! stops being a root (its `RigidBody` removed for good or added back later, the root despawned),
 //! the parent becomes a moving body, the child is despawned, an island's destination gains a
-//! `ChildOf`, a `Collider` or a child or is despawned, the parent's body creation is refused or its
-//! geometry cannot be built, the root gains a `ChildOf` (held if it has a body), the target child
-//! gains its own `RigidBody`. A refused request does not hold back the next one on the same parent.
+//! `ChildOf`, a `Collider`, a child or its own `RigidBody` and `Collider` or is despawned, the
+//! parent's body creation is refused or its geometry cannot be built, the root gains a `ChildOf`
+//! (held if it has a body), the target child gains its own `RigidBody`. A refused request does not hold back the next one on the same parent.
 
 mod compounds_support;
 mod support;
@@ -198,7 +198,8 @@ fn law_8_a_waiting_island_whose_destination_changes_is_refused() {
     assert_eq!(body_count(&app), 1);
 
     type Edit = fn(&mut App, Entity);
-    let edits: [(&str, Edit, bool); 4] = [
+    // `(name, edit, gone, user body)`.
+    let edits: [(&str, Edit, bool, bool); 5] = [
         (
             "gains ChildOf",
             |app, destination| {
@@ -208,12 +209,14 @@ fn law_8_a_waiting_island_whose_destination_changes_is_refused() {
                     .insert(ChildOf(other));
             },
             false,
+            false,
         ),
         (
             "gains a Collider",
             |app, destination| {
                 app.world_mut().entity_mut(destination).insert(cube(0.1));
             },
+            false,
             false,
         ),
         (
@@ -222,6 +225,19 @@ fn law_8_a_waiting_island_whose_destination_changes_is_refused() {
                 app.world_mut().spawn(ChildOf(destination));
             },
             false,
+            false,
+        ),
+        (
+            "gains a RigidBody and a Collider",
+            |app, destination| {
+                app.world_mut().entity_mut(destination).insert((
+                    RigidBody::Dynamic,
+                    cube(0.1),
+                    at(0.0, 20.0, 0.0),
+                ));
+            },
+            false,
+            true,
         ),
         (
             "despawned",
@@ -229,9 +245,10 @@ fn law_8_a_waiting_island_whose_destination_changes_is_refused() {
                 app.world_mut().entity_mut(destination).despawn();
             },
             true,
+            false,
         ),
     ];
-    for (name, edit, gone) in edits {
+    for (name, edit, gone, user_body) in edits {
         for before_edit in 1..=WAIT {
             let mut app = compounds_support::app(WAIT, false);
             let (root, children) = building(&mut app);
@@ -249,7 +266,17 @@ fn law_8_a_waiting_island_whose_destination_changes_is_refused() {
                 DetachError::DestinationNotEmpty
             };
             assert_one_failure(&app, destination, root, error, &what);
-            if !gone {
+            if user_body {
+                // The user's own cube, created by the ordinary path, not an island.
+                let id = support::body_of(&mut app, destination).expect("the user's body");
+                let hit = compounds_support::ray(&mut app, [0.0, 30.0, 0.0], Vec3::NEG_Y * 20.0)
+                    .expect("the user's cube");
+                assert_eq!((hit.body, hit.collider), (id, Some(destination)), "{what}");
+                assert!(
+                    app.world().get::<Children>(destination).is_none(),
+                    "{what}: no child moved to the destination"
+                );
+            } else if !gone {
                 assert_eq!(support::body_of(&mut app, destination), None, "{what}");
             }
             for &child in &children[..2] {
@@ -268,7 +295,7 @@ fn law_8_a_waiting_island_whose_destination_changes_is_refused() {
                 support::body_of(&mut app, children[2]).is_some(),
                 "{what}: the next request on the parent stalled"
             );
-            assert_eq!(body_count(&app), 2, "{what}");
+            assert_eq!(body_count(&app), 2 + u32::from(user_body), "{what}");
             support::assert_d5(&mut app);
         }
     }

@@ -304,8 +304,8 @@ fn law_8_a_parent_publishes_at_most_one_geometry_per_tick() {
     assert!(failures(&app).is_empty(), "{:?}", failures(&app));
     assert_eq!(
         rebuilds(&app) - start,
-        2,
-        "the edits ride on the first detach"
+        1,
+        "the edits and both detaches publish once"
     );
     for &child in &children[5..7] {
         assert!(

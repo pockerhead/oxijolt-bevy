@@ -9,7 +9,7 @@ use bevy::ecs::error::Result;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::query::{Has, QueryState, Without};
 use bevy::ecs::world::World;
-use bevy::log::{error, warn};
+use bevy::log::{debug, error, info_span, warn};
 use bevy::math::Vec3;
 use bevy::time::{Fixed, Time};
 use bevy::transform::components::Transform;
@@ -23,7 +23,7 @@ use crate::diagnostics::{
 };
 use crate::engine::{
     BodyRequest, CompoundRevision, CreationError, CreationObject, Engine, NativeObject, OrderKey,
-    RemovalError,
+    PrepareReport, RemovalError,
 };
 use crate::ownership::{BodyHandle, BodySync, CreationFailed, CreationSignature, SpawnOrder};
 use crate::property_sync::{PropertyQuery, ResolvedProperties};
@@ -38,6 +38,28 @@ use crate::systems::prepare_joints::{
     JointCandidates, LiveJoints, apply_joint_outcomes, gather_joints, record_joint_diagnostics,
     sync_live_joints,
 };
+
+/// Writes where this `Prepare`'s detach transactions spent their time, as one debug event of
+/// target `oxijolt_bevy::detach_profile` (durations in nanoseconds), when any ran.
+fn log_detach_profile(report: &PrepareReport) {
+    let profile = &report.detach_profile;
+    if profile.batches == 0 {
+        return;
+    }
+    let nanos =
+        |duration: std::time::Duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    debug!(
+        target: "oxijolt_bevy::detach_profile",
+        batches = profile.batches,
+        outputs = profile.outputs,
+        created = profile.created,
+        create_ns = nanos(profile.create),
+        set_shape_ns = nanos(profile.set_shape),
+        remainder_ns = nanos(profile.remainder),
+        optimize_ns = nanos(profile.optimize),
+        "detach batches"
+    );
+}
 
 /// Entities with `RigidBody` and `Collider` and no native body yet; a missing creation input is
 /// reported.
@@ -85,6 +107,7 @@ pub(crate) fn prepare(
     (breakables, stale_breakables, solver_joints, stale_solver): JointOptionQueries<'_>,
     compound_queries: CompoundQueries<'_>,
 ) -> Result {
+    let _span = info_span!("oxijolt_bevy_prepare").entered();
     let paused = world.resource::<PhysicsPaused>().0;
     let dt = world
         .get_resource::<Time<Fixed>>()
@@ -180,6 +203,7 @@ pub(crate) fn prepare(
         }
         report
     };
+    log_detach_profile(&report);
 
     for &(owner, id) in &report.created_bodies {
         let Some((entity, signature)) = owners.get(&owner) else {

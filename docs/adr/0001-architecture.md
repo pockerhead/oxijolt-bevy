@@ -93,7 +93,8 @@ detection at `Error`, and a conflict with a Bevy system whose order cannot chang
 1. `Prepare`: (a) compute the removal closure (D4) and remove natively, couplings, then other constraints,
    then bodies; (b) create bodies (a compound root at its first eligible build, D6); (c) apply the compound
    shape commits, then the detach transactions, each in the parents' `(OrderKey, SpawnSeq)` order (D6; amended
-   in M10: before joints, so a joint naming a detached body is created in the same `Prepare`); (d) create
+   in M10: before joints, so a joint naming a detached body is created in the same `Prepare`; a detach
+   transaction carries a parent's whole batch and publishes once per parent); (d) create
    non-coupling joints, then couplings (gear and rack and pinion, the kinds that reference constraints; a
    pulley references none and is in the non-coupling tier, M8); (e) call `optimize_broad_phase` once if
    statics changed (oxijolt `world.rs` line 646 [src][oj-world]). This is the only place native objects are
@@ -362,10 +363,56 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
   is committed and one `DetachFailed` is reported. The first version of this decision committed the parent
   rebuild before creating the bodies; law 8 makes that order red. Joints naming the new body are created by
   the ordinary joint pass right after, in the same `Prepare`; their failures are ordinary
-  `JointCreationFailed`. At most one detach per parent per `Prepare` (one geometry publication per parent per
-  tick); later commands for that parent wait, and different parents are independent. Pose: the parent's
+  `JointCreationFailed`. Different parents are independent. Pose: the parent's
   native pose times the child's local pose, in `Real` (never `GlobalTransform`). The new body's properties
   come from the target entity's own components, defaults otherwise; its velocities are zero.
+- **Detach batches (amended; replaces "at most one detach per parent per `Prepare`").** Every
+  valid request queued on a parent when its build is requested forms one frozen batch, each paired with its
+  target's `(OrderKey, SpawnSeq)` read at that moment and sorted by it. That one key orders everything: the
+  EmptyParent choice, the single-command fallback, native creation, capacity, outcomes, ECS application and
+  the key the new body is recorded with (a destination `StableId` changed later does not change it). A
+  request accepted while a batch build is in flight waits for the next batch; a member change, an incarnation
+  change or the refusal of a request of the frozen batch replaces the build. One geometry publication per
+  parent per tick still holds: a batch with at least one commit publishes once and counts one
+  `compound_rebuilds`.
+  - *Extent certificate.* A subset of a valid compound can fail `Shape::new_compound`, because Jolt moves the
+    centre of mass to the subset's own before the extent check. The pure build therefore certifies a parent
+    when the bounding spheres of all its children (radius: the primitive's half-diagonal times the largest
+    absolute scale) together with the parent origin span at most `0.999 * MAX_SHAPE_EXTENT` on every axis,
+    and the compound of all children builds. Then every non-empty subset builds: the compound bounds are
+    inside the union of the children's spheres, shifted by the subset's centre of mass, which is the
+    mass-weighted mean of the centres of its children with a positive computed mass, or the parent origin
+    when all of them have an `f32` mass of zero (a thin enough primitive; Jolt divides only by a positive
+    total). Both lie inside the certified box, and every other compound check holds for the whole and for
+    any subset; the margin absorbs `f32` rounding, at most about 1 m of it from subnormal masses. A unit test
+    builds every subset of 50 random near-limit parents, another every subset of parents that mix massless and
+    massive children near the child position limit. An uncertified parent (children, or children and its
+    origin, spread over about 2 km) keeps one command per `Prepare`, which is atomic without a certificate. So does a root whose
+    `Collider` was replaced while it was a leaf body: its leaf is the body's creation shape, which the
+    current `Collider` no longer describes, so its bound is unknown and the certificate does not hold.
+  - *Failure rule.* The pure build refuses an output that does not build, and, for a leafless parent, the
+    command (walking in key order) that would take its last children (`EmptyParent`); these are decided
+    before any native call, so a command refused this way stays refused even if a later creation failure
+    would have left a child. The engine runs the parent prechecks once (missing body or stale base: every
+    output retries; moving or constrained parent: every output fails), then creates the outputs one by one in
+    key order. A failed `create_body` changes nothing and fails only that output (`Native`); once the world is
+    full every later output fails with `Native(TooManyBodies)`, so the commands that fit commit in order. The
+    parent then gets one `set_shape`: the planned remainder when every output was created, a remainder built
+    inline from the same parts when only some were (certified, so it builds), none when none was. No
+    supported path removes a created body: there is no create-then-remove rollback, which would wake
+    neighbours. The breach path (the inline remainder or `set_shape` fails anyway) removes the batch's bodies
+    and reports every output as a failure with an `error!`; only a forged certificate reaches it.
+  - *Cost.* Off-thread: one build per output (a compound per island), the remainder, the certificate O(M)
+    and the whole compound only when the latest geometry is not from the same inputs. Commit `Prepare`: N
+    `create_body` calls, one `set_shape`, an inline remainder only after a failed creation, one
+    `optimize_broad_phase`; requests, outputs and created owners are found through ordered indexes, so the
+    plugin's own lookups are O(N log N). ECS: one member index per parent, per-target hierarchy edits (Bevy's
+    `Children` removal is linear, so N leaf detaches move O(N·M) elements inside Bevy). Measured in
+    [docs/bench/detach-batch.md](../bench/detach-batch.md).
+  - *Instrumentation.* `Prepare` runs inside the tracing span `oxijolt_bevy_prepare`, every compound build
+    inside `oxijolt_bevy_compound_build`, and a `Prepare` that ran detach transactions writes one debug event
+    of target `oxijolt_bevy::detach_profile` (batches, outputs, created, and the nanoseconds of the
+    creations, the parents' `set_shape`, the inline remainders and the broad-phase optimization).
 - **Static parents only until pockerhead/oxijolt#12 (amended in M10).** The velocity policy of the first
   version (the parent's `v + ω × r`) and a moving parent's mass bookkeeping need the body's and the shape's
   centre of mass, which oxijolt does not expose on the pinned revision. Detach from a dynamic or kinematic
@@ -879,7 +926,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
 | 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients) | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
-| 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing | remove the revision guard; commit the parent rebuild before body creation succeeds |
+| 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing; a detach batch publishes once, one outcome per command, no rollback | remove the revision guard; commit the parent rebuild before body creation succeeds |
 | 9 | Interpolation, `tests/law_interpolation.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses | remove the restore; skip the history shift on unchanged ticks |
 | 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; non-fixed kinds rejected; rows at substeps 1 and 2; evaluated set from the pre-step snapshot (bodies woken by a collision inside the step skipped, stale and fresh cases evaluated the next step; plugin wakes before the step evaluated at once); standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
 | 11 | Settle, `tests/law_settle.rs` | box stack, pyramid, fixed-joint tower, compound on a plane; whole-trajectory finite and peak bounds; final sleep by a stated tick; resting depth vs analytic half-extent; baselines named by cargo profile | disable sleeping in the implementation |

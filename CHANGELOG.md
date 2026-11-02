@@ -86,8 +86,23 @@ All notable changes to this crate are documented here. The format follows
   collider entity a body and sub-shape id lead to.
 - `JoltDiagnostics::compound_rebuilds()`, `stale_compound_builds()` and `late_compound_builds()`.
 - Example `compounds`.
+- Tracing spans `oxijolt_bevy_prepare` (the whole `Prepare`) and `oxijolt_bevy_compound_build` (each compound
+  geometry build, on any thread), and one debug event of target `oxijolt_bevy::detach_profile` per `Prepare`
+  that ran detach transactions (batches, outputs, created, and the nanoseconds of the creations, the parents'
+  `set_shape`, the inline remainders and the broad-phase optimization).
 
 ### Changed
+
+- Detach batching: every valid `DetachCollider` and `DetachIsland` queued on one parent when its build is
+  requested commits in the same `Prepare` with one parent rebuild, and `JoltDiagnostics::compound_rebuilds()`
+  counts that rebuild once. The new bodies are created in the `(StableId, spawn)` order of the targets (was
+  command-apply order across ticks). Each command still ends in exactly one commit or `DetachFailed`: a failed
+  command changes nothing and the others commit; when the world is full the ones that fit commit in order and
+  the rest fail with `DetachError::Native(TooManyBodies)`. A command queued while its parent's batch is being
+  built waits for the next batch. A parent whose children, together with its origin, span more than about 2 km
+  (`oxijolt::limits::MAX_SHAPE_EXTENT`) keeps one detach per `Prepare`, and so does a root whose `Collider`
+  was replaced while it was a leaf body (its creation shape's extent is not known). The cost of a 1000-child
+  batch is measured in `docs/bench/detach-batch.md` (`benches/detach_batch.rs`).
 
 - Body properties are live. The architecture decision had planned an `UnsupportedLiveChange` message for live
   changes until oxijolt shipped the setters; oxijolt 1.5 ships them, so that message does not exist.
@@ -101,6 +116,9 @@ All notable changes to this crate are documented here. The format follows
 
 ### Fixed
 
+- A `DetachCollider` or `DetachIsland` queued again right after its refusal by the build (`EmptyParent`, or a
+  geometry that cannot be built), before the next `Prepare`, waited until the parent's geometry changed. It
+  now gets its own outcome.
 - Collision messages after an incomplete step. When the contact constraint buffer is full, Jolt can report a
   contact Removed that it still holds; the active-pair set lost such contacts until they ended, and their
   later Removed was logged as an unexpected contact record. The world now records Persisted contacts from the

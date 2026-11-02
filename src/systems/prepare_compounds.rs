@@ -5,13 +5,18 @@
 //! 1. roots that lost their body get a new incarnation; the roots marked dirty (hooks, observers,
 //!    changed members) are rescanned, except held roots (a body and a `ChildOf`), which keep
 //!    their members, request no build and get no shape commit;
-//! 2. queued detach commands are validated against the fresh membership, and the active detach of
-//!    every root is checked again (target, members, scale, parent motion, destination);
+//! 2. queued detach commands are validated against the fresh membership, and every detach queued
+//!    on a root is checked again (target, members, scale, parent motion, destination); each
+//!    invalid one is refused by target, the others stay;
 //! 3. every rescanned root whose wanted geometry changed requests one build on
-//!    `AsyncComputeTaskPool`, eligible at `PhysicsStep + latency`;
+//!    `AsyncComputeTaskPool`, eligible at `PhysicsStep + latency`. A root with a body and queued
+//!    detaches requests one batch build for all of them, keyed by each target's `(key, spawn)`
+//!    read now; a detach accepted while that build is in flight waits for the next batch, unless
+//!    the members change or a request of the batch is refused, which replaces the build;
 //! 4. builds at their eligibility tick are applied in root `(key, spawn)` order if their
 //!    `(incarnation, revision)` is still the wanted one; an unfinished task is replaced by the
-//!    same pure build run inline, so the outcome never depends on thread timing;
+//!    same pure build run inline, so the outcome never depends on thread timing. A detach batch
+//!    build refuses the commands it could not build and queues one transaction per parent;
 //! 5. roots whose body lacks the newest geometry queue a shape commit, roots without a body a
 //!    creation request; the waiting detaches of a root without a body that cannot get one (its
 //!    creation refused, or its geometry not built) are refused.
@@ -32,10 +37,10 @@ use bevy::transform::components::Transform;
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
 use crate::compound_sync::{
     Build, BuildInputs, Built, CompoundMember, CompoundRoot, DirtyCompounds, LeafInput,
-    MemberInput, Snapshot, Wanted, build, is_held,
+    MemberInput, Snapshot, UNKNOWN_DESC, Wanted, build, is_held,
 };
 use crate::compounds::{
-    CompoundError, CompoundRebuildFailed, DetachError, DetachFailed, DetachQueue,
+    CompoundError, CompoundRebuildFailed, DetachError, DetachFailed, DetachQueue, DetachRequest,
 };
 use crate::diagnostics::{BodyCreationError, JoltDiagnostics};
 use crate::engine::{
@@ -46,8 +51,8 @@ use crate::property_sync::PropertyQuery;
 use crate::resource::JoltWorld;
 use crate::systems::prepare::{Attempt, attempt, creation_signature};
 use crate::systems::prepare_detach::{
-    AdmittedDetach, PendingDetach, apply_detach, detach_error, motion_of, public_blockers,
-    queue_detach, revalidate, validate_detaches,
+    AdmittedBatch, PendingDetach, apply_batch, detach_error, public_blockers, queue_batch,
+    revalidate, validate_detaches,
 };
 
 /// Child colliders of a body whose compound inputs changed since the last `Prepare`.
@@ -278,6 +283,11 @@ fn refresh(world: &mut World, root: Entity) {
                     let engine = world.resource::<JoltWorld>().engine();
                     match (engine.shape_of(id), current_leaf()) {
                         (Some(shape), Some(leaf)) => Some(LeafInput {
+                            desc: if Arc::ptr_eq(shape, &leaf.shape) {
+                                leaf.desc
+                            } else {
+                                UNKNOWN_DESC
+                            },
                             shape: Arc::clone(shape),
                             ..leaf
                         }),
@@ -332,38 +342,62 @@ fn refresh(world: &mut World, root: Entity) {
     }
 }
 
-/// Refuses the active detach of `root` while it can no longer run, so the next one becomes
-/// active. Returns whether any was refused (the root then needs a new request).
+/// Refuses every detach queued on `root` that can no longer run, by target; the others stay.
+/// Returns whether any was refused (the root then needs a new request).
 fn refuse_invalid(world: &mut World, root: Entity, batch: &mut CompoundBatch) -> bool {
-    let mut refused = false;
-    loop {
-        let Some(state) = world.get::<CompoundRoot>(root) else {
-            return refused;
-        };
-        let Some(front) = state.detaches.front().cloned() else {
-            return refused;
-        };
-        let Some(error) = revalidate(world, root, &front, &state.snapshot.members) else {
-            return refused;
-        };
-        batch.detach_failed.push(DetachFailed {
-            target: front.target(),
-            parent: Some(root),
-            error,
-        });
-        if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
-            state.detaches.pop_front();
-        }
-        refused = true;
+    let Some(state) = world.get::<CompoundRoot>(root) else {
+        return false;
+    };
+    if state.detaches.is_empty() {
+        return false;
     }
+    let members: BTreeMap<Entity, &MemberInput> = state
+        .snapshot
+        .members
+        .iter()
+        .map(|member| (member.entity, member))
+        .collect();
+    let refused: Vec<DetachFailed> = state
+        .detaches
+        .iter()
+        .filter_map(|request| {
+            revalidate(world, root, request, &members).map(|error| DetachFailed {
+                target: request.target(),
+                parent: Some(root),
+                error,
+            })
+        })
+        .collect();
+    if refused.is_empty() {
+        return false;
+    }
+    let targets: BTreeSet<Entity> = refused.iter().map(|failed| failed.target).collect();
+    if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
+        state.detaches.retain(|r| !targets.contains(&r.target()));
+    }
+    batch.detach_failed.extend(refused);
+    true
 }
 
-/// Requests one build for `root` when its wanted geometry (its members and its active detach)
-/// differs from the last request and from the geometry it has. A held root requests nothing,
-/// drops its waiting builds and reports [`CompoundError::NotRoot`] once per hold.
+/// Requests one build for `root` when its wanted geometry (its members and its detach batch)
+/// differs from the last request and from the geometry it has. An unresolved batch build whose
+/// members are unchanged and whose requests are all still queued is kept: newcomers wait for the
+/// next batch. A held root requests nothing, drops its waiting builds and reports
+/// [`CompoundError::NotRoot`] once per hold.
 fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut CompoundBatch) {
     let has_handle = world.get::<BodyHandle>(root).is_some();
     let held = is_held(world, root);
+    // The batch, each request keyed by its target's `(key, spawn)` read now.
+    let mut detaches: Vec<(DetachRequest, (OrderKey, SpawnSeq))> =
+        match world.get::<CompoundRoot>(root) {
+            Some(state) if state.has_body && has_handle => state
+                .detaches
+                .iter()
+                .map(|request| (request.clone(), order_of(world, request.target())))
+                .collect(),
+            _ => Vec::new(),
+        };
+    detaches.sort_by_key(|(_, key)| *key);
     let Some(mut state) = world.get_mut::<CompoundRoot>(root) else {
         return;
     };
@@ -382,12 +416,7 @@ fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut
     if held_reported {
         state.reported = None;
     }
-    let detach = if state.has_body && has_handle {
-        state.detaches.front().cloned()
-    } else {
-        None
-    };
-    if detach.is_none() {
+    if detaches.is_empty() {
         if state
             .latest
             .as_ref()
@@ -409,19 +438,39 @@ fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut
             return;
         }
     }
-    if state
-        .wanted
-        .as_ref()
-        .is_some_and(|wanted| wanted.detach == detach && wanted.snapshot.same(&state.snapshot))
+    let requests: Vec<DetachRequest> = detaches.iter().map(|(r, _)| r.clone()).collect();
+    if let Some(wanted) = &state.wanted
+        && wanted.snapshot.same(&state.snapshot)
     {
-        return;
+        let unchanged = wanted.batch == requests;
+        let in_flight = !wanted.resolved && !wanted.batch.is_empty() && {
+            let queued: BTreeMap<Entity, &DetachRequest> =
+                state.detaches.iter().map(|r| (r.target(), r)).collect();
+            wanted
+                .batch
+                .iter()
+                .all(|r| queued.get(&r.target()) == Some(&r))
+        };
+        if unchanged || in_flight {
+            return;
+        }
     }
+    let latest = if detaches.is_empty() {
+        None
+    } else {
+        state
+            .latest
+            .as_ref()
+            .filter(|(snapshot, _)| snapshot.same(&state.snapshot))
+            .map(|(_, revision)| Arc::clone(revision))
+    };
     state.revision += 1;
     let revision = state.revision;
     let inputs = Arc::new(BuildInputs {
         revision,
         snapshot: state.snapshot.clone(),
-        detach: detach.clone(),
+        latest,
+        batch: detaches,
     });
     let task = AsyncComputeTaskPool::try_get().map(|pool| {
         let inputs = Arc::clone(&inputs);
@@ -439,7 +488,7 @@ fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut
     state.wanted = Some(Wanted {
         revision,
         snapshot,
-        detach,
+        batch: requests,
         resolved: false,
     });
 }
@@ -495,7 +544,8 @@ fn admit(
         if let Some(wanted) = state.wanted.as_mut() {
             wanted.resolved = true;
         }
-        match (result, &chosen.inputs.detach) {
+        let batch_requests = &chosen.inputs.batch;
+        match (result, batch_requests.first()) {
             (Ok(Built::Rebuild(revision)), _) => {
                 state.latest = Some((chosen.inputs.snapshot.clone(), revision));
             }
@@ -509,39 +559,55 @@ fn admit(
                     state.reported = Some(key);
                 }
             }
-            (
-                Ok(Built::Detach {
-                    remainder,
-                    output,
-                    local,
-                }),
-                Some(request),
-            ) => admitted.push(AdmittedDetach {
-                root,
-                order,
-                request: request.clone(),
-                snapshot: chosen.inputs.snapshot.clone(),
-                remainder,
-                output,
-                local,
-            }),
-            (Ok(Built::Detach { .. }), None) => {
+            (Ok(Built::Detach(built)), Some(_)) => {
+                let refused: BTreeSet<Entity> =
+                    built.refused.iter().map(|(target, _)| *target).collect();
+                state.detaches.retain(|r| !refused.contains(&r.target()));
+                if !refused.is_empty() {
+                    // The batch is no longer queued: a command queued again before the next
+                    // `Prepare` is a new one and gets its own build.
+                    state.wanted = None;
+                }
+                batch
+                    .detach_failed
+                    .extend(built.refused.iter().map(|(target, error)| DetachFailed {
+                        target: *target,
+                        parent: Some(root),
+                        error: error.clone(),
+                    }));
+                if built.outputs.is_empty() {
+                    retry.push(root);
+                } else {
+                    admitted.push(AdmittedBatch {
+                        root,
+                        order,
+                        requests: batch_requests.iter().map(|(r, _)| r.clone()).collect(),
+                        snapshot: chosen.inputs.snapshot.clone(),
+                        built,
+                    });
+                }
+            }
+            (Ok(Built::Detach(_)), None) => {
                 error!("a rebuild of {root} produced a detach result");
             }
-            (Err(error), Some(request)) => {
-                state.detaches.pop_front();
+            // Only a build that covers one request fails as a whole (an uncertified parent), so
+            // this refuses every request it covers: the first in captured order.
+            (Err(error), Some((request, _))) => {
+                let target = request.target();
+                state.detaches.retain(|r| r.target() != target);
+                state.wanted = None;
                 batch.detach_failed.push(DetachFailed {
-                    target: request.target(),
+                    target,
                     parent: Some(root),
-                    error: detach_error(error, request.target()),
+                    error: detach_error(error, target),
                 });
                 retry.push(root);
             }
         }
     }
     world.resource_mut::<DirtyCompounds>().0.extend(retry);
-    for detach in admitted {
-        queue_detach(world, detach, batch);
+    for admitted in admitted {
+        queue_batch(world, admitted, batch);
     }
 }
 
@@ -736,56 +802,15 @@ pub(crate) fn apply_compound_outcomes(
         }
     }
 
-    for outcome in &report.detaches {
-        let Some(detach) = pending.iter().find(|p| {
-            p.root.to_bits() == outcome.parent && p.request.target().to_bits() == outcome.owner
-        }) else {
+    // One publication per parent: a detach batch counts once.
+    for outcome in &report.detach_batches {
+        if outcome.published.is_some() {
+            rebuilds += 1;
+        }
+        let Some(detach) = pending.iter().find(|p| p.root.to_bits() == outcome.parent) else {
             continue;
         };
-        world.resource_mut::<DirtyCompounds>().0.insert(detach.root);
-        let error = match &outcome.result {
-            Ok(id) => {
-                rebuilds += 1;
-                apply_detach(world, detach, *id);
-                continue;
-            }
-            Err(error) => error,
-        };
-        if outcome.breach {
-            error!(
-                "detach from {}: the parent refused its remainder after the new body was created; \
-                 the new body was removed again",
-                detach.root
-            );
-        }
-        let error = match error {
-            CompoundCommitError::MovingParent(motion) => {
-                DetachError::MovingParent(motion_of(*motion))
-            }
-            CompoundCommitError::UsedByConstraint(list) => {
-                DetachError::UsedByConstraint(public_blockers(list))
-            }
-            CompoundCommitError::EmptyParent => DetachError::EmptyParent,
-            CompoundCommitError::Native(error) => DetachError::Native(*error),
-            // Not a refusal of the request: build it again at the next `Prepare`.
-            CompoundCommitError::MissingBody
-            | CompoundCommitError::Stale { .. }
-            | CompoundCommitError::OwnerTaken => {
-                if let Some(mut state) = world.get_mut::<CompoundRoot>(detach.root) {
-                    state.wanted = None;
-                }
-                continue;
-            }
-        };
-        if let Some(mut state) = world.get_mut::<CompoundRoot>(detach.root) {
-            state.detaches.pop_front();
-            state.wanted = None;
-        }
-        detach_failed.push(DetachFailed {
-            target: detach.request.target(),
-            parent: Some(detach.root),
-            error,
-        });
+        apply_batch(world, detach, outcome, &mut detach_failed);
     }
 
     world.resource_mut::<JoltDiagnostics>().compound_rebuilds += rebuilds;

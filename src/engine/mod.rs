@@ -6,6 +6,7 @@
 
 mod breakables;
 mod closure;
+mod compound_parts;
 mod compounds;
 mod contacts;
 mod joint_solver;
@@ -23,9 +24,10 @@ mod tests;
 mod world;
 
 pub(crate) use breakables::Limits;
+pub(crate) use compound_parts::CompoundPart;
 pub(crate) use compounds::{
-    Blocker, BodyRevision, CompoundCommitError, CompoundRevision, DetachShape, DetachTxn,
-    ShapeCommit,
+    Blocker, BodyRevision, CompoundCommitError, CompoundRevision, DetachBatchOutcome, DetachOutput,
+    DetachShape, DetachTxn, ShapeCommit,
 };
 pub(crate) use contacts::{ContactIssue, EndFact, StartFact, StartImpact};
 pub(crate) use joint_solver::SolverValues;

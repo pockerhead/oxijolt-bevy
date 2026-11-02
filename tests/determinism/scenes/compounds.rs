@@ -1,5 +1,7 @@
 //! `compounds`: a static building, one compound of 40 cube children (some with a `StableId`), under
-//! a stream of balls; a child moves at tick 30, one child detaches at tick 40, three children
+//! a stream of balls; a child moves at tick 30, one child detaches at tick 40; at tick 48 an island
+//! of two and two collider detaches are queued against their key order as one batch, and one of
+//! the colliders has a zero `Mass`, so its creation fails and the others commit; three children
 //! detach as one island at tick 55; a weld to the building refuses a detach at tick 70, is removed
 //! at tick 75, the detach succeeds at tick 80 and a new weld is added at tick 90. Builds have a
 //! latency of 2 steps.
@@ -18,7 +20,7 @@ use bevy::tasks::AsyncComputeTaskPool;
 use oxijolt::{FixedConstraintSettings, RVec3, Real};
 use oxijolt_bevy::{
     Collider, CollisionEventsEnabled, DetachCollider, DetachError, DetachFailed, DetachIsland,
-    FixedJoint, JoltDiagnostics, PhysicsStep, PhysicsSystems, RigidBody, StableId,
+    FixedJoint, JoltDiagnostics, Mass, PhysicsStep, PhysicsSystems, RigidBody, StableId,
 };
 
 use super::{GROUND, spawn_ground};
@@ -31,6 +33,7 @@ pub const LATENCY: u32 = 2;
 
 const BUILDING: u32 = 300;
 const ISLAND: u32 = 310;
+const SECOND_ISLAND: u32 = 311;
 const SIGN: u32 = 320;
 const SECOND_SIGN: u32 = 321;
 const WELD: u32 = 330;
@@ -53,6 +56,12 @@ const MOVE_TICK: u64 = 30;
 const MOVED: u32 = CHILD + 37;
 const DETACH_TICK: u64 = 40;
 const DETACHED: u32 = CHILD + 38;
+/// The batch: an island of two children and two collider detaches, issued in this order; the
+/// last one cannot be created (zero mass).
+const BATCH_TICK: u64 = 48;
+const BATCH_ISLAND: [u32; 2] = [CHILD + 30, CHILD + 31];
+const BATCH_DETACHED: u32 = CHILD + 29;
+const BATCH_FAILED: u32 = CHILD + 28;
 const ISLAND_TICK: u64 = 55;
 const ISLAND_CHILDREN: [u32; 3] = [CHILD + 33, CHILD + 34, CHILD + 32];
 const WELD_TICK: u64 = 60;
@@ -69,8 +78,9 @@ const fn committed(tick: u64) -> u64 {
     tick + LATENCY as u64
 }
 
-/// Builds that are applied in a run: the building's creation, the move, and three detaches.
-const BUILDS: u64 = 5;
+/// Builds that are applied in a run: the building's creation, the move, and four detaches (the
+/// batch is one build).
+const BUILDS: u64 = 6;
 
 pub fn install(app: &mut App, request: &Request) {
     let world = app.world_mut();
@@ -99,9 +109,13 @@ pub fn install(app: &mut App, request: &Request) {
             if index.is_multiple_of(3) {
                 child.insert(StableId(1000 + u64::from(CHILDREN - index)));
             }
+            if CHILD + index == BATCH_FAILED {
+                child.insert(Mass(0.0));
+            }
         }
     }
     world.spawn(Label(ISLAND));
+    world.spawn(Label(SECOND_ISLAND));
     app.add_systems(FixedUpdate, script).add_systems(
         FixedPostUpdate,
         probe.after(PhysicsSystems::Events).in_set(ScenePost),
@@ -208,6 +222,24 @@ fn script(
                     motion: RigidBody::Dynamic,
                 });
         }
+        BATCH_TICK => {
+            let children = BATCH_ISLAND
+                .map(|label| entity_of(&labelled, label))
+                .to_vec();
+            commands
+                .entity(entity_of(&labelled, SECOND_ISLAND))
+                .queue(DetachIsland {
+                    children,
+                    motion: RigidBody::Dynamic,
+                });
+            for label in [BATCH_DETACHED, BATCH_FAILED] {
+                commands
+                    .entity(entity_of(&labelled, label))
+                    .queue(DetachCollider {
+                        motion: RigidBody::Dynamic,
+                    });
+            }
+        }
         ISLAND_TICK => {
             let children = ISLAND_CHILDREN
                 .map(|label| entity_of(&labelled, label))
@@ -241,7 +273,8 @@ fn script(
     }
 }
 
-/// Records refusals as probes `(step, 0, "detach_failed", [blockers])` and, at the last tick, the
+/// Records refusals as probes `(step, 0, "detach_failed", [blockers])` (`u64::MAX - 1` for a
+/// refused body creation, `u64::MAX` for other refusals) and, at the last tick, the
 /// compound diagnostics as `(step, 0, "compound_diag", [rebuilds, stale, late])`.
 fn probe(
     mut failed: MessageReader<DetachFailed>,
@@ -253,6 +286,7 @@ fn probe(
     for refusal in failed.read() {
         let blockers = match &refusal.error {
             DetachError::UsedByConstraint(list) => list.len() as u64,
+            DetachError::Native(_) => u64::MAX - 1,
             _ => u64::MAX,
         };
         recording.probe(step, 0, "detach_failed", vec![blockers]);
@@ -282,6 +316,10 @@ pub fn expected(step: u64) -> Vec<u32> {
     }
     if step >= committed(DETACH_TICK) {
         labels.push(DETACHED);
+    }
+    if step >= committed(BATCH_TICK) {
+        labels.push(SECOND_ISLAND);
+        labels.push(BATCH_DETACHED);
     }
     if step >= committed(ISLAND_TICK) {
         labels.push(ISLAND);
@@ -314,9 +352,10 @@ pub fn expected_joints(step: u64) -> Vec<u32> {
     labels
 }
 
-/// Witnesses over one substeps group: exactly one refusal, at the welded detach, naming one
-/// blocker; five builds applied, every one of them inline in the parked rows and none stale; four
-/// publications (the move and three detaches); and a `CollisionStart` naming a building child.
+/// Witnesses over one substeps group: exactly two refusals, the failed creation of the batch
+/// and the welded detach naming one blocker; six builds applied, every one of
+/// them inline in the parked rows and none stale; five publications (the move, two detaches, the
+/// batch and the island); and a `CollisionStart` naming a building child.
 pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
     for (request, report) in rows {
         let name = request.encode();
@@ -327,7 +366,12 @@ pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
             .filter(|p| p.kind == "detach_failed")
             .map(|p| (p.step, p.bits.clone()))
             .collect();
-        if refusals != [(REFUSED_TICK, vec![1])] {
+        if refusals
+            != [
+                (committed(BATCH_TICK), vec![u64::MAX - 1]),
+                (REFUSED_TICK, vec![1]),
+            ]
+        {
             return Err(format!("{name}: refusals {refusals:?}"));
         }
         let diag = report

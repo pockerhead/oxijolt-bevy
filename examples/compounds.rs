@@ -130,6 +130,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let top = blocks[(FLOORS - 1) * COLUMNS];
     let island: Vec<Entity> = blocks[(FLOORS - 2) * COLUMNS + 1..(FLOORS - 1) * COLUMNS].to_vec();
     let piece = app.world_mut().spawn_empty().id();
+    let before = app
+        .world()
+        .resource::<JoltDiagnostics>()
+        .compound_rebuilds();
     let mut commands = app.world_mut().commands();
     commands.entity(top).queue(DetachCollider {
         motion: RigidBody::Dynamic,
@@ -149,8 +153,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("an island block is not a child of the new piece".into());
         }
     }
+    // Both commands ran as one batch: the building published its remainder once.
+    let published = app
+        .world()
+        .resource::<JoltDiagnostics>()
+        .compound_rebuilds()
+        - before;
+    if published != 1 {
+        return Err(format!("expected one publication for both detaches, got {published}").into());
+    }
     println!(
-        "detached block {top} and a piece {piece} of {} blocks",
+        "detached block {top} and a piece {piece} of {} blocks in one batch",
         island.len()
     );
 
@@ -246,8 +259,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .resource::<JoltDiagnostics>()
         .compound_rebuilds();
     println!("{rebuilds} geometry publications in total");
-    if rebuilds != 3 {
-        return Err(format!("expected 3 publications, got {rebuilds}").into());
+    if rebuilds != 2 {
+        return Err(format!("expected 2 publications, got {rebuilds}").into());
     }
     Ok(())
 }

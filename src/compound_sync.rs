@@ -9,7 +9,7 @@
 //! members, is neither rescanned nor rebuilt, and refuses detaches with
 //! [`DetachError::ParentNotRoot`], until it loses `ChildOf` again.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use bevy::ecs::component::Component;
@@ -21,15 +21,17 @@ use bevy::ecs::query::With;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Query, ResMut};
 use bevy::ecs::world::{DeferredWorld, World};
-use bevy::math::{Quat, Vec3};
+use bevy::log::info_span;
+use bevy::math::Vec3;
 use bevy::tasks::Task;
 use bevy::transform::components::Transform;
-use oxijolt::{CompoundChild, Shape, ShapeError};
+use oxijolt::Shape;
+use oxijolt::limits::MAX_SHAPE_EXTENT;
 
 use crate::components::RigidBody;
 use crate::compounds::{CompoundError, DetachError, DetachFailed, DetachQueue, DetachRequest};
 use crate::convert::{quat_to_jolt, vec3_to_jolt};
-use crate::engine::{CompoundRevision, DetachShape, OrderKey, SpawnSeq};
+use crate::engine::{CompoundPart, CompoundRevision, DetachShape, OrderKey, SpawnSeq};
 use crate::ownership::BodyHandle;
 
 /// Marks a collider as a member of the compound of `parent`. Written only by `Prepare`.
@@ -154,11 +156,17 @@ impl MemberInput {
 pub(crate) struct LeafInput {
     /// The root entity, which hits on the leaf name.
     pub(crate) entity: Entity,
-    /// The bits of the root collider's primitive.
+    /// The bits of the root collider's primitive, or [`UNKNOWN_DESC`] when `shape` is not the
+    /// root's current collider.
     pub(crate) desc: [u32; 4],
     /// The shape.
     pub(crate) shape: Arc<Shape>,
 }
+
+/// The leaf bits of a body whose creation shape its current `Collider` no longer describes (it
+/// was replaced while the body was a leaf): the shape's bounds are unknown, so the extent
+/// certificate does not hold for that root.
+pub(crate) const UNKNOWN_DESC: [u32; 4] = [u32::MAX; 4];
 
 /// Everything a compound geometry is built from.
 #[derive(Clone, Debug, Default)]
@@ -191,7 +199,7 @@ impl Snapshot {
     }
 
     /// This snapshot without the members in `removed`.
-    pub(crate) fn without(&self, removed: &[Entity]) -> Self {
+    pub(crate) fn without(&self, removed: &BTreeSet<Entity>) -> Self {
         Self {
             leaf: self.leaf.clone(),
             members: self
@@ -204,7 +212,7 @@ impl Snapshot {
     }
 
     /// Only the members in `kept`, without the leaf.
-    pub(crate) fn only(&self, kept: &[Entity]) -> Self {
+    pub(crate) fn only(&self, kept: &BTreeSet<Entity>) -> Self {
         Self {
             leaf: None,
             members: self
@@ -217,15 +225,19 @@ impl Snapshot {
     }
 }
 
-/// The inputs of one build: a full rebuild, or a detach (the remainder and the new body's shape).
+/// The inputs of one build: a full rebuild, or a detach batch.
 #[derive(Debug)]
 pub(crate) struct BuildInputs {
     /// The revision the parent's geometry gets.
     pub(crate) revision: u64,
     /// The parent's members when the build was requested.
     pub(crate) snapshot: Snapshot,
-    /// The detach the build is for.
-    pub(crate) detach: Option<DetachRequest>,
+    /// The parent's latest geometry, only when it was built from a snapshot `same` as `snapshot`:
+    /// the certificate then needs no build of the whole parent.
+    pub(crate) latest: Option<Arc<CompoundRevision>>,
+    /// The detach batch, each request with its target's `(key, spawn)` read when the batch was
+    /// formed, sorted by that key; empty for a rebuild.
+    pub(crate) batch: Vec<(DetachRequest, (OrderKey, SpawnSeq))>,
 }
 
 /// The result of a build.
@@ -233,13 +245,41 @@ pub(crate) struct BuildInputs {
 pub(crate) enum Built {
     /// The parent's new geometry.
     Rebuild(Arc<CompoundRevision>),
-    /// A detach: the parent's remainder, the new body's shape, and the new body's pose in the
-    /// parent frame (identity for an island).
-    Detach {
-        remainder: Arc<CompoundRevision>,
-        output: DetachShape,
-        local: (oxijolt::Vec3, oxijolt::Quat),
-    },
+    /// A detach batch.
+    Detach(BuiltBatch),
+}
+
+/// A built detach batch: the parent's parts, its planned remainder and one output per accepted
+/// command.
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltBatch {
+    /// The parent's current children in build order (the leaf first, then the members): outputs
+    /// and the engine's inline remainder name them by index.
+    pub(crate) parts: Arc<[CompoundPart]>,
+    /// The parent without the children of every output; `None` when no output was accepted.
+    pub(crate) planned: Option<Arc<CompoundRevision>>,
+    /// Whether the parent is extent certified (every subset of `parts` builds).
+    pub(crate) certified: bool,
+    /// The accepted commands, in captured order. With `refused`, they are the requests this build
+    /// decides: every request of the batch when certified, the first one otherwise.
+    pub(crate) outputs: Vec<BuiltOutput>,
+    /// The covered commands refused by the build, each with its error.
+    pub(crate) refused: Vec<(Entity, DetachError)>,
+}
+
+/// One new body of a built detach batch.
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltOutput {
+    /// The command's target.
+    pub(crate) target: Entity,
+    /// The target's `(key, spawn)` captured when the batch was formed.
+    pub(crate) order: (OrderKey, SpawnSeq),
+    /// The parent's children it takes, ascending indices into the batch's parts.
+    pub(crate) parts: Vec<usize>,
+    /// The new body's shape.
+    pub(crate) shape: DetachShape,
+    /// The new body's pose in the parent frame (identity for an island).
+    pub(crate) local: (oxijolt::Vec3, oxijolt::Quat),
 }
 
 /// The revision a [`DetachIsland`](crate::DetachIsland) destination's first geometry gets.
@@ -248,53 +288,210 @@ pub(crate) const ISLAND_REVISION: u64 = 1;
 /// Builds the geometry `inputs` describe. Pure: the same inputs give the same shapes, on any
 /// thread.
 pub(crate) fn build(inputs: &BuildInputs) -> Result<Built, CompoundError> {
-    match &inputs.detach {
-        None => compound(&inputs.snapshot, inputs.revision).map(Built::Rebuild),
-        Some(request) => {
-            let removed = request.children();
-            let remainder = compound(&inputs.snapshot.without(&removed), inputs.revision)?;
-            let (output, local) = match request {
-                DetachRequest::Collider { child, .. } => {
-                    let member = inputs
-                        .snapshot
-                        .members
-                        .iter()
-                        .find(|m| m.entity == *child)
-                        .ok_or(CompoundError::EmptyParent)?;
-                    let pose = member.pose.ok_or(CompoundError::MissingTransform(*child))?;
-                    (
-                        DetachShape::Leaf(Arc::clone(&member.shape)),
-                        (vec3_to_jolt(pose.translation), quat_to_jolt(pose.rotation)),
-                    )
-                }
-                DetachRequest::Island { .. } => {
-                    let island = compound(&inputs.snapshot.only(&removed), ISLAND_REVISION)?;
-                    (
-                        DetachShape::Island(island),
-                        (oxijolt::Vec3::ZERO, oxijolt::Quat::IDENTITY),
-                    )
-                }
-            };
-            Ok(Built::Detach {
-                remainder,
-                output,
-                local,
-            })
-        }
+    let _span = info_span!("oxijolt_bevy_compound_build").entered();
+    if inputs.batch.is_empty() {
+        compound(&inputs.snapshot, inputs.revision).map(Built::Rebuild)
+    } else {
+        build_batch(inputs).map(Built::Detach)
     }
 }
 
-/// The compound of `snapshot` with revision `revision`: the leaf first at identity, then the
-/// members, each scaled when its scale is not exactly one. `user_data` is the slot index.
-fn compound(snapshot: &Snapshot, revision: u64) -> Result<Arc<CompoundRevision>, CompoundError> {
-    if snapshot.is_empty() {
-        return Err(CompoundError::EmptyParent);
+/// Builds a detach batch.
+///
+/// Extent certificate: a parent whose children's bounding spheres and the parent origin span at
+/// most `0.999 * MAX_SHAPE_EXTENT` on every axis, and whose compound of all children builds, builds
+/// every non-empty subset of its children. Jolt's compound bounds are the union of the children's
+/// transformed bounds (each inside its child's bounding sphere: a rotated box of half-diagonal `h`
+/// spans at most `h` per axis, a scale multiplies `h` by at most its largest component), shifted
+/// by the subset's centre of mass. That centre is the mass-weighted mean of the centres of the
+/// children with a positive computed mass, inside the union box, or the parent origin when every
+/// computed mass of the subset is zero (Jolt divides only by a positive total,
+/// `StaticCompoundShape.cpp` and `MutableCompoundShape.cpp`; a thin enough primitive has an `f32`
+/// mass of zero). Either way it lies in the certified box, so every coordinate stays within the
+/// certified span. The other compound checks (child pose, sub-shape id width, child count) hold
+/// for the whole compound and hold for any subset. The margin absorbs the `f32` rounding of the
+/// centre of mass; with masses in the subnormal range that rounding is at most about 1 m: each
+/// child adds at most two roundings of `2^-150` to the weighted sum and at least `2^-149` to the
+/// total mass.
+///
+/// A certified parent covers every request; an uncertified one only the first in captured order
+/// (the others wait). An output that cannot be built is refused alone. Then, for a parent without
+/// a collider of its own, walking in captured order, the command that would take all the
+/// remaining children is refused with [`DetachError::EmptyParent`] and keeps them, so at most one
+/// command (the last that would empty the parent) is refused this way. A failure of the parent's
+/// parts or of the planned remainder fails the whole build.
+fn build_batch(inputs: &BuildInputs) -> Result<BuiltBatch, CompoundError> {
+    let snapshot = &inputs.snapshot;
+    let parts = parts_of(snapshot)?;
+    let first = usize::from(snapshot.leaf.is_some());
+    let index: BTreeMap<Entity, usize> = snapshot
+        .members
+        .iter()
+        .enumerate()
+        .map(|(slot, member)| (member.entity, first + slot))
+        .collect();
+    // Captured order, whatever the order given.
+    let mut batch: Vec<&(DetachRequest, (OrderKey, SpawnSeq))> = inputs.batch.iter().collect();
+    batch.sort_by_key(|(_, key)| *key);
+    let certified = batch.len() > 1 && certified(snapshot, &parts, inputs.latest.as_ref());
+    let covered = if certified { &batch[..] } else { &batch[..1] };
+    let mut outputs = Vec::new();
+    let mut refused = Vec::new();
+    for (request, order) in covered.iter().copied() {
+        match output(request, *order, &parts, &index) {
+            Ok(output) => outputs.push(output),
+            Err(error) => refused.push((request.target(), error)),
+        }
     }
-    let mut shapes: Vec<(Arc<Shape>, Vec3, Quat)> = Vec::new();
-    let mut slots = Vec::new();
+    if snapshot.leaf.is_none() {
+        let mut remaining = snapshot.members.len();
+        outputs.retain(|output| {
+            if output.parts.len() >= remaining {
+                refused.push((output.target, DetachError::EmptyParent));
+                false
+            } else {
+                remaining -= output.parts.len();
+                true
+            }
+        });
+    }
+    let planned = if outputs.is_empty() {
+        None
+    } else {
+        let taken: BTreeSet<usize> = outputs
+            .iter()
+            .flat_map(|output| output.parts.iter().copied())
+            .collect();
+        let kept = parts
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| !taken.contains(slot))
+            .map(|(_, part)| part);
+        Some(CompoundRevision::from_parts(kept, inputs.revision).map_err(CompoundError::Compound)?)
+    };
+    Ok(BuiltBatch {
+        parts: Arc::from(parts),
+        planned,
+        certified,
+        outputs,
+        refused,
+    })
+}
+
+/// The output of one request, or its refusal.
+fn output(
+    request: &DetachRequest,
+    order: (OrderKey, SpawnSeq),
+    parts: &[CompoundPart],
+    index: &BTreeMap<Entity, usize>,
+) -> Result<BuiltOutput, DetachError> {
+    let target = request.target();
+    let mut taken = Vec::new();
+    for child in request.children() {
+        taken.push(
+            *index
+                .get(&child)
+                .ok_or(DetachError::NotCompoundChild(child))?,
+        );
+    }
+    taken.sort_unstable();
+    let (shape, local) = match request {
+        DetachRequest::Collider { .. } => {
+            let part = &parts[taken[0]];
+            (
+                DetachShape::Leaf(Arc::clone(&part.shape)),
+                (part.position, part.rotation),
+            )
+        }
+        DetachRequest::Island { .. } => {
+            let island = CompoundRevision::from_parts(
+                taken.iter().map(|&slot| &parts[slot]),
+                ISLAND_REVISION,
+            )
+            .map_err(|error| DetachError::Child {
+                child: target,
+                error,
+            })?;
+            (
+                DetachShape::Island(island),
+                (oxijolt::Vec3::ZERO, oxijolt::Quat::IDENTITY),
+            )
+        }
+    };
+    Ok(BuiltOutput {
+        target,
+        order,
+        parts: taken,
+        shape,
+        local,
+    })
+}
+
+/// Whether the parent of `snapshot` is extent certified (see [`build_batch`]). `latest` is its
+/// geometry built from the same inputs, when there is one.
+fn certified(
+    snapshot: &Snapshot,
+    parts: &[CompoundPart],
+    latest: Option<&Arc<CompoundRevision>>,
+) -> bool {
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    let mut extend = |center: [f64; 3], radius: f64| {
+        for axis in 0..3 {
+            low[axis] = low[axis].min(center[axis] - radius);
+            high[axis] = high[axis].max(center[axis] + radius);
+        }
+    };
+    // The centre of mass of a subset whose computed masses are all zero.
+    extend([0.0; 3], 0.0);
     if let Some(leaf) = &snapshot.leaf {
-        shapes.push((Arc::clone(&leaf.shape), Vec3::ZERO, Quat::IDENTITY));
-        slots.push(leaf.entity.to_bits());
+        extend([0.0; 3], half_diagonal(leaf.desc));
+    }
+    for member in &snapshot.members {
+        let Some(pose) = member.pose else {
+            return false;
+        };
+        let scale = f64::from(pose.scale.abs().max_element());
+        extend(
+            pose.translation.to_array().map(f64::from),
+            half_diagonal(member.desc) * scale,
+        );
+    }
+    let limit = 0.999 * f64::from(MAX_SHAPE_EXTENT);
+    // A non-finite input makes a comparison false: not certified.
+    let spans = (0..3).all(|axis| high[axis] - low[axis] <= limit);
+    spans && (latest.is_some() || CompoundRevision::from_parts(parts, 0).is_ok())
+}
+
+/// The half-diagonal of a primitive's local bounding box, from its collider bits (meters): a
+/// radius of a sphere around the child's origin that holds the primitive at any rotation.
+fn half_diagonal(desc: [u32; 4]) -> f64 {
+    let [kind, a, b, c] = desc;
+    let [a, b, c] = [a, b, c].map(|bits| f64::from(f32::from_bits(bits)));
+    match kind {
+        // sphere: radius `a`
+        0 => 3.0_f64.sqrt() * a,
+        // cuboid: half extents `a, b, c`
+        1 => (a * a + b * b + c * c).sqrt(),
+        // capsule: half height `a`, radius `b`
+        2 => (2.0 * b * b + (a + b) * (a + b)).sqrt(),
+        // cylinder: half height `a`, radius `b`
+        3 => (2.0 * b * b + a * a).sqrt(),
+        _ => f64::INFINITY,
+    }
+}
+
+/// The parts of `snapshot`: the leaf first at identity, then the members, each scaled when its
+/// scale is not exactly one.
+fn parts_of(snapshot: &Snapshot) -> Result<Vec<CompoundPart>, CompoundError> {
+    let mut parts = Vec::with_capacity(snapshot.members.len() + 1);
+    if let Some(leaf) = &snapshot.leaf {
+        parts.push(CompoundPart {
+            owner: leaf.entity.to_bits(),
+            shape: Arc::clone(&leaf.shape),
+            position: oxijolt::Vec3::ZERO,
+            rotation: oxijolt::Quat::IDENTITY,
+        });
     }
     for member in &snapshot.members {
         let pose = member
@@ -312,29 +509,23 @@ fn compound(snapshot: &Snapshot, revision: u64) -> Result<Arc<CompoundRevision>,
                 })?,
             )
         };
-        shapes.push((shape, pose.translation, pose.rotation));
-        slots.push(member.entity.to_bits());
+        parts.push(CompoundPart {
+            owner: member.entity.to_bits(),
+            shape,
+            position: vec3_to_jolt(pose.translation),
+            rotation: quat_to_jolt(pose.rotation),
+        });
     }
-    let children = shapes
-        .iter()
-        .enumerate()
-        .map(|(slot, (shape, translation, rotation))| {
-            Ok(CompoundChild {
-                shape,
-                position: vec3_to_jolt(*translation),
-                rotation: quat_to_jolt(*rotation),
-                user_data: u32::try_from(slot)
-                    .map_err(|_| ShapeError::InvalidValue("too many compound children"))?,
-            })
-        })
-        .collect::<Result<Vec<_>, ShapeError>>()
-        .map_err(CompoundError::Compound)?;
-    let shape = Shape::new_compound(&children).map_err(CompoundError::Compound)?;
-    Ok(Arc::new(CompoundRevision {
-        revision,
-        shape: Arc::new(shape),
-        slots,
-    }))
+    Ok(parts)
+}
+
+/// The compound of `snapshot` with revision `revision`: its parts in order, `user_data` the slot
+/// index.
+fn compound(snapshot: &Snapshot, revision: u64) -> Result<Arc<CompoundRevision>, CompoundError> {
+    if snapshot.is_empty() {
+        return Err(CompoundError::EmptyParent);
+    }
+    CompoundRevision::from_parts(&parts_of(snapshot)?, revision).map_err(CompoundError::Compound)
 }
 
 /// One requested build: `Requested` and `InFlight` (a task, or none without a task pool) until its
@@ -360,8 +551,8 @@ pub(crate) struct Wanted {
     pub(crate) revision: u64,
     /// The members it was built from.
     pub(crate) snapshot: Snapshot,
-    /// The detach it is for.
-    pub(crate) detach: Option<DetachRequest>,
+    /// The detach batch it is for, in captured order; empty for a rebuild.
+    pub(crate) batch: Vec<DetachRequest>,
     /// It was taken at its eligibility tick (built or failed); no build is waiting for it.
     pub(crate) resolved: bool,
 }
@@ -440,3 +631,7 @@ impl DetachRequest {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "compound_sync_tests.rs"]
+mod tests;

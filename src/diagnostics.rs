@@ -62,6 +62,7 @@ pub struct JoltDiagnostics {
 impl JoltDiagnostics {
     /// How many compound geometries were published since the plugin was built: rebuilds of a
     /// compound body's children and the remainders of detaches, at most one per body per tick.
+    /// A detach batch of several commands publishes once and counts once.
     /// A compound body's first geometry, published with its creation, is not counted.
     pub fn compound_rebuilds(&self) -> u64 {
         self.compound_rebuilds

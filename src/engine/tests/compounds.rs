@@ -14,7 +14,8 @@ use oxijolt::{
 use super::contacts::{Sim, raw_key};
 use super::support::{TestResult, body, hinge, key};
 use crate::engine::compounds::{
-    Blocker, CompoundCommitError, CompoundRevision, DetachShape, DetachTxn, ShapeCommit,
+    Blocker, CompoundCommitError, CompoundRevision, DetachOutput, DetachShape, DetachTxn,
+    ShapeCommit,
 };
 use crate::engine::contacts::Published;
 use crate::engine::order::SpawnSeq;
@@ -358,12 +359,18 @@ fn detach_leaf(
         parent: PARENT,
         order: (key(None, PARENT), SpawnSeq(PARENT)),
         base: Some(1),
-        remainder: Some(revision(2, &remaining)?),
-        owner: child.owner,
-        key: key(None, child.owner),
-        shape: DetachShape::Leaf(shape),
-        settings,
-        local: (child.position, child.rotation),
+        revision: 2,
+        parts: Arc::from(Vec::new()),
+        planned: revision(2, &remaining)?,
+        certified: false,
+        outputs: vec![DetachOutput {
+            owner: child.owner,
+            key: (key(None, child.owner), SpawnSeq(child.owner)),
+            parts: Vec::new(),
+            shape: DetachShape::Leaf(shape),
+            settings,
+            local: (child.position, child.rotation),
+        }],
     })
 }
 
@@ -411,8 +418,9 @@ fn detach_creates_the_child_at_its_world_pose_then_shrinks_the_parent() -> TestR
     )?;
     sim.engine.queue_detach(txn);
     let report = sim.engine.prepare();
-    assert_eq!(report.detaches.len(), 1);
-    let outcome = &report.detaches[0];
+    assert_eq!(report.detach_batches.len(), 1);
+    assert_eq!(report.detach_batches[0].outputs.len(), 1);
+    let outcome = &report.detach_batches[0].outputs[0];
     assert_eq!(
         (outcome.parent, outcome.owner, outcome.breach),
         (PARENT, 102, false)
@@ -465,7 +473,7 @@ fn a_failed_detach_changes_nothing() -> TestResult {
     let txn = detach_leaf(&children, 2, tiny, BodySettings::new_dynamic())?;
     sim.engine.queue_detach(txn);
     let report = sim.engine.prepare();
-    let outcome = &report.detaches[0];
+    let outcome = &report.detach_batches[0].outputs[0];
     assert!(
         matches!(
             outcome.result,
@@ -491,7 +499,7 @@ fn a_failed_detach_changes_nothing() -> TestResult {
     )?;
     sim.engine.queue_detach(txn);
     let report = sim.engine.prepare();
-    assert!(report.detaches[0].result.is_ok());
+    assert!(report.detach_batches[0].outputs[0].result.is_ok());
     assert_eq!(sim.engine.world().body_count(), 2);
     Ok(())
 }
@@ -513,7 +521,7 @@ fn detach_refuses_moving_parents_per_motion_type() -> TestResult {
         sim.engine.queue_detach(txn);
         let report = sim.engine.prepare();
         assert_eq!(
-            report.detaches[0].result,
+            report.detach_batches[0].outputs[0].result,
             Err(CompoundCommitError::MovingParent(motion))
         );
         assert_eq!(sim.engine.world().body_count(), 1);
@@ -535,21 +543,24 @@ fn detach_refuses_stale_empty_taken_missing_and_constrained_parents() -> TestRes
 
     let mut stale = leaf(&children)?;
     stale.base = Some(7);
-    let mut empty = leaf(&children)?;
-    empty.remainder = None;
     let mut missing = leaf(&children)?;
     missing.parent = 99;
-    for txn in [stale, empty, missing] {
+    for txn in [stale, missing] {
         sim.engine.queue_detach(txn);
     }
     let report = sim.engine.prepare();
-    let results: Vec<_> = report.detaches.iter().map(|d| d.result.clone()).collect();
-    // The three share one order key, so they run in arrival order.
+    let results: Vec<_> = report
+        .detach_batches
+        .iter()
+        .flat_map(|batch| &batch.outputs)
+        .map(|d| d.result.clone())
+        .collect();
+    // The two share one order key, so they run in arrival order. An empty parent is refused by the
+    // pure build, before any transaction.
     assert_eq!(
         results,
         [
             Err(CompoundCommitError::Stale { current: Some(1) }),
-            Err(CompoundCommitError::EmptyParent),
             Err(CompoundCommitError::MissingBody),
         ]
     );
@@ -559,11 +570,11 @@ fn detach_refuses_stale_empty_taken_missing_and_constrained_parents() -> TestRes
     sim.ball(BALL, 0.25, RVec3::ZERO)?;
     sim.engine.prepare();
     let mut taken = leaf(&children)?;
-    taken.owner = BALL;
+    taken.outputs[0].owner = BALL;
     sim.engine.queue_detach(taken);
     let report = sim.engine.prepare();
     assert_eq!(
-        report.detaches[0].result,
+        report.detach_batches[0].outputs[0].result,
         Err(CompoundCommitError::OwnerTaken)
     );
 
@@ -577,7 +588,7 @@ fn detach_refuses_stale_empty_taken_missing_and_constrained_parents() -> TestRes
     sim.engine.queue_detach(leaf(&children)?);
     let report = sim.engine.prepare();
     assert_eq!(
-        report.detaches[0].result,
+        report.detach_batches[0].outputs[0].result,
         Err(CompoundCommitError::UsedByConstraint(vec![Blocker {
             id: joint,
             owner: Some(7),
@@ -604,16 +615,22 @@ fn an_island_is_one_compound_body_at_the_parent_pose() -> TestResult {
         parent: PARENT,
         order: (key(None, PARENT), SpawnSeq(PARENT)),
         base: Some(1),
-        remainder: Some(revision(2, &[copy(&children[0])])?),
-        owner: 50,
-        key: key(None, 50),
-        shape: DetachShape::Island(Arc::clone(&island)),
-        settings: BodySettings::new_static(),
-        local: (Vec3::ZERO, Quat::IDENTITY),
+        revision: 2,
+        parts: Arc::from(Vec::new()),
+        planned: revision(2, &[copy(&children[0])])?,
+        certified: false,
+        outputs: vec![DetachOutput {
+            owner: 50,
+            key: (key(None, 50), SpawnSeq(50)),
+            parts: Vec::new(),
+            shape: DetachShape::Island(Arc::clone(&island)),
+            settings: BodySettings::new_static(),
+            local: (Vec3::ZERO, Quat::IDENTITY),
+        }],
     };
     sim.engine.queue_detach(txn);
     let report = sim.engine.prepare();
-    let id = report.detaches[0]
+    let id = report.detach_batches[0].outputs[0]
         .result
         .clone()
         .map_err(|e| format!("{e:?}"))?;
@@ -653,12 +670,13 @@ fn a_detach_after_a_commit_of_its_parent_in_one_prepare_is_stale() -> TestResult
         Arc::clone(&children[2].shape),
         BodySettings::new_dynamic(),
     )?;
-    txn.remainder = Some(revision(3, &[copy(&children[0]), copy(&children[1])])?);
+    txn.planned = revision(3, &[copy(&children[0]), copy(&children[1])])?;
+    txn.revision = 3;
     sim.engine.queue_detach(txn);
     let report = sim.engine.prepare();
     assert_eq!(report.shape_commits[0].result, Ok(parent));
     assert_eq!(
-        report.detaches[0].result,
+        report.detach_batches[0].outputs[0].result,
         Err(CompoundCommitError::Stale { current: Some(2) })
     );
     assert_eq!(sim.engine.world().body_count(), 1);
