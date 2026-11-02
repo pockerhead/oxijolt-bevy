@@ -6,9 +6,11 @@ mod deferred_colliders;
 mod despawn_after_events;
 mod forces_and_impulses;
 mod kinematic_and_teleport;
+mod live_properties;
 mod parallel_spawners;
 
 use bevy::prelude::*;
+use oxijolt::CollisionLayers;
 use oxijolt_bevy::{Collider, RigidBody};
 
 use super::record::Label;
@@ -26,6 +28,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::KinematicAndTeleport => kinematic_and_teleport::install(app),
         Scene::ForcesAndImpulses => forces_and_impulses::install(app),
         Scene::DeferredColliders => deferred_colliders::install(app),
+        Scene::LiveProperties => live_properties::install(app),
     }
 }
 
@@ -38,9 +41,15 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::KinematicAndTeleport => kinematic_and_teleport::expected(step),
         Scene::ForcesAndImpulses => forces_and_impulses::expected(step),
         Scene::DeferredColliders => deferred_colliders::expected(step),
+        Scene::LiveProperties => live_properties::expected(step),
     };
     labels.sort_unstable();
     labels
+}
+
+/// The layer table a scene sets through `JoltSettings::with_layers`, `None` for the default.
+pub fn layers(scene: Scene) -> Option<CollisionLayers> {
+    (scene == Scene::LiveProperties).then(live_properties::layers)
 }
 
 /// The scene's power witnesses over the compared rows; `rows[0]` is the reference.
@@ -52,6 +61,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::KinematicAndTeleport => kinematic_and_teleport::witnesses(rows),
         Scene::ForcesAndImpulses => forces_and_impulses::witnesses(rows),
         Scene::DeferredColliders => deferred_colliders::witnesses(rows),
+        Scene::LiveProperties => live_properties::witnesses(rows),
     }
 }
 

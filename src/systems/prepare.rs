@@ -21,6 +21,7 @@ use crate::diagnostics::{
 };
 use crate::engine::{BodyRequest, CreationError, Engine, NativeObject, OrderKey, RemovalError};
 use crate::ownership::{BodyHandle, BodySync, CreationFailed, CreationSignature, SpawnOrder};
+use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsPaused, PhysicsStep, StepConfig, TickPlan};
 
@@ -38,6 +39,7 @@ pub(crate) type Candidates = QueryState<
         Option<&'static StableId>,
         Has<ChildOf>,
         Option<&'static CreationFailed>,
+        PropertyQuery,
     ),
     Without<BodyHandle>,
 >;
@@ -73,8 +75,19 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
     let mut owners: BTreeMap<u64, (Entity, CreationSignature)> = BTreeMap::new();
     let mut requests = Vec::new();
     let mut rejections = Vec::new();
-    for (entity, motion, collider, transform, linear, angular, order, stable, has_parent, failed) in
-        candidates.iter(world)
+    for (
+        entity,
+        motion,
+        collider,
+        transform,
+        linear,
+        angular,
+        order,
+        stable,
+        has_parent,
+        failed,
+        properties,
+    ) in candidates.iter(world)
     {
         let signature = CreationSignature {
             motion: *motion,
@@ -88,12 +101,22 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
             has_parent,
             has_order: order.0.is_some(),
             present: [transform.is_some(), linear.is_some(), angular.is_some()],
+            properties: properties.resolve(*motion),
         };
         if failed.is_some_and(|failed| failed.0 == signature) {
             continue;
         }
         match attempt(
-            entity, *motion, collider, transform, linear, angular, order, stable, has_parent,
+            entity,
+            *motion,
+            collider,
+            transform,
+            linear,
+            angular,
+            order,
+            stable,
+            has_parent,
+            &signature.properties,
         ) {
             Attempt::Request(request) => {
                 owners.insert(request.owner, (entity, signature));
@@ -117,13 +140,14 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
     };
 
     for &(owner, id) in &report.created_bodies {
-        let Some(&(entity, signature)) = owners.get(&owner) else {
+        let Some((entity, signature)) = owners.get(&owner) else {
             continue;
         };
+        let entity = *entity;
         match world.get_entity_mut(entity) {
             Ok(mut entity) => {
                 entity
-                    .insert((BodyHandle(id), BodySync::created(&signature)))
+                    .insert((BodyHandle(id), BodySync::created(signature)))
                     .remove::<CreationFailed>();
             }
             Err(_) => {
@@ -142,12 +166,12 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
 
     let mut creation_failed = Vec::new();
     for failure in &report.creation_failures {
-        let Some(&(entity, signature)) = owners.get(&failure.owner) else {
+        let Some((entity, signature)) = owners.get(&failure.owner) else {
             continue;
         };
         match failure.error {
             CreationError::Body(error) => {
-                rejections.push((entity, signature, BodyCreationError::Native(error)));
+                rejections.push((*entity, signature.clone(), BodyCreationError::Native(error)));
             }
             // No native call happened: the owner's previous body still waits for removal (that
             // failure is reported on its own). Retried at the next `Prepare`.
@@ -242,6 +266,7 @@ fn attempt(
     order: &SpawnOrder,
     stable: Option<&StableId>,
     has_parent: bool,
+    properties: &ResolvedProperties,
 ) -> Attempt {
     let Some(seq) = order.0 else {
         return Attempt::Rejected(BodyCreationError::MissingSpawnOrder);
@@ -272,6 +297,7 @@ fn attempt(
             .linear_velocity(vec3_to_jolt(linear.0))
             .angular_velocity(vec3_to_jolt(angular.0)),
     };
+    let settings = properties.apply(settings, motion);
     Attempt::Request(BodyRequest {
         owner: entity.to_bits(),
         key: OrderKey::new(stable.map(|&id| id.into()), seq),

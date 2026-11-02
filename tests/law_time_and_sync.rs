@@ -284,13 +284,13 @@ fn invalid_substeps_are_a_typed_init_error() {
     for substeps in [0, 5] {
         assert!(
             matches!(
-                JoltPlugin::new(JoltSettings::default().substeps(substeps)),
+                JoltPlugin::new(JoltSettings::default().with_substeps(substeps)),
                 Err(JoltInitError::InvalidSubsteps(n)) if n == substeps
             ),
             "substeps {substeps}"
         );
     }
-    let mut app = support::app(JoltSettings::default().substeps(4));
+    let mut app = support::app(JoltSettings::default().with_substeps(4));
     let ball = spawn(&mut app, RigidBody::Dynamic, Vec3::Y * 10.0, ());
     update(&mut app, 1, 1);
     assert_eq!(physics_step(&app), 1);
@@ -357,7 +357,7 @@ fn invalid_timestep_case(settings: JoltSettings, bad: Duration) {
 #[test]
 fn invalid_timestep_keeps_inputs_and_recovers() {
     invalid_timestep_case(zero_gravity(), Duration::from_secs(2));
-    invalid_timestep_case(zero_gravity().substeps(4), Duration::from_micros(3));
+    invalid_timestep_case(zero_gravity().with_substeps(4), Duration::from_micros(3));
 }
 
 #[test]

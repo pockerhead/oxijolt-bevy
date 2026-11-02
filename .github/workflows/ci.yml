@@ -141,12 +141,74 @@ jobs:
             law7_physics_paused_prepare_yields_maintenance_facts \
             law7_invalid_timestep_prepare_yields_maintenance_facts law7_pending_body_is_not_reported \
             law7_opt_in_with_a_pending_partner_synthesizes_nothing \
+            law7_opt_in_with_a_pending_partner_as_body2_synthesizes_nothing \
             law7_messages_survive_multi_tick_and_zero_tick_frames; do
             bash ci/exact-test.sh "$name" --test law_events_queries || exit 1
           done
 
+      - name: Law 7 layers and properties (App)
+        run: |
+          for name in law7_undeclared_pair_never_contacts \
+            law7_live_layer_change_ends_the_contact_and_keeps_the_body \
+            law7_static_layer_change_wakes_the_bodies_resting_on_it \
+            law7_live_group_change_filters_the_contact \
+            law7_sensor_component_contact_has_no_estimate_and_survives_sleep \
+            law7_restitution_bounce_ends_and_restarts_the_contact \
+            law7_live_sensor_toggle_preserves_event_pairing; do
+            bash ci/exact-test.sh "$name" --test law_events_layers || exit 1
+          done
+
       - name: Example collision_events
         run: cargo run --locked --example collision_events
+
+      - name: M7 settings getters and layer table
+        run: |
+          for name in settings_getters_return_what_the_builders_set \
+            layers_setting_replaces_world_layers \
+            invalid_layer_tables_give_typed_init_errors; do
+            bash ci/exact-test.sh "$name" --test plugin || exit 1
+          done
+
+      - name: M7 body properties
+        run: |
+          for name in properties_are_read_at_creation \
+            property_defaults_equal_oxijolt_defaults \
+            kinematic_mass_is_accepted_at_creation_and_live \
+            static_body_ignores_motion_properties \
+            invalid_property_at_creation_is_typed_and_retried_after_a_change; do
+            bash ci/exact-test.sh "$name" --test law_properties || exit 1
+          done
+          for name in live_changes_keep_the_body_id \
+            removed_property_restores_the_default \
+            property_changes_apply_on_physics_paused_ticks \
+            property_changes_apply_on_invalid_timestep_ticks \
+            removal_during_virtual_pause_is_applied_after_resume \
+            rejected_property_is_reported_once_and_not_retried \
+            damping_fields_accept_and_reject_independently \
+            sensor_and_ccd_change_together_in_both_directions \
+            sensor_ccd_rejection_recovers_after_partner_change \
+            sensor_ccd_rejection_recovers_after_ccd_removal \
+            mass_change_uses_the_creation_shape \
+            mass_change_on_a_body_with_a_persistent_force_is_accepted; do
+            bash ci/exact-test.sh "$name" --test law_properties_live || exit 1
+          done
+          for name in value_changes_wake_nothing \
+            filter_and_mass_changes_wake_the_body_and_its_neighbours \
+            filter_changes_wake_a_sleeping_kinematic_body; do
+            bash ci/exact-test.sh "$name" --test law_properties_wake || exit 1
+          done
+          for name in engine::tests::properties::setters_keep_the_body_id_and_constraints \
+            engine::tests::properties::mass_under_a_constraint_is_refused_and_changes_nothing \
+            engine::tests::properties::kinematic_mass_is_kept_for_dynamic \
+            engine::tests::properties::failed_setters_keep_the_field \
+            systems::property_tests::constrained_mass_change_emits_typed_rejection_and_keeps_constraint \
+            systems::property_tests::mass_removal_is_refused_like_a_mass_change \
+            systems::property_tests::pending_load_mass_change_emits_typed_rejection_and_keeps_loads; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+
+      - name: Example properties
+        run: cargo run --locked --example properties
 
       - name: M5 job systems
         run: |

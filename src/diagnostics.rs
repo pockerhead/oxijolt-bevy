@@ -421,6 +421,44 @@ pub enum BodyInputError {
     /// Insert the component again to recover: it is an ordinary input, compared with the bits the
     /// plugin last wrote or accepted.
     AngularVelocityRemoved,
+    /// The [`Friction`](crate::Friction) (out of range). The body keeps its previous friction; the
+    /// same value is not tried or reported again until it changes.
+    Friction(BodyError),
+    /// The [`Restitution`](crate::Restitution) (out of `0..=1`). The body keeps its previous
+    /// restitution; the same value is not tried or reported again until it changes.
+    Restitution(BodyError),
+    /// The [`CollisionLayer`](crate::CollisionLayer) (a layer not in the table of
+    /// [`JoltSettings::with_layers`](crate::JoltSettings::with_layers)). The body keeps its layer;
+    /// the same value is not tried or reported again until it changes.
+    CollisionLayer(BodyError),
+    /// The [`GravityScale`](crate::GravityScale) (out of range). The body keeps its previous
+    /// factor; the same value is not tried or reported again until it changes.
+    GravityScale(BodyError),
+    /// The [`Sensor`](crate::Sensor) marker: oxijolt refuses a sensor with continuous collision
+    /// detection ([`Ccd`](crate::Ccd)) with `InvalidValue`. The body keeps its flag; the request
+    /// is tried again once the request or the `Ccd` request changes.
+    Sensor(BodyError),
+    /// The [`Ccd`](crate::Ccd) marker: oxijolt refuses continuous collision detection on a sensor
+    /// with `InvalidValue`. The body keeps its motion quality; the request is tried again once the
+    /// request or the [`Sensor`](crate::Sensor) request changes.
+    Ccd(BodyError),
+    /// The `linear` field of [`Damping`](crate::Damping) (negative or not finite). The body keeps
+    /// its previous linear damping; the `angular` field is applied on its own.
+    LinearDamping(BodyError),
+    /// The `angular` field of [`Damping`](crate::Damping) (negative or not finite). The body keeps
+    /// its previous angular damping; the `linear` field is applied on its own.
+    AngularDamping(BodyError),
+    /// The [`CollisionGroup`](crate::CollisionGroup). The body keeps its group; the same group is
+    /// not tried or reported again until it changes.
+    CollisionGroup(BodyError),
+    /// A change or removal of [`Mass`](crate::Mass), refused with nothing changed:
+    /// `UsedByConstraint` while a constraint holds the body, `InvalidValue` for a mass out of range
+    /// or while forces or torques added since the last step are pending on the body.
+    ///
+    /// The plugin tries the mass again on every later fixed tick while the requested mass differs
+    /// from the applied one, so it applies once the constraint is gone or the loads are consumed by
+    /// a step. The same request with the same error is reported once.
+    Mass(BodyError),
 }
 
 impl fmt::Display for BodyInputError {
@@ -439,6 +477,16 @@ impl fmt::Display for BodyInputError {
             Self::TransformRemoved => write!(f, "Transform removed from a live body"),
             Self::LinearVelocityRemoved => write!(f, "LinearVelocity removed from a live body"),
             Self::AngularVelocityRemoved => write!(f, "AngularVelocity removed from a live body"),
+            Self::Friction(error) => write!(f, "friction rejected: {error}"),
+            Self::Restitution(error) => write!(f, "restitution rejected: {error}"),
+            Self::CollisionLayer(error) => write!(f, "collision layer rejected: {error}"),
+            Self::GravityScale(error) => write!(f, "gravity scale rejected: {error}"),
+            Self::Sensor(error) => write!(f, "sensor flag rejected: {error}"),
+            Self::Ccd(error) => write!(f, "continuous collision detection rejected: {error}"),
+            Self::LinearDamping(error) => write!(f, "linear damping rejected: {error}"),
+            Self::AngularDamping(error) => write!(f, "angular damping rejected: {error}"),
+            Self::CollisionGroup(error) => write!(f, "collision group rejected: {error}"),
+            Self::Mass(error) => write!(f, "mass rejected: {error}"),
         }
     }
 }
@@ -452,7 +500,17 @@ impl Error for BodyInputError {
             | Self::KinematicTarget(error)
             | Self::Force(error)
             | Self::Torque(error)
-            | Self::Impulse(error) => Some(error),
+            | Self::Impulse(error)
+            | Self::Friction(error)
+            | Self::Restitution(error)
+            | Self::CollisionLayer(error)
+            | Self::GravityScale(error)
+            | Self::Sensor(error)
+            | Self::Ccd(error)
+            | Self::LinearDamping(error)
+            | Self::AngularDamping(error)
+            | Self::CollisionGroup(error)
+            | Self::Mass(error) => Some(error),
             Self::UnsupportedScale(_)
             | Self::TransformRemoved
             | Self::LinearVelocityRemoved

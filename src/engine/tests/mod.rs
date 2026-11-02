@@ -4,5 +4,6 @@
 mod contacts;
 mod contacts_sleep;
 mod ordering;
+mod properties;
 mod removal;
 mod support;

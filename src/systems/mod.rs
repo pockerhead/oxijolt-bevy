@@ -2,6 +2,9 @@
 
 mod events;
 mod prepare;
+mod properties;
+#[cfg(test)]
+mod property_tests;
 mod step;
 mod sync_from;
 mod sync_to;
@@ -10,6 +13,7 @@ mod tests;
 
 pub(crate) use events::publish_events;
 pub(crate) use prepare::prepare;
+pub(crate) use properties::sync_properties;
 pub(crate) use step::{reset_frame_counters, step};
 pub(crate) use sync_from::sync_from_physics;
 pub(crate) use sync_to::sync_to_physics;

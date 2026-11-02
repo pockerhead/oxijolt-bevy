@@ -280,7 +280,8 @@ impl Engine {
                     .world
                     .body(id)
                     .is_ok_and(|body| body.motion_type() == MotionType::Static);
-                self.bodies.insert(id, owner, request.key, is_static);
+                self.bodies
+                    .insert(id, owner, request.key, is_static, request.shape);
                 self.statics_dirty |= is_static;
                 report.created_bodies.push((owner, id));
             }

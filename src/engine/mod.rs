@@ -8,6 +8,7 @@ mod closure;
 mod contacts;
 mod order;
 mod prepare;
+mod properties;
 mod report;
 mod request;
 mod step;

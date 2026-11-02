@@ -69,7 +69,7 @@ fn bevy_compute_without_a_compute_pool_is_a_typed_init_error() {
         ComputeTaskPool::try_get().is_none(),
         "GATE broken: a compute pool exists in this process"
     );
-    let Err(err) = JoltPlugin::new(JoltSettings::default().jobs(JobSystemChoice::BevyCompute))
+    let Err(err) = JoltPlugin::new(JoltSettings::default().with_jobs(JobSystemChoice::BevyCompute))
     else {
         panic!("BevyCompute without a compute pool built a plugin");
     };
@@ -178,7 +178,7 @@ fn saturation_child() {
 
     let mut app = support::app_from(
         support::compute_pool_plugins(Some(n)),
-        JoltSettings::default().jobs(JobSystemChoice::BevyCompute),
+        JoltSettings::default().with_jobs(JobSystemChoice::BevyCompute),
     );
     let pool_threads = ComputeTaskPool::get().thread_num();
     assert_eq!(

@@ -9,9 +9,9 @@ use crate::error::JoltInitError;
 
 /// Where Jolt runs the jobs it splits each physics step into.
 ///
-/// Set it with [`JoltSettings::jobs`](crate::JoltSettings::jobs). It replaces any job system in the
-/// `WorldSettings` given to [`JoltSettings::new`](crate::JoltSettings::new). Results are
-/// bit-identical for every choice and worker count of one binary. The default is
+/// Set it with [`JoltSettings::with_jobs`](crate::JoltSettings::with_jobs). It replaces any job
+/// system in the `WorldSettings` given to [`JoltSettings::new`](crate::JoltSettings::new). Results
+/// are bit-identical for every choice and worker count of one binary. The default is
 /// [`JoltPool`](Self::JoltPool) with `available_parallelism - 1` workers, clamped to `1..=64`.
 ///
 /// ```
@@ -22,7 +22,7 @@ use crate::error::JoltInitError;
 /// App::new()
 ///     .add_plugins(MinimalPlugins)
 ///     .add_plugins(JoltPlugin::new(
-///         JoltSettings::default().jobs(JobSystemChoice::BevyCompute),
+///         JoltSettings::default().with_jobs(JobSystemChoice::BevyCompute),
 ///     )?);
 /// # Ok(())
 /// # }

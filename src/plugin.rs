@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use bevy::app::{App, First, FixedPostUpdate, Plugin};
 use bevy::ecs::message::{message_update_system, signal_message_update_system};
 use bevy::ecs::schedule::IntoScheduleConfigs;
-use oxijolt::{PhysicsWorld, WorldSettings};
+use oxijolt::{CollisionLayers, PhysicsWorld, WorldSettings};
 
 use crate::diagnostics::{
     BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, JoltDiagnostics,
@@ -20,7 +20,8 @@ use crate::schedule::{
     PhysicsPaused, PhysicsStep, PhysicsSystems, StepConfig, TickPlan, step_executed, tick_steps,
 };
 use crate::systems::{
-    prepare, publish_events, reset_frame_counters, step, sync_from_physics, sync_to_physics,
+    prepare, publish_events, reset_frame_counters, step, sync_from_physics, sync_properties,
+    sync_to_physics,
 };
 
 /// Configuration of [`JoltPlugin`].
@@ -28,14 +29,31 @@ use crate::systems::{
 /// The world settings are oxijolt's own [`WorldSettings`]: gravity (m/s², Y-up, default Jolt's
 /// `(0, -9.81, 0)`), the body, pair and contact-constraint limits and the temporary allocator size.
 /// The plugin applies gravity only through these settings and adds none of its own. The job system
-/// comes from [`JoltSettings::jobs`], which replaces any job system set in `world`.
-/// `JoltSettings::default()` uses `WorldSettings::default()`, one collision step per physics step
-/// and [`JobSystemChoice::default`].
+/// comes from [`JoltSettings::with_jobs`], which replaces any job system set in `world`, and the
+/// collision layer table from [`JoltSettings::with_layers`], which replaces any table set in
+/// `world`. `JoltSettings::default()` uses `WorldSettings::default()`, one collision step per
+/// physics step, [`JobSystemChoice::default`] and [`CollisionLayers::default`].
+///
+/// Every builder-set value reads back through a getter: [`jobs`](Self::jobs),
+/// [`substeps`](Self::substeps), [`layers`](Self::layers) and [`world`](Self::world).
+///
+/// ```
+/// use oxijolt_bevy::oxijolt::CollisionLayers;
+/// use oxijolt_bevy::{JobSystemChoice, JoltSettings};
+///
+/// let settings = JoltSettings::default()
+///     .with_jobs(JobSystemChoice::SingleThreaded)
+///     .with_substeps(2);
+/// assert_eq!(settings.jobs(), JobSystemChoice::SingleThreaded);
+/// assert_eq!(settings.substeps(), 2);
+/// assert_eq!(settings.layers(), &CollisionLayers::default());
+/// ```
 #[derive(Clone, Debug)]
 pub struct JoltSettings {
     world: WorldSettings,
     substeps: u32,
     jobs: JobSystemChoice,
+    layers: CollisionLayers,
 }
 
 impl Default for JoltSettings {
@@ -47,12 +65,14 @@ impl Default for JoltSettings {
 impl JoltSettings {
     /// Settings that create the physics world from `world`, with one collision step per physics
     /// step. Nothing is validated here; validation happens in [`JoltPlugin::new`]. The job system set
-    /// in `world` (if any) is replaced by [`jobs`](Self::jobs).
+    /// in `world` (if any) is replaced by [`with_jobs`](Self::with_jobs), and its collision layer
+    /// table by [`with_layers`](Self::with_layers) ([`CollisionLayers::default`] unless set).
     pub fn new(world: WorldSettings) -> Self {
         Self {
             world,
             substeps: 1,
             jobs: JobSystemChoice::default(),
+            layers: CollisionLayers::default(),
         }
     }
 
@@ -67,13 +87,14 @@ impl JoltSettings {
     /// ```
     /// use oxijolt_bevy::{JoltInitError, JoltPlugin, JoltSettings};
     ///
-    /// assert!(JoltPlugin::new(JoltSettings::default().substeps(2)).is_ok());
+    /// assert!(JoltPlugin::new(JoltSettings::default().with_substeps(2)).is_ok());
     /// assert!(matches!(
-    ///     JoltPlugin::new(JoltSettings::default().substeps(0)),
+    ///     JoltPlugin::new(JoltSettings::default().with_substeps(0)),
     ///     Err(JoltInitError::InvalidSubsteps(0))
     /// ));
     /// ```
-    pub fn substeps(mut self, substeps: u32) -> Self {
+    #[must_use]
+    pub fn with_substeps(mut self, substeps: u32) -> Self {
         self.substeps = substeps;
         self
     }
@@ -91,15 +112,79 @@ impl JoltSettings {
     /// use oxijolt_bevy::oxijolt::WorldError;
     /// use oxijolt_bevy::{JobSystemChoice, JoltInitError, JoltPlugin, JoltSettings};
     ///
-    /// assert!(JoltPlugin::new(JoltSettings::default().jobs(JobSystemChoice::SingleThreaded)).is_ok());
+    /// assert!(
+    ///     JoltPlugin::new(JoltSettings::default().with_jobs(JobSystemChoice::SingleThreaded)).is_ok()
+    /// );
     /// assert!(matches!(
-    ///     JoltPlugin::new(JoltSettings::default().jobs(JobSystemChoice::JoltPool { workers: 0 })),
+    ///     JoltPlugin::new(
+    ///         JoltSettings::default().with_jobs(JobSystemChoice::JoltPool { workers: 0 })
+    ///     ),
     ///     Err(JoltInitError::World(WorldError::InvalidValue(_)))
     /// ));
     /// ```
-    pub fn jobs(mut self, jobs: JobSystemChoice) -> Self {
+    #[must_use]
+    pub fn with_jobs(mut self, jobs: JobSystemChoice) -> Self {
         self.jobs = jobs;
         self
+    }
+
+    /// The collision layer table of the world: broad-phase layers, object layers and the pairs of
+    /// object layers that collide; default [`CollisionLayers::default`].
+    ///
+    /// This is the source of truth, like [`with_jobs`](Self::with_jobs): [`JoltPlugin::new`]
+    /// applies it last, so it replaces any table set on the `WorldSettings` given to
+    /// [`new`](Self::new). Bodies choose their object layer with
+    /// [`CollisionLayer`](crate::CollisionLayer). The table is fixed for the life of the world;
+    /// there are no runtime masks. [`JoltPlugin::new`] validates it: a table without object or
+    /// broad-phase layers, an object layer mapped to a broad-phase layer that does not exist, or a
+    /// pair naming an object layer that does not exist gives
+    /// `JoltInitError::World(WorldError::InvalidLayers(_))`.
+    ///
+    /// ```
+    /// use oxijolt_bevy::oxijolt::{BroadPhaseLayer, CollisionLayers, WorldError};
+    /// use oxijolt_bevy::{JoltInitError, JoltPlugin, JoltSettings};
+    ///
+    /// let mut layers = CollisionLayers::new(2);
+    /// let ground = layers.add_object_layer(BroadPhaseLayer::new(0));
+    /// let moving = layers.add_object_layer(BroadPhaseLayer::new(1));
+    /// layers.enable_collision(ground, moving).enable_collision(moving, moving);
+    /// assert!(JoltPlugin::new(JoltSettings::default().with_layers(layers)).is_ok());
+    ///
+    /// assert!(matches!(
+    ///     JoltPlugin::new(JoltSettings::default().with_layers(CollisionLayers::new(1))),
+    ///     Err(JoltInitError::World(WorldError::InvalidLayers(_)))
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn with_layers(mut self, layers: CollisionLayers) -> Self {
+        self.layers = layers;
+        self
+    }
+
+    /// The job system the plugin applies, set by [`with_jobs`](Self::with_jobs).
+    pub fn jobs(&self) -> JobSystemChoice {
+        self.jobs
+    }
+
+    /// The number of collision steps per physics step, set by
+    /// [`with_substeps`](Self::with_substeps). Not validated until [`JoltPlugin::new`].
+    pub fn substeps(&self) -> u32 {
+        self.substeps
+    }
+
+    /// The collision layer table the plugin applies, set by [`with_layers`](Self::with_layers).
+    /// It replaces any table on [`world`](Self::world).
+    pub fn layers(&self) -> &CollisionLayers {
+        &self.layers
+    }
+
+    /// The base world settings as given to [`new`](Self::new). The plugin replaces their job
+    /// system with [`jobs`](Self::jobs) and their layer table with [`layers`](Self::layers).
+    /// oxijolt does not expose the remaining values (gravity, limits, solver steps) for reading
+    /// before the world exists; once the plugin is built, read them on the world through
+    /// [`JoltWorld`](crate::JoltWorld) (for example `gravity()`).
+    pub fn world(&self) -> &WorldSettings {
+        &self.world
     }
 }
 
@@ -154,7 +239,9 @@ impl JoltPlugin {
         if !(1..=PhysicsWorld::MAX_COLLISION_STEPS).contains(&settings.substeps) {
             return Err(JoltInitError::InvalidSubsteps(settings.substeps));
         }
-        let world = settings.jobs.apply(settings.world)?;
+        let world = settings
+            .jobs
+            .apply(settings.world.layers(settings.layers))?;
         let world = PhysicsWorld::new(world)?;
         Ok(Self {
             world: Mutex::new(Some(world)),
@@ -213,6 +300,11 @@ impl Plugin for JoltPlugin {
                     prepare
                         .in_set(PhysicsSystems::Prepare)
                         .ambiguous_with(signal_message_update_system),
+                    // Before `sync_to_physics`: the forces it adds on stepping ticks would make
+                    // a mass change fail.
+                    sync_properties
+                        .in_set(PhysicsSystems::SyncToPhysics)
+                        .before(sync_to_physics),
                     sync_to_physics.in_set(PhysicsSystems::SyncToPhysics),
                     step.in_set(PhysicsSystems::Step).run_if(tick_steps),
                     sync_from_physics

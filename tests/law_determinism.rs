@@ -21,6 +21,7 @@ use determinism::{
     Request, Scene, TickDigest, events, first_divergence, record, run_child, run_child_with_filter,
     scenes,
 };
+use oxijolt_bevy::JobSystemChoice;
 
 /// Runs one law-4 request in a child process. Not a test on its own: without the request in the
 /// environment it fails with "GATE broken", so `cargo test -- --include-ignored` fails by design.
@@ -369,17 +370,12 @@ fn law4_requests_round_trip_or_are_rejected() {
 fn law4_jobs_select_their_job_system_choice() {
     for jobs in Jobs::ALL {
         let expected = match jobs {
-            Jobs::Pool1 => "jobs: JoltPool { workers: 1 }",
-            Jobs::Pool4 => "jobs: JoltPool { workers: 4 }",
-            Jobs::Single => "jobs: SingleThreaded",
-            Jobs::Bevy1 | Jobs::Bevy4 => "jobs: BevyCompute",
+            Jobs::Pool1 => JobSystemChoice::JoltPool { workers: 1 },
+            Jobs::Pool4 => JobSystemChoice::JoltPool { workers: 4 },
+            Jobs::Single => JobSystemChoice::SingleThreaded,
+            Jobs::Bevy1 | Jobs::Bevy4 => JobSystemChoice::BevyCompute,
         };
-        let settings = format!("{:?}", jobs.settings());
-        assert!(
-            settings.contains(expected),
-            "{}: {expected:?} not in {settings}",
-            jobs.name()
-        );
+        assert_eq!(jobs.settings().jobs(), expected, "{}", jobs.name());
     }
 }
 

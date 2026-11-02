@@ -439,7 +439,7 @@ fn child(spec: &str) -> Result<String, Error> {
 
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
-        .add_plugins(JoltPlugin::new(JoltSettings::default().jobs(choice))?)
+        .add_plugins(JoltPlugin::new(JoltSettings::default().with_jobs(choice))?)
         .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))
         .init_resource::<BusyLoad>()
         .init_resource::<StepWindow>()

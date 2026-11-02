@@ -64,6 +64,11 @@
 //! - [`RigidBody`], [`Collider`], the `Transform` and the initial [`LinearVelocity`] and
 //!   [`AngularVelocity`] are read once, when the body is created. Later changes to `RigidBody` or
 //!   `Collider` are not applied; remove `RigidBody` and add it again for a new body.
+//! - The optional property components ([`Friction`], [`Restitution`], [`CollisionLayer`],
+//!   [`GravityScale`], [`Sensor`], [`Ccd`], [`Damping`], [`CollisionGroup`], [`Mass`]) are read at
+//!   creation and applied live to the same native body: a change, insert or removal reaches Jolt
+//!   at the next fixed tick and the `BodyId` stays. Collision layers come from
+//!   [`JoltSettings::with_layers`].
 //! - A despawned entity, or one that lost its `RigidBody`, stops mapping in [`JoltEntities`] at once.
 //!   Its native body stays in the [`JoltWorld`] until the next executed
 //!   [`PhysicsSystems::Prepare`], which removes it before creating new bodies.
@@ -76,9 +81,10 @@
 //! - [`ExternalForce`] and [`ExternalTorque`] persist: they are applied once per executed step until
 //!   the user sets them to zero. [`ExternalImpulse`] and [`Teleport`] are consumed: the impulse is
 //!   applied in the next executed step and then zeroed, the marker is removed once its pose is written.
-//! - Within one tick a dynamic body receives its inputs in this order: teleport (a changed
-//!   `Transform`), velocities, force and torque, impulse. Only teleports run on a tick that does not
-//!   step ([`PhysicsPaused`] or a rejected timestep); the other inputs wait for a stepping tick.
+//! - Within one tick a dynamic body receives its inputs in this order: properties, teleport (a
+//!   changed `Transform`), velocities, force and torque, impulse. Properties and teleports run on a
+//!   tick that does not step ([`PhysicsPaused`] or a rejected timestep); the other inputs wait for
+//!   a stepping tick.
 //! - Removing the `Transform`, [`LinearVelocity`] or [`AngularVelocity`] from an entity whose body
 //!   is live is reported once as a [`BodyInputRejected`] message. The body keeps simulating and
 //!   only that component gets no input and no readback, until it is inserted again. Absence is
@@ -102,10 +108,10 @@
 //!
 //! # Job systems
 //!
-//! [`JoltSettings::jobs`] chooses where Jolt runs its jobs. The default [`JobSystemChoice`] is Jolt's
-//! own thread pool with one worker per core minus one; [`JobSystemChoice::BevyCompute`] shares Bevy's
-//! `ComputeTaskPool` instead (add `TaskPoolPlugin`, part of `MinimalPlugins`, first). Results are
-//! identical for every choice; the `job_systems` example compares them.
+//! [`JoltSettings::with_jobs`] chooses where Jolt runs its jobs. The default [`JobSystemChoice`] is
+//! Jolt's own thread pool with one worker per core minus one; [`JobSystemChoice::BevyCompute`]
+//! shares Bevy's `ComputeTaskPool` instead (add `TaskPoolPlugin`, part of `MinimalPlugins`, first).
+//! Results are identical for every choice; the `job_systems` example compares them.
 //!
 //! # Features
 //!
@@ -130,6 +136,8 @@ mod events;
 mod jobs;
 mod ownership;
 mod plugin;
+mod properties;
+mod property_sync;
 mod resource;
 mod schedule;
 mod systems;
@@ -156,6 +164,10 @@ pub use events::{
 pub use jobs::JobSystemChoice;
 /// The plugin and its settings.
 pub use plugin::{JoltPlugin, JoltSettings};
+/// Optional body properties, read at creation and applied live.
+pub use properties::{
+    Ccd, CollisionGroup, CollisionLayer, Damping, Friction, GravityScale, Mass, Restitution, Sensor,
+};
 /// Read-only access to the physics world.
 pub use resource::JoltWorld;
 /// The physics sets, the step counter and the pause switch.

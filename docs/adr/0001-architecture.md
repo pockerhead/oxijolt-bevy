@@ -135,7 +135,7 @@ physics clock of its own; the plugin never changes the fixed rate (Bevy's defaul
 [fixed.rs#L76](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/fixed.rs#L76)). A
 `PhysicsStep(u64)` resource increments only when `Step` actually steps.
 
-Substeps: `JoltSettings::substeps`, default 1, validated to `1..=MAX_COLLISION_STEPS` (4, oxijolt `world.rs`
+Substeps: `JoltSettings::with_substeps` (read back with `substeps()`), default 1, validated to `1..=MAX_COLLISION_STEPS` (4, oxijolt `world.rs`
 line 382 [src][oj-world]) and against `MIN_DELTA_TIME` per collision step (`world.rs` line 374, errors at lines
 643-648 [src][oj-world]). An invalid value is a typed configuration error at construction (D15); at runtime
 the change is rejected, the previous value kept and a typed diagnostic emitted.
@@ -153,7 +153,7 @@ Two pauses:
   ([virt.rs#L244](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_time/src/virt.rs#L244)), no
   `FixedMain` runs, nothing physics runs, interpolation is frozen. Removals queued meanwhile stay
   `PendingRemoval` (D4, D5) until the next tick.
-- `PhysicsPaused` resource: `Prepare` and the teleport part of `SyncToPhysics` run; `Step`,
+- `PhysicsPaused` resource: `Prepare`, the property sync and the teleport part of `SyncToPhysics` run; `Step`,
   `SyncFromPhysics`, `Events` and `Breakables` skip; `PhysicsStep` does not advance; persistent forces are not
   applied and queued impulses are kept (not consumed) until a step runs; interpolation is frozen. Removals and
   creations in a paused `Prepare` can queue native activation events (constraint removal wakes bodies,
@@ -373,7 +373,8 @@ overturned for the reason above.
 **Context.** Jolt needs a job system; Bevy has its own thread pools. Determinism must hold for any worker
 count and any pool.
 
-**Decision.** `JoltSettings::jobs: JobSystemChoice { JoltPool { workers }, BevyCompute, SingleThreaded }`.
+**Decision.** `JoltSettings::with_jobs(JobSystemChoice { JoltPool { workers }, BevyCompute, SingleThreaded })`,
+read back with `jobs()`.
 Default `JoltPool` with `workers = available_parallelism - 1`, clamped to `1..=MAX_WORKER_THREADS`
 (`MAX_CONCURRENCY = MAX_WORKER_THREADS + 1`, oxijolt `world/settings.rs` line 102; setters at lines 174, 190
 and 205 [src][oj-settings]).
@@ -548,8 +549,10 @@ normal at `toi == 0`.
   one it is published with; a pending body is never `Live`. Removing the marker does not end a reported
   contact: its End still comes. Facts of a paused or invalid-timestep `Prepare` publish as maintenance batches
   with the next executed step.
-- Law 7's sensor, restitution and in-step transient cases cannot be authored through components until M7
-  (sensors and per-body properties); they are in-crate engine tests (section 4, row 7) until then.
+- Law 7's sensor, restitution and in-step transient cases could not be authored through components before M7;
+  they are in-crate engine tests (section 4, row 7). Since M7 the sensor and restitution cases also have App
+  rows through the `Sensor` and `Restitution` components (`tests/law_events_layers.rs`), next to the layer and
+  group rows; the engine cases stay as the in-step transient twins.
 
 ### D12. Layers and the mask question
 
@@ -561,8 +564,19 @@ No upstream issue exists for masks; this ADR decides whether one is needed.
 `CollisionLayer(ObjectLayer)` per body, creation-time. `CollisionGroup` is solver-only. A typed layer derive
 is later sugar.
 
+**Amended in M7 (oxijolt 1.5.0).** There is no `JoltLayers` type: the table is oxijolt's `CollisionLayers`,
+set with `JoltSettings::with_layers` and read back with `JoltSettings::layers()`. The plugin applies it with
+`WorldSettings::layers` (`world/settings.rs` line 227 [src][oj-settings]), so it replaces any table set on the
+`WorldSettings` given to `JoltSettings::new`, as `with_jobs` replaces its job system; the base table cannot be
+read back (pockerhead/oxijolt#11), so an optional override would leave `layers()` untruthful. An invalid table
+is `JoltInitError::World(WorldError::InvalidLayers(_))` at `JoltPlugin::new` (D15). `CollisionLayer` and
+`CollisionGroup` are live (D13): `BodyMut::set_object_layer` and `set_collision_group` (`body/properties.rs`
+lines 306 and 346 [src][oj-props]) keep the `BodyId` and wake the body (unless static) and every non-static
+body within the speculative contact distance, also with `DontActivate` (lines 463-476 [src][oj-props]), so no
+sleeper stays resting on a body it no longer collides with. Law 7 App rows: `tests/law_events_layers.rs`.
+
 No mask issue now: every combination the user declares at startup compiles into table rows. The missing
-runtime piece is changing a body's layer at all (pockerhead/oxijolt#8). If runtime masks are wanted later, the
+runtime piece was changing a body's layer at all (pockerhead/oxijolt#8, shipped in 1.5.0 and wrapped in M7). If runtime masks are wanted later, the
 issue wording is: "Expose Jolt's `ObjectLayerPairFilterMask` / `BroadPhaseLayerInterfaceMask` /
 `ObjectVsBroadPhaseLayerFilterMask` as an alternative `CollisionLayers` mode in which an `ObjectLayer` packs a
 group and a mask, so bodies can use membership/filter masks without one table row per combination."
@@ -575,17 +589,17 @@ group and a mask, so bodies can use membership/filter masks without one table ro
 
 **Gate.** Law 7 (pairs filter contacts and queries), M7 acceptance.
 
-### D13. Creation-time properties (waiting on pockerhead/oxijolt#8)
+### D13. Body properties, at creation and live (pockerhead/oxijolt#8)
 
 **Context.** oxijolt 1.4 has no setters after creation for several body properties; the upstream issue #8
 tracks them. This is "waiting on #8", not a permanent limit.
 
 **Decision.** `Friction`, `Restitution`, `CollisionLayer`, `GravityScale`, `Sensor`, `Ccd` (motion quality),
 `Damping` and `CollisionGroup` are read at creation (oxijolt `body.rs` lines 345, 353, 361, 370, 379, 445, 454,
-525 and 573 [src][oj-body]). A live change gives an `UnsupportedLiveChange { entity, property }` message once
-per change (change detection, not a per-tick scan), with no silent recreation: recreation would change the
-`BodyId` and drop constraints, contacts and sleep state. When #8 is released, each property becomes live with
-a CHANGELOG entry. Velocities are `LinearVelocity` and `AngularVelocity`
+525 and 573 [src][oj-body]). Until M7 the plan was that a live change gives an
+`UnsupportedLiveChange { entity, property }` message once per change; with oxijolt 1.5.0 every property is
+live instead (amendment below, recorded in `CHANGELOG.md`), and no such message exists. Never a silent
+recreation: recreation would change the `BodyId` and drop constraints, contacts and sleep state. Velocities are `LinearVelocity` and `AngularVelocity`
 (Avian [PR #958](https://github.com/avianphysics/avian/pull/958), which would merge them, is noted).
 
 **Alternatives.**
@@ -599,8 +613,51 @@ only the behaviour.
 **Gate.** M7 acceptance: a live change emits the message and the `BodyId` is unchanged.
 
 **Note (oxijolt 1.5.0).** The setters #8 asks for now exist, the object layer of D12 among them
-(`BodyMut::set_friction` to `set_is_sensor`, oxijolt `body/properties.rs` lines 158-402 [src][oj-props]).
-They are wrapped in M7; D12 and D13 stand as written until then.
+(`BodyMut::set_friction` to `set_is_sensor`, oxijolt `body/properties.rs` lines 158-476 [src][oj-props]).
+They are wrapped in M7, which amends the decision as follows.
+
+**Amended in M7 (oxijolt 1.5.0).** Every property is read at creation and applied live; there is no
+`UnsupportedLiveChange`, since oxijolt 1.5 has a setter for each.
+- Components: `Friction`, `Restitution`, `CollisionLayer`, `GravityScale`, `Sensor`, `Ccd`, `Damping { linear,
+  angular }`, `CollisionGroup`, and `Mass` (kg; game gap G2). A body without one gets oxijolt's default; the
+  mass then is the shape's at 1000 kg/m³ (`body.rs` lines 384-400 [src][oj-body]). There is no density
+  component: the default density is the shape's, and `Mass` overrides the total.
+- Live path: one system in `SyncToPhysics`, before the input sync, scans live bodies in raw-id order, compares
+  each field by bits with the value Jolt holds and calls only the setter of a changed field
+  (`body/properties.rs` lines 158-476 [src][oj-props]), on the same `BodyId`, also on ticks that do not step.
+  A removal applies the default again. No body is recreated, so constraints, contacts and sleep state stay.
+- `Mass` goes through `BodyMut::set_shape(creation shape, Some(mass) or None, activation)` (`body/structure.rs`
+  lines 209-294 [src][oj-structure]) with the shape the body was created with (the plugin keeps it), so a
+  replaced `Collider` does not change the native shape. oxijolt has no mass-only setter; this path refuses,
+  changing nothing, a body under a constraint (`UsedByConstraint`) and a body with forces or torques added
+  since the last step (`InvalidValue`, lines 193-201 [src][oj-structure]). The system runs before the input
+  sync adds persistent forces, so `ExternalForce` does not block it. A refusal is the typed
+  `BodyInputError::Mass` diagnostic, reported once per request and error and retried on later ticks while the
+  request differs, since the constraint or loads may go away. Mass applies to kinematic bodies too (kept for
+  when they become dynamic).
+- Refusals of the other setters are typed `BodyInputError` variants, one per field (the two damping fields
+  separately: oxijolt accepts or refuses each on its own, `body/properties.rs` lines 219-243), reported once
+  per request and not retried until the request changes. Jolt refuses `Sensor` and `Ccd` together, so their
+  refusals are keyed on both, and the plugin orders the two setters so a body can switch between them in one
+  tick.
+- Static bodies: `GravityScale`, `Damping`, `Ccd` and `Mass` are ignored on a body created `RigidBody::Static`,
+  at creation and live, whatever their value. This is not the rejected "silent no-op": the values have no
+  native meaning on a static body (no motion properties; the setters fail with `CannotMove`,
+  `body/properties.rs` lines 195-198, and `set_shape` ignores a static's mass, `body/structure.rs` lines
+  175-176). Friction, restitution, layer, group and sensor apply to every motion type.
+- Wake: value setters (friction, restitution, gravity factor, damping, motion quality) wake nothing. Layer,
+  group, sensor and mass changes wake the body (unless static) and the non-static bodies near it, also with
+  `DontActivate` (`body/properties.rs` lines 306-323 and 463-476, `body/structure.rs` lines 276-292); writing
+  the same value again wakes nothing. Toggling the sensor flag and every successful `set_shape` make earlier
+  `WorldState` snapshots unrestorable.
+- Restore order (oxijolt #8, variant B): body properties are not in `WorldState`. Any future restore path sets
+  object layer and collision group before `restore_state` and re-applies the value properties after it, and is
+  proven by a law test. M7 adds no restore API.
+
+The gate becomes: each property is read at creation and changes live with the `BodyId`, constraints and
+contacts kept (`tests/law_properties.rs`, `law_properties_live.rs`, `law_properties_wake.rs`,
+`src/engine/tests/properties.rs`, `src/systems/property_tests.rs`), law 4 includes a live-properties scene,
+and law 7 has the layer, group, sensor and restitution rows.
 
 ### D14. Ownership, escape hatch, features, dependencies
 
@@ -709,7 +766,8 @@ N = 0                   no Prepare: despawns since the last tick stay PendingRem
 N = 1                   one pass of the chain
 N = 3                   three passes; each tick removes only what was queued before its Prepare
 Time<Virtual> paused    delta 0, N = 0 every frame; interpolation frozen; removals stay pending
-PhysicsPaused           Prepare and the teleport part of SyncToPhysics run (removals become native);
+PhysicsPaused           Prepare, property sync and the teleport part of SyncToPhysics run (removals
+                        become native, property changes apply);
                         Step, SyncFromPhysics, Events, Breakables skip; PhysicsStep unchanged;
                         Prepare drains take_events into maintenance facts for the next Events run
 ```
@@ -727,10 +785,10 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 1 | Ordering, `src/engine/tests/ordering.rs` (in-crate) | same pending set in permuted arrival orders gives the same ids; `Stable` before `Spawn`; duplicate `StableId` diagnostic; index reuse | sort by arrival order |
 | 2 | Removal closure, `src/engine/tests/removal.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids | drop the reverse-reference step; remove bodies before constraints |
 | 3 | No orphans, `tests/law_no_orphans.rs` | seeded spawn/despawn/remove/re-add sequences of bodies, joints, couplings, compound children, hierarchy despawn, joint and body in the same frame in both orders, creation failure, `Time<Virtual>` paused despawn, zero-tick updates, `PhysicsPaused`; D5 clauses (1)-(4) after every update, via read-only diagnostics | skip the removal hook; skip the coupling closure |
-| 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
+| 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, live property changes (M7) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
-| 7 | Events and queries, `tests/law_events_queries.rs`; until M7 the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients) | start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through |
+| 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients) | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
 | 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing | remove the revision guard; commit the parent rebuild before body creation succeeds |
 | 9 | Interpolation, `tests/law_interpolation.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses | remove the restore; skip the history shift on unchanged ticks |
 | 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; `substeps > 1` and non-fixed kinds rejected; standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
@@ -769,8 +827,8 @@ feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
 ## 6. Upstream dependencies
 
 Status checked on 2026-11-01 against the oxijolt 1.5.0 source (docs.rs source view) and with
-`gh issue view`. #4, #6, #7, #8 and #9 shipped in 1.5.0; their GitHub issues were still open on that date.
-#5 and #10 are open and not in 1.5.0. Released oxijolt 1.5.0 capability is stated in the decisions above;
+`gh issue view` (#11, filed later, checked on 2026-11-02). #4, #6, #7, #8 and #9 shipped in 1.5.0; their
+GitHub issues were still open on that date. #5, #10 and #11 are open and not in 1.5.0. Released oxijolt 1.5.0 capability is stated in the decisions above;
 nothing here relies on unreleased work. Shipped means available in oxijolt, not yet wrapped by the plugin:
 each one is wrapped by the milestone of the decision it affects.
 
@@ -780,9 +838,10 @@ each one is wrapped by the milestone of the decision it affects.
 | [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | open; no wasm target (oxijolt-sys `build/targets.rs` lines 78-82 [src][sys-targets]) |
 | [pockerhead/oxijolt#6](https://github.com/pockerhead/oxijolt/issues/6) | Soft body skinned constraints | soft body (later) | shipped: `SoftBodyInvBind`, `SoftBodySkinWeight`, `SoftBodySkinned` (`soft_body/skin.rs` lines 58, 132 and 175 [src][oj-skin]) |
 | [pockerhead/oxijolt#7](https://github.com/pockerhead/oxijolt/issues/7) | Expose per-constraint solver overrides | D9 | shipped: `constraint_priority`, `velocity_steps_override`, `position_steps_override` and their setters (`constraint/solver.rs` lines 73, 92 and 103; setters at lines 175, 186 and 198 [src][oj-solver]) |
-| [pockerhead/oxijolt#8](https://github.com/pockerhead/oxijolt/issues/8) | Runtime setters for body properties | D12, D13 | shipped: `BodyMut` setters (`body/properties.rs` lines 158-402 [src][oj-props]); wrapped in M7 |
+| [pockerhead/oxijolt#8](https://github.com/pockerhead/oxijolt/issues/8) | Runtime setters for body properties | D12, D13 | shipped: `BodyMut` setters (`body/properties.rs` lines 158-476 [src][oj-props]); wrapped in M7 (D12, D13 amended) |
 | [pockerhead/oxijolt#9](https://github.com/pockerhead/oxijolt/issues/9) | Public getter for the constraints a gear / rack-and-pinion references | D4 removal closure | shipped: `gear1_constraint`, `gear2_constraint`, `pinion_constraint`, `rack_constraint` (`constraint/coupling.rs` lines 256-267 and 449-462 [src][oj-coupling]) |
 | [pockerhead/oxijolt#10](https://github.com/pockerhead/oxijolt/issues/10) | Read back the job system and concurrency a PhysicsWorld was created with | law 4 gate (D8) | open; the gate cannot prove that the Pool4 and Single rows run on different job systems |
+| [pockerhead/oxijolt#11](https://github.com/pockerhead/oxijolt/issues/11) | WorldSettings read-only getters (limits, gravity, layers, solver steps, slop) | D8, D15 `JoltSettings::world()` | open; `world()` returns the opaque base settings |
 
 ## 7. Milestones
 
@@ -807,7 +866,9 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
 - **M6 Events** (M3): D11 messages, active-pair set, raw batches, tombstones, maintenance facts. AC: the contact
   matrix.
 - **M7 Layers and properties** (M3): D12, D13. AC: pairs filter contacts and queries; a live change emits the
-  message, `BodyId` unchanged. Re-check #8 first.
+  message, `BodyId` unchanged. Re-check #8 first. (Done with #8 shipped: properties and mass are live through
+  oxijolt's setters with the `BodyId` kept, refusals are typed messages, D12 and D13 amended; `JoltSettings`
+  has read-only getters; queries are filtered once M11 exists.)
 - **M8 Joints** (M2, M3): fixed, point, hinge, slider, distance, six-DOF; gear, rack and pinion, pulley;
   reference graph, `JointImpulses` per kind, orphan handling. AC: creation order (references before
   couplings), every removal permutation including anchor-only and hinge-only removal under a gear or rack, no

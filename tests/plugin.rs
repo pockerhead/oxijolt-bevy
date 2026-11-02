@@ -2,11 +2,18 @@
 
 use std::error::Error;
 
+use bevy::ecs::message::Messages;
 use bevy::ecs::schedule::{InternedScheduleLabel, LogLevel, ScheduleBuildSettings, ScheduleLabel};
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use oxijolt::{PhysicsWorld, WorldError, WorldSettings};
-use oxijolt_bevy::{JoltInitError, JoltPlugin, JoltSettings, JoltWorld, PhysicsStep};
+use oxijolt::{
+    BodyError, BroadPhaseLayer, CollisionLayers, ObjectLayer, PhysicsWorld, WorldError,
+    WorldSettings,
+};
+use oxijolt_bevy::{
+    BodyCreationError, BodyCreationFailed, Collider, CollisionLayer, JobSystemChoice,
+    JoltInitError, JoltPlugin, JoltSettings, JoltWorld, PhysicsStep, RigidBody,
+};
 
 /// Exactly representable and finite, so the world accepts it unchanged.
 const GRAVITY: oxijolt::Vec3 = oxijolt::Vec3::new(0.5, -7.25, 0.125);
@@ -120,4 +127,122 @@ fn second_plugin_in_one_app_panics() {
         .add_plugins(MinimalPlugins)
         .add_plugins(first)
         .add_plugins(second);
+}
+
+/// Three object layers on two broad-phase layers; every pair collides.
+fn three_layers() -> CollisionLayers {
+    let mut layers = CollisionLayers::new(2);
+    let ground = layers.add_object_layer(BroadPhaseLayer::NON_MOVING);
+    let moving = layers.add_object_layer(BroadPhaseLayer::MOVING);
+    let third = layers.add_object_layer(BroadPhaseLayer::MOVING);
+    layers
+        .enable_collision(ground, moving)
+        .enable_collision(moving, moving)
+        .enable_collision(ground, third)
+        .enable_collision(moving, third);
+    layers
+}
+
+#[test]
+fn settings_getters_return_what_the_builders_set() -> Result<(), Box<dyn Error>> {
+    let default = JoltSettings::default();
+    assert_eq!(default.jobs(), JobSystemChoice::default());
+    assert_eq!(default.substeps(), 1);
+    assert_eq!(default.layers(), &CollisionLayers::default());
+
+    let settings = JoltSettings::new(WorldSettings::default().gravity(GRAVITY))
+        .with_jobs(JobSystemChoice::SingleThreaded)
+        .with_substeps(3)
+        .with_layers(three_layers());
+    assert_eq!(settings.jobs(), JobSystemChoice::SingleThreaded);
+    assert_eq!(settings.substeps(), 3);
+    assert_eq!(settings.layers(), &three_layers());
+    assert_eq!(settings.layers().object_layer_count(), 3);
+    // The base world settings come back as given: a world built from them has their gravity.
+    let world = PhysicsWorld::new(settings.world().clone())?;
+    assert_eq!(world.gravity().y.to_bits(), GRAVITY.y.to_bits());
+
+    let pool = settings.with_jobs(JobSystemChoice::JoltPool { workers: 3 });
+    assert_eq!(pool.jobs(), JobSystemChoice::JoltPool { workers: 3 });
+    Ok(())
+}
+
+/// Spawns one dynamic sphere in `layer` and runs one fixed tick; returns the native body count
+/// and the creation failures.
+fn create_in_layer(
+    settings: JoltSettings,
+    layer: ObjectLayer,
+) -> Result<(u32, Vec<BodyCreationError>), JoltInitError> {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(JoltPlugin::new(settings)?)
+        .insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+    app.world_mut().spawn((
+        RigidBody::Dynamic,
+        Collider::sphere(0.5).expect("a valid sphere"),
+        CollisionLayer(layer),
+    ));
+    app.update(); // the first update only starts the clock
+    app.update(); // one fixed tick: the body is created or refused
+    assert_eq!(
+        app.world().resource::<PhysicsStep>().get(),
+        1,
+        "GATE broken: one fixed tick expected"
+    );
+    let messages = app.world().resource::<Messages<BodyCreationFailed>>();
+    let failures = messages
+        .get_cursor()
+        .read(messages)
+        .map(|failed| failed.error)
+        .collect();
+    Ok((app.world().resource::<JoltWorld>().body_count(), failures))
+}
+
+#[test]
+fn layers_setting_replaces_world_layers() -> Result<(), JoltInitError> {
+    let third = ObjectLayer::new(2);
+    let world = WorldSettings::default().layers(three_layers());
+
+    // The plugin's default table replaces the world's three-layer table.
+    let (count, failures) = create_in_layer(JoltSettings::new(world.clone()), third)?;
+    assert_eq!(count, 0);
+    assert_eq!(
+        failures,
+        [BodyCreationError::Native(BodyError::UnknownObjectLayer(
+            third
+        ))]
+    );
+
+    let (count, failures) =
+        create_in_layer(JoltSettings::new(world).with_layers(three_layers()), third)?;
+    assert_eq!(count, 1);
+    assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}
+
+#[test]
+fn invalid_layer_tables_give_typed_init_errors() {
+    let no_object_layers = CollisionLayers::new(2);
+
+    let mut missing_pair_layer = CollisionLayers::new(1);
+    let only = missing_pair_layer.add_object_layer(BroadPhaseLayer::new(0));
+    missing_pair_layer.enable_collision(only, ObjectLayer::new(1));
+
+    let mut missing_broad_phase = CollisionLayers::new(1);
+    missing_broad_phase.add_object_layer(BroadPhaseLayer::new(1));
+
+    for (name, layers) in [
+        ("no object layers", no_object_layers),
+        ("pair names a missing layer", missing_pair_layer),
+        ("missing broad-phase layer", missing_broad_phase),
+    ] {
+        let result = JoltPlugin::new(JoltSettings::default().with_layers(layers));
+        assert!(
+            matches!(
+                result,
+                Err(JoltInitError::World(WorldError::InvalidLayers(_)))
+            ),
+            "{name}: {result:?}"
+        );
+    }
 }

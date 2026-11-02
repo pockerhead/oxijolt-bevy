@@ -42,17 +42,19 @@ pub enum Scene {
     KinematicAndTeleport,
     ForcesAndImpulses,
     DeferredColliders,
+    LiveProperties,
 }
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 6] = [
+    pub const ALL: [Scene; 7] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
         Scene::KinematicAndTeleport,
         Scene::ForcesAndImpulses,
         Scene::DeferredColliders,
+        Scene::LiveProperties,
     ];
 
     pub fn name(self) -> &'static str {
@@ -63,6 +65,7 @@ impl Scene {
             Scene::KinematicAndTeleport => "kinematic_and_teleport",
             Scene::ForcesAndImpulses => "forces_and_impulses",
             Scene::DeferredColliders => "deferred_colliders",
+            Scene::LiveProperties => "live_properties",
         }
     }
 
@@ -118,7 +121,7 @@ impl Jobs {
 
     /// The plugin settings of this configuration; everything else is `JoltSettings::default()`.
     pub fn settings(self) -> JoltSettings {
-        JoltSettings::default().jobs(match self {
+        JoltSettings::default().with_jobs(match self {
             Jobs::Pool1 => JobSystemChoice::JoltPool { workers: 1 },
             Jobs::Pool4 => JobSystemChoice::JoltPool { workers: 4 },
             Jobs::Single => JobSystemChoice::SingleThreaded,
@@ -157,6 +160,15 @@ pub struct Request {
 }
 
 impl Request {
+    /// The plugin settings of the child: the job configuration's, with the scene's layer table.
+    pub fn settings(&self) -> JoltSettings {
+        let settings = self.jobs.settings();
+        match scenes::layers(self.scene) {
+            Some(layers) => settings.with_layers(layers),
+            None => settings,
+        }
+    }
+
     pub fn encode(&self) -> String {
         format!(
             "{},{},{},{},{}",

@@ -2,8 +2,8 @@
 //! impact estimate; every reported Start ends exactly once; only opted-in pairs are reported; a
 //! contact persists through sleep; removed bodies end in tombstones; a mid-contact opt-in gives one
 //! synthesized Start; maintenance facts of non-stepping ticks arrive with the next step; messages
-//! reach `Update` and `FixedUpdate` readers exactly once. Sensors, restitution and in-step
-//! transients are covered by the engine's own law-7 tests until colliders can author them.
+//! reach `Update` and `FixedUpdate` readers exactly once. Sensor, restitution and layer rows are in
+//! `law_events_layers.rs`; in-step transients are covered by the engine's own law-7 tests.
 
 mod events_support;
 mod support;
@@ -439,7 +439,7 @@ fn law7_opt_out_keeps_the_end() {
 
 #[test]
 fn law7_multi_substep_batch_reports_one_start_per_pair() {
-    let mut app = app(JoltSettings::default().substeps(4));
+    let mut app = app(JoltSettings::default().with_substeps(4));
     let floor = ground(&mut app, false);
     let a = ball(&mut app, Vec3::new(-2.0, 1.5, 0.0), true);
     let b = ball(&mut app, Vec3::new(2.0, 1.5, 0.0), true);
@@ -646,8 +646,9 @@ fn law7_pending_body_is_not_reported() {
 }
 
 /// A ball resting on a floor, nothing opted in; the ball gets the marker and, when `despawn_floor`,
-/// the floor is despawned between Prepare and Step of that same tick. Five ticks follow.
-fn opt_in_with_partner(despawn_floor: bool) -> (App, Entity, Entity) {
+/// the floor is despawned between Prepare and Step of that same tick. Five ticks follow. With
+/// `ball_first` the ball is spawned first, so it is body 1 of the pair and the floor body 2.
+fn opt_in_with_partner(despawn_floor: bool, ball_first: bool) -> (App, Entity, Entity) {
     let mut app = app(JoltSettings::default());
     app.init_resource::<DespawnAt>().add_systems(
         FixedPostUpdate,
@@ -655,8 +656,13 @@ fn opt_in_with_partner(despawn_floor: bool) -> (App, Entity, Entity) {
             .after(PhysicsSystems::Prepare)
             .before(PhysicsSystems::Step),
     );
-    let floor = ground(&mut app, false);
-    let ball = ball(&mut app, Vec3::new(0.0, 1.0, 0.0), false);
+    let (floor, ball) = if ball_first {
+        let ball = ball(&mut app, Vec3::new(0.0, 1.0, 0.0), false);
+        (ground(&mut app, false), ball)
+    } else {
+        let floor = ground(&mut app, false);
+        (floor, ball(&mut app, Vec3::new(0.0, 1.0, 0.0), false))
+    };
     update(&mut app, 1, 1);
     let ball_id = created(&mut app, ball);
     land(&mut app, ball_id);
@@ -678,7 +684,7 @@ fn opt_in_with_partner(despawn_floor: bool) -> (App, Entity, Entity) {
 
 #[test]
 fn law7_opt_in_with_a_pending_partner_synthesizes_nothing() {
-    let (app, floor, ball) = opt_in_with_partner(true);
+    let (app, floor, ball) = opt_in_with_partner(true, false);
     assert!(
         app.world().get_entity(floor).is_err(),
         "GATE broken: floor not despawned"
@@ -691,7 +697,44 @@ fn law7_opt_in_with_a_pending_partner_synthesizes_nothing() {
     let ends = ends_of(&app, ball);
     assert!(ends.is_empty(), "an End for an unreported pair: {ends:?}");
     // Witness after the verdict: without the despawn the same opt-in synthesizes one Start.
-    let (control, _, ball) = opt_in_with_partner(false);
+    let (control, _, ball) = opt_in_with_partner(false, false);
+    assert_eq!(
+        starts_of(&control, ball).len(),
+        1,
+        "GATE broken: the control synthesizes no Start"
+    );
+}
+
+#[test]
+fn law7_opt_in_with_a_pending_partner_as_body2_synthesizes_nothing() {
+    let (mut app, floor, ball) = opt_in_with_partner(true, true);
+    assert!(
+        app.world().get_entity(floor).is_err(),
+        "GATE broken: floor not despawned"
+    );
+    let starts = starts_of(&app, ball);
+    assert!(
+        starts.is_empty(),
+        "a Start names the pending partner: {starts:?}"
+    );
+    let ends = ends_of(&app, ball);
+    assert!(ends.is_empty(), "an End for an unreported pair: {ends:?}");
+    // Witnesses after the verdict: the stored pair has the ball as body 1 (the floor is body 2),
+    // and without the despawn the same opt-in synthesizes one Start.
+    let ball_id = created(&mut app, ball);
+    let mut pairs = 0;
+    for batch in log(&app).raw.iter().filter(|batch| !batch.is_maintenance()) {
+        for event in &batch.events().contacts {
+            if let oxijolt::ContactEvent::Added { manifold, .. } = event
+                && (manifold.pair.body1 == ball_id || manifold.pair.body2 == ball_id)
+            {
+                assert_eq!(manifold.pair.body1, ball_id, "GATE broken: floor is body 1");
+                pairs += 1;
+            }
+        }
+    }
+    assert!(pairs > 0, "GATE broken: no raw contact of the ball");
+    let (control, _, ball) = opt_in_with_partner(false, true);
     assert_eq!(
         starts_of(&control, ball).len(),
         1,

@@ -1,8 +1,9 @@
 //! Ownership tables: which owner key holds which native body and constraint.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use oxijolt::{AnyConstraintId, BodyId};
+use oxijolt::{AnyConstraintId, BodyId, Shape};
 
 use super::order::OrderKey;
 
@@ -38,6 +39,8 @@ pub(crate) struct BodySlot {
     pub(crate) state: SlotState,
     /// Whether the body was created static.
     pub(crate) is_static: bool,
+    /// The shape the body was created with, which a live mass change gives it again.
+    pub(crate) shape: Arc<Shape>,
 }
 
 /// Owned bodies, densely indexed by `BodyId::index()`, plus the reverse map by owner key.
@@ -49,7 +52,14 @@ pub(crate) struct BodyTable {
 
 impl BodyTable {
     /// Records a newly created live body.
-    pub(crate) fn insert(&mut self, id: BodyId, owner: u64, key: OrderKey, is_static: bool) {
+    pub(crate) fn insert(
+        &mut self,
+        id: BodyId,
+        owner: u64,
+        key: OrderKey,
+        is_static: bool,
+        shape: Arc<Shape>,
+    ) {
         let index = id.index() as usize;
         if self.slots.len() <= index {
             self.slots.resize_with(index + 1, || None);
@@ -64,6 +74,7 @@ impl BodyTable {
             key,
             state: SlotState::Live,
             is_static,
+            shape,
         });
         self.by_owner.insert(owner, id);
     }

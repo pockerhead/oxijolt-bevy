@@ -102,7 +102,7 @@ pub fn vec_bits(v: [f32; 3]) -> Vec<u64> {
 /// recorder and the scene.
 pub fn build(request: &Request) -> App {
     let plugins = support::compute_pool_plugins(request.jobs.compute_override());
-    let mut app = support::app_from(plugins, request.jobs.settings());
+    let mut app = support::app_from(plugins, request.settings());
     let pool_threads = ComputeTaskPool::get().thread_num();
     assert_eq!(
         pool_threads,

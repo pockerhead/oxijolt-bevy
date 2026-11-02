@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
     // `MinimalPlugins` first: `BevyCompute` needs the compute pool that `TaskPoolPlugin` creates.
     app.add_plugins(MinimalPlugins)
-        .add_plugins(JoltPlugin::new(JoltSettings::default().jobs(choice))?)
+        .add_plugins(JoltPlugin::new(JoltSettings::default().with_jobs(choice))?)
         // Four fixed ticks (64 Hz) per update, independent of the wall clock.
         .insert_resource(TimeUpdateStrategy::FixedTimesteps(4));
 

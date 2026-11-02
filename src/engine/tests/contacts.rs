@@ -1,6 +1,6 @@
 //! Law 7, events part, on the engine: the active-pair set turns real Jolt contact records into one
-//! start and at most one end per pair. Cases that need sensors, restitution or in-step transients
-//! live here until those properties can be authored through components.
+//! start and at most one end per pair. In-step transients live here; the sensor and restitution
+//! cases have App-level twins with the property components in `tests/law_events_layers.rs`.
 //!
 //! Every test checks its native input first (`GATE broken: ...`), then the facts, then witnesses
 //! that read the raw batches.

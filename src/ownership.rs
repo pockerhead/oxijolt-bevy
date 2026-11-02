@@ -10,6 +10,7 @@ use oxijolt::BodyId;
 
 use crate::components::RigidBody;
 use crate::engine::SpawnSeq;
+use crate::property_sync::{PropertyCache, ResolvedProperties};
 use crate::resource::JoltWorld;
 
 /// The native body an entity owns. Inserted only by `Prepare`, right after the native creation.
@@ -34,7 +35,7 @@ pub(crate) struct SpawnOrder(pub(crate) Option<SpawnSeq>);
 pub(crate) struct CreationFailed(pub(crate) CreationSignature);
 
 /// The bits of every creation input of a body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CreationSignature {
     pub(crate) motion: RigidBody,
     pub(crate) collider: [u32; 4],
@@ -49,6 +50,8 @@ pub(crate) struct CreationSignature {
     /// Whether `Transform`, `LinearVelocity` and `AngularVelocity` were present; the value bits of a
     /// missing one are zero, so presence alone tells a re-insert of zero values from absence.
     pub(crate) present: [bool; 3],
+    /// The property components resolved against `motion`.
+    pub(crate) properties: ResolvedProperties,
 }
 
 /// The bit cache of one live body (ADR 0001, D10): the motion type it was created with and the
@@ -69,6 +72,8 @@ pub(crate) struct BodySync {
     /// Which synced components were missing when `SyncToPhysics` last looked, so a removal is
     /// reported once per missing period.
     pub(crate) missing: Missing,
+    /// The property values Jolt holds and the refused property requests.
+    pub(crate) properties: PropertyCache,
 }
 
 impl BodySync {
@@ -83,6 +88,7 @@ impl BodySync {
             angular: signature.angular,
             rejected: Rejections::default(),
             missing: Missing::default(),
+            properties: PropertyCache::created(&signature.properties),
         }
     }
 }
