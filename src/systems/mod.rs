@@ -3,11 +3,15 @@
 #[cfg(test)]
 mod breakable_tests;
 mod breakables;
+#[cfg(test)]
+mod compound_tests;
 mod events;
 #[cfg(test)]
 mod joint_tests;
 mod prepare;
 mod prepare_breakables;
+mod prepare_compounds;
+mod prepare_detach;
 mod prepare_joint_solver;
 mod prepare_joints;
 mod properties;

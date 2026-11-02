@@ -1,13 +1,19 @@
 //! The plugin and its settings.
 
+use std::num::NonZeroU32;
 use std::sync::{Mutex, PoisonError};
 
 use bevy::app::{App, First, FixedPostUpdate, Plugin};
+use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::{message_update_system, signal_message_update_system};
 use bevy::ecs::schedule::IntoScheduleConfigs;
+use bevy::transform::components::Transform;
 use oxijolt::{CollisionLayers, PhysicsWorld, WorldSettings};
 
 use crate::breakables::{BreakableJointRejected, JointBroken, UnsupportedBreakable};
+use crate::components::StableId;
+use crate::compound_sync::{DirtyCompounds, member_input_removed, rigid_body_inserted};
+use crate::compounds::{CompoundRebuildFailed, DetachFailed, DetachQueue};
 use crate::diagnostics::{
     BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, JoltDiagnostics,
 };
@@ -36,12 +42,13 @@ use crate::systems::{
 /// comes from [`JoltSettings::with_jobs`], which replaces any job system set in `world`, and the
 /// collision layer table from [`JoltSettings::with_layers`], which replaces any table set in
 /// `world`. `JoltSettings::default()` uses `WorldSettings::default()`, one collision step per
-/// physics step, [`JobSystemChoice::default`], [`CollisionLayers::default`] and no cap on joint
-/// breaks per step.
+/// physics step, [`JobSystemChoice::default`], [`CollisionLayers::default`], no cap on joint
+/// breaks per step and a compound latency of one step.
 ///
 /// Every builder-set value reads back through a getter: [`jobs`](Self::jobs),
 /// [`substeps`](Self::substeps), [`layers`](Self::layers),
-/// [`max_breaks_per_step`](Self::max_breaks_per_step) and [`world`](Self::world).
+/// [`max_breaks_per_step`](Self::max_breaks_per_step),
+/// [`compound_latency`](Self::compound_latency) and [`world`](Self::world).
 ///
 /// ```
 /// use oxijolt_bevy::oxijolt::CollisionLayers;
@@ -61,6 +68,7 @@ pub struct JoltSettings {
     jobs: JobSystemChoice,
     layers: CollisionLayers,
     max_breaks_per_step: u32,
+    compound_latency: NonZeroU32,
 }
 
 impl Default for JoltSettings {
@@ -81,6 +89,7 @@ impl JoltSettings {
             jobs: JobSystemChoice::default(),
             layers: CollisionLayers::default(),
             max_breaks_per_step: u32::MAX,
+            compound_latency: NonZeroU32::MIN,
         }
     }
 
@@ -188,6 +197,41 @@ impl JoltSettings {
         self
     }
 
+    /// How many physics steps pass between a compound geometry's build request and its
+    /// publication; default 1.
+    ///
+    /// A compound body's geometry (its children, and the remainder and new body of a detach) is
+    /// built on Bevy's `AsyncComputeTaskPool` from a snapshot of its children. The build requested
+    /// at [`PhysicsStep`](crate::PhysicsStep) `n` is applied in the `Prepare` of the first tick at
+    /// `n + latency` or later, if the children did not change meanwhile (a newer request replaces
+    /// it). A build that has not finished by then is completed in that `Prepare`, so the result and
+    /// the tick it lands on depend only on the inputs, never on thread timing. A longer latency
+    /// gives the pool more time; with 1, a compound body appears, and an edit reaches Jolt, one
+    /// step after it was made. Without Bevy's `multi_threaded` feature the task pool runs a task
+    /// inside `spawn`, so the build happens in the `Prepare` that requests it.
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    /// use oxijolt_bevy::JoltSettings;
+    ///
+    /// assert_eq!(JoltSettings::default().compound_latency().get(), 1);
+    /// let latency = NonZeroU32::new(3).ok_or("zero")?;
+    /// let settings = JoltSettings::default().with_compound_latency(latency);
+    /// assert_eq!(settings.compound_latency().get(), 3);
+    /// # Ok::<(), &'static str>(())
+    /// ```
+    #[must_use]
+    pub fn with_compound_latency(mut self, latency: NonZeroU32) -> Self {
+        self.compound_latency = latency;
+        self
+    }
+
+    /// The compound build latency in physics steps, set by
+    /// [`with_compound_latency`](Self::with_compound_latency).
+    pub fn compound_latency(&self) -> NonZeroU32 {
+        self.compound_latency
+    }
+
     /// The job system the plugin applies, set by [`with_jobs`](Self::with_jobs).
     pub fn jobs(&self) -> JobSystemChoice {
         self.jobs
@@ -252,6 +296,7 @@ pub struct JoltPlugin {
     world: Mutex<Option<PhysicsWorld>>,
     substeps: u32,
     max_breaks_per_step: u32,
+    compound_latency: NonZeroU32,
 }
 
 impl JoltPlugin {
@@ -281,6 +326,7 @@ impl JoltPlugin {
             world: Mutex::new(Some(world)),
             substeps: settings.substeps,
             max_breaks_per_step: settings.max_breaks_per_step,
+            compound_latency: settings.compound_latency,
         })
     }
 }
@@ -302,8 +348,11 @@ impl Plugin for JoltPlugin {
             .insert_resource(StepConfig {
                 substeps: self.substeps,
                 max_breaks_per_step: self.max_breaks_per_step,
+                compound_latency: self.compound_latency,
             })
             .init_resource::<SpawnCounter>()
+            .init_resource::<DetachQueue>()
+            .init_resource::<DirtyCompounds>()
             .init_resource::<PhysicsStep>()
             .init_resource::<PhysicsPaused>()
             .init_resource::<JoltDiagnostics>()
@@ -321,6 +370,8 @@ impl Plugin for JoltPlugin {
             .add_message::<CollisionStart>()
             .add_message::<CollisionEnd>()
             .add_message::<StepEvents>()
+            .add_message::<CompoundRebuildFailed>()
+            .add_message::<DetachFailed>()
             .configure_sets(
                 FixedPostUpdate,
                 (
@@ -368,6 +419,10 @@ impl Plugin for JoltPlugin {
             .add_systems(
                 First,
                 reset_frame_counters.ambiguous_with(message_update_system),
-            );
+            )
+            .add_observer(member_input_removed::<ChildOf>)
+            .add_observer(member_input_removed::<Transform>)
+            .add_observer(member_input_removed::<StableId>)
+            .add_observer(rigid_body_inserted);
     }
 }

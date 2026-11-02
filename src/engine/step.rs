@@ -6,6 +6,7 @@ use oxijolt::{
     WorldEvents,
 };
 
+use super::compounds::BodyRevision;
 use super::world::Engine;
 
 /// The events taken from the world in one batch, stamped with the physics step they belong to.
@@ -21,6 +22,9 @@ pub(crate) struct StepFacts {
     pub(crate) persisted: bool,
     /// The events, in the world's canonical order.
     pub(crate) events: WorldEvents,
+    /// The bodies the contact records name and the bodies republished since their previous step,
+    /// ascending by raw id, with the geometry they had when the batch was recorded.
+    pub(crate) revisions: Vec<BodyRevision>,
 }
 
 /// The native state of one body: pose, linear velocity (m/s) and angular velocity (rad/s).
@@ -97,12 +101,14 @@ impl Engine {
         self.deactivated.sort_by_key(|id| id.to_raw());
         self.deactivated.dedup();
         self.breakables.admit_deactivated(&self.deactivated);
+        let revisions = self.body_revisions(&events, true);
         self.facts.push(StepFacts {
             step: stamp,
             maintenance: false,
             complete: report.is_complete(),
             persisted,
             events,
+            revisions,
         });
         Ok(report)
     }
@@ -112,12 +118,14 @@ impl Engine {
     pub(crate) fn drain_maintenance(&mut self, stamp: u64) {
         let events = self.world.take_events();
         if !events.is_empty() {
+            let revisions = self.body_revisions(&events, false);
             self.facts.push(StepFacts {
                 step: stamp,
                 maintenance: true,
                 complete: true,
                 persisted: false,
                 events,
+                revisions,
             });
         }
     }
@@ -222,6 +230,7 @@ mod tests {
             spawn: SpawnSeq(0),
             shape: Arc::new(Shape::new_sphere(0.5)?),
             settings: BodySettings::new_dynamic().linear_velocity(Vec3::new(0.01, 0.0, 0.0)),
+            compound: None,
         });
         engine.prepare();
         let ball = engine.body_of(1).ok_or("ball missing")?;
@@ -265,6 +274,7 @@ mod tests {
             spawn: SpawnSeq(0),
             shape: Arc::new(Shape::new_sphere(0.5)?),
             settings: BodySettings::new_dynamic().position(position),
+            compound: None,
         });
         engine.prepare();
         let ball = engine.body_of(7).ok_or("ball missing")?;

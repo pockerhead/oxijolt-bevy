@@ -1,6 +1,6 @@
 //! The joint half of `Prepare`: joint requests, their outcomes, the enabled toggle and live edits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::ecs::change_detection::{DetectChanges, Ref};
 use bevy::ecs::entity::Entity;
@@ -136,10 +136,16 @@ fn any_changed(refs: &JointRefs<'_>) -> bool {
 
 /// Builds the joint requests and the local rejections of this `Prepare`.
 ///
-/// A candidate rejected before is skipped while its component and `StableId` are unchanged and the
-/// entities it names resolve to the same live bodies and joints. Iteration order does not matter:
-/// the engine sorts by `(OrderKey, SpawnSeq)`, never by entity.
-pub(crate) fn gather_joints(world: &World, candidates: &mut JointCandidates) -> JointBatch {
+/// A candidate rejected before is skipped while its component and `StableId` are unchanged, the
+/// entities it names resolve to the same live bodies and joints, and none of its bodies is in
+/// `incoming` (entities that become bodies through a detach in this `Prepare`, before the joints
+/// are created). Iteration order does not matter: the engine sorts by `(OrderKey, SpawnSeq)`, never
+/// by entity.
+pub(crate) fn gather_joints(
+    world: &World,
+    candidates: &mut JointCandidates,
+    incoming: &BTreeSet<Entity>,
+) -> JointBatch {
     let engine = world.resource::<JoltWorld>().engine();
     let mut batch = JointBatch {
         requests: Vec::new(),
@@ -157,6 +163,10 @@ pub(crate) fn gather_joints(world: &World, candidates: &mut JointCandidates) -> 
         if let Some(JointRejected(previous)) = rejected
             && !changed
             && !stable_changed
+            && !authoring
+                .bodies()
+                .iter()
+                .any(|body| incoming.contains(body))
             && *previous == JointAttemptInputs::resolve(engine, stable, has_order, Some(&authoring))
         {
             continue;

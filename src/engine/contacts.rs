@@ -22,7 +22,7 @@ use std::mem;
 
 use oxijolt::{
     ActivationEvent, BodyId, CollisionEstimate, ContactEvent, ContactManifold, ContactSettings,
-    PhysicsWorld, SubShapeIdPair,
+    PhysicsWorld, SubShapeId, SubShapeIdPair,
 };
 
 use super::step::StepFacts;
@@ -107,6 +107,9 @@ pub(super) struct PairEntry {
     /// The owners of the two bodies when the entry was created; `None` for a body the engine does
     /// not own.
     pub(super) owners: [Option<u64>; 2],
+    /// The collider owners of the two sub-shapes, decoded against the bodies' geometry when the
+    /// entry was created or restarted; an end always names these.
+    pub(super) colliders: [Option<u64>; 2],
     /// Whether Jolt's contact cache holds the pair; false for a contact kept through sleep.
     pub(super) cached: bool,
     /// Whether a start was emitted for the contact, so an end is owed.
@@ -142,6 +145,9 @@ pub(crate) struct StartFact {
     pub(crate) pair: SubShapeIdPair,
     /// The owners of `pair.body1` and `pair.body2`.
     pub(crate) owners: [u64; 2],
+    /// The collider owners of `pair.sub_shape1` and `pair.sub_shape2`: a compound child's
+    /// collider, else the body's owner.
+    pub(crate) colliders: [u64; 2],
     /// The step that began the contact, or that published a synthesized start.
     pub(crate) step: u64,
     /// The geometry and impact; `NotRecorded` with `recorded_at <= step` for a synthesized start.
@@ -155,6 +161,8 @@ pub(crate) struct EndFact {
     pub(crate) pair: SubShapeIdPair,
     /// The owners of `pair.body1` and `pair.body2`, also of a removed body.
     pub(crate) owners: [u64; 2],
+    /// The collider owners its start named, also of a collider gone since.
+    pub(crate) colliders: [u64; 2],
     /// Whether each owner still holds that live body.
     pub(crate) live: [bool; 2],
     /// The step that ended the contact; for a removal, the step before the removal.
@@ -226,6 +234,24 @@ impl View<'_> {
     fn owners(&self, pair: &SubShapeIdPair) -> [Option<u64>; 2] {
         [pair.body1, pair.body2].map(|id| self.bodies.get(id).map(|slot| slot.owner))
     }
+
+    /// The collider owners of the pair's sub-shapes under the bodies' current geometry, in any
+    /// record state: a compound child's collider, else (a leaf body, or an id that leads to no
+    /// child) the body's owner. `None` for a body the engine does not own.
+    fn colliders(&self, pair: &SubShapeIdPair) -> [Option<u64>; 2] {
+        [(pair.body1, pair.sub_shape1), (pair.body2, pair.sub_shape2)]
+            .map(|(id, sub_shape)| self.collider(id, sub_shape))
+    }
+
+    /// The collider owner of one sub-shape, as [`colliders`](Self::colliders).
+    fn collider(&self, id: BodyId, sub_shape: SubShapeId) -> Option<u64> {
+        let slot = self.bodies.get(id)?;
+        let decoded = slot
+            .compound
+            .as_ref()
+            .and_then(|revision| revision.collider_of(sub_shape));
+        Some(decoded.unwrap_or(slot.owner))
+    }
 }
 
 /// The records of one key in one batch.
@@ -247,8 +273,19 @@ enum Candidate {
     Excursion {
         pair: SubShapeIdPair,
         owners: [Option<u64>; 2],
+        colliders: [Option<u64>; 2],
         record: Box<StartRecord>,
     },
+}
+
+impl Candidate {
+    /// The key of the contact.
+    fn key(&self) -> PairKey {
+        match self {
+            Self::Entry(key) => *key,
+            Self::Excursion { pair, .. } => pair_key(pair),
+        }
+    }
 }
 
 impl Engine {
@@ -484,6 +521,7 @@ impl ActivePairs {
             step,
             kind: IssueKind::MissingRemovedAfterRemoval,
         }));
+        self.rename(view, batch, step, &mut candidates, out);
 
         // Sleep and wake.
         let woken: Vec<PairKey> = self
@@ -523,6 +561,7 @@ impl ActivePairs {
         changed.clear();
 
         // Starts, ascending by key.
+        candidates.sort_by_key(Candidate::key);
         for candidate in candidates {
             match candidate {
                 Candidate::Entry(key) => {
@@ -531,7 +570,7 @@ impl ActivePairs {
                             view,
                             eligible,
                             entry.pair,
-                            entry.owners,
+                            [entry.owners, entry.colliders],
                             &entry.record,
                             step,
                             out,
@@ -541,18 +580,72 @@ impl ActivePairs {
                 Candidate::Excursion {
                     pair,
                     owners,
+                    colliders,
                     record,
                 } => {
+                    let names = [owners, colliders];
+                    let reported = emit_start(view, eligible, pair, names, &record, step, out);
                     let entry = PairEntry {
                         pair,
                         owners,
+                        colliders,
                         cached: false,
-                        reported: emit_start(view, eligible, pair, owners, &record, step, out),
+                        reported,
                         record: *record,
                     };
                     push_end(out, &entry, step, |id, owner| view.live(id, owner));
                 }
             }
+        }
+    }
+
+    /// Restarts the contacts whose key a republished geometry hands to another child.
+    ///
+    /// Jolt keeps a contact whose sub-shape ids are unchanged by a body's new shape without any
+    /// record, also when the child at that id is now another collider. For every entry of a body
+    /// republished since its previous step (`previous` in the batch's revisions) whose collider
+    /// names differ under the current geometry, an owed end is emitted with the old names and the
+    /// contact starts again under the new ones, with no estimate. Entries already (re)started in
+    /// this batch carry the current names and are skipped.
+    fn rename(
+        &mut self,
+        view: &View<'_>,
+        batch: &StepFacts,
+        step: u64,
+        candidates: &mut Vec<Candidate>,
+        out: &mut Published,
+    ) {
+        let republished: BTreeSet<u32> = batch
+            .revisions
+            .iter()
+            .filter(|revision| revision.previous.is_some())
+            .map(|revision| revision.id.to_raw())
+            .collect();
+        if republished.is_empty() {
+            return;
+        }
+        let started: BTreeSet<PairKey> = candidates
+            .iter()
+            .filter_map(|candidate| match candidate {
+                Candidate::Entry(key) => Some(*key),
+                Candidate::Excursion { .. } => None,
+            })
+            .collect();
+        for (key, entry) in &mut self.pairs {
+            if !names(key, &republished) || started.contains(key) {
+                continue;
+            }
+            let fresh = view.colliders(&entry.pair);
+            if fresh == entry.colliders {
+                continue;
+            }
+            if entry.reported {
+                push_end(out, entry, step, |id, owner| view.live(id, owner));
+                entry.reported = false;
+                entry.record.impact = StartImpact::NotRecorded;
+                candidates.push(Candidate::Entry(*key));
+            }
+            entry.colliders = fresh;
         }
     }
 
@@ -619,6 +712,7 @@ impl ActivePairs {
                         let entry = PairEntry {
                             pair: group.pair,
                             owners: view.owners(&group.pair),
+                            colliders: view.colliders(&group.pair),
                             cached: true,
                             reported: false,
                             record: StartRecord {
@@ -660,11 +754,14 @@ impl ActivePairs {
             {
                 continue;
             }
+            // An untold contact owes no end yet, so it takes the current geometry's names.
+            entry.colliders = view.colliders(&entry.pair);
             let mut record = entry.record.clone();
             record.impact = StartImpact::NotRecorded;
             out.starts.push(StartFact {
                 pair: entry.pair,
                 owners: [owner1, owner2],
+                colliders: collider_words(entry.colliders, [owner1, owner2]),
                 step,
                 record,
             });
@@ -673,17 +770,26 @@ impl ActivePairs {
     }
 }
 
+/// The collider words of a fact: each decoded collider, else the body's owner.
+fn collider_words(colliders: [Option<u64>; 2], owners: [u64; 2]) -> [u64; 2] {
+    [
+        colliders[0].unwrap_or(owners[0]),
+        colliders[1].unwrap_or(owners[1]),
+    ]
+}
+
 /// Emits a start when both owners hold their live bodies and either wants the pair reported;
-/// returns whether it did.
+/// returns whether it did. `names` holds the body owners, then the collider owners.
 fn emit_start(
     view: &View<'_>,
     eligible: &impl Fn(u64) -> bool,
     pair: SubShapeIdPair,
-    owners: [Option<u64>; 2],
+    names: [[Option<u64>; 2]; 2],
     record: &StartRecord,
     step: u64,
     out: &mut Published,
 ) -> bool {
+    let [owners, colliders] = names;
     let [Some(owner1), Some(owner2)] = owners else {
         return false;
     };
@@ -694,6 +800,7 @@ fn emit_start(
         out.starts.push(StartFact {
             pair,
             owners: [owner1, owner2],
+            colliders: collider_words(colliders, [owner1, owner2]),
             step,
             record: record.clone(),
         });
@@ -712,6 +819,7 @@ fn push_end(out: &mut Published, entry: &PairEntry, step: u64, live: impl Fn(Bod
     out.ends.push(EndFact {
         pair: entry.pair,
         owners: [owner1, owner2],
+        colliders: collider_words(entry.colliders, [owner1, owner2]),
         live: [
             live(entry.pair.body1, owner1),
             live(entry.pair.body2, owner2),

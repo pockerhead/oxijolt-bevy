@@ -164,7 +164,7 @@ fn side_entity(side: CollisionSide) -> Entity {
 }
 
 /// Encodes the tick's event stream: raw batches, then Ends, then Starts, then Brokens, each in
-/// reader order.
+/// reader order; collider entities enter as their scene labels.
 /// The side labels of each message go to `meta.probes` as `(step, index, "end_labels" or
 /// "start_labels", [label1, label2])`, outside the digest.
 fn record_events(
@@ -179,13 +179,15 @@ fn record_events(
     }
     let mut probes = Vec::new();
     for (index, end) in (0u32..).zip(messages.ends.read()) {
-        digests.push(events::end(end));
+        let colliders = [end.collider1, end.collider2].map(|e| label_of(&recording.meta, e));
+        digests.push(events::end(end, colliders));
         let labels =
             [end.side1, end.side2].map(|side| label_of(&recording.meta, side_entity(side)));
         probes.push((index, "end_labels", labels));
     }
     for (index, start) in (0u32..).zip(messages.starts.read()) {
-        digests.push(events::start(start));
+        let colliders = [start.collider1, start.collider2].map(|e| label_of(&recording.meta, e));
+        digests.push(events::start(start, colliders));
         let labels = [start.entity1, start.entity2].map(|entity| label_of(&recording.meta, entity));
         probes.push((index, "start_labels", labels));
     }

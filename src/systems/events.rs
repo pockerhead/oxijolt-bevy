@@ -51,6 +51,7 @@ fn step_events(facts: StepFacts) -> StepEvents {
         step: facts.step,
         maintenance: facts.maintenance,
         events: facts.events,
+        revisions: facts.revisions,
     }
 }
 
@@ -73,6 +74,8 @@ fn collision_end(end: &EndFact) -> Option<CollisionEnd> {
     Some(CollisionEnd {
         side1: side(end.owners[0], end.live[0])?,
         side2: side(end.owners[1], end.live[1])?,
+        collider1: owner_entity(end.colliders[0])?,
+        collider2: owner_entity(end.colliders[1])?,
         pair: end.pair,
         step: end.step,
     })
@@ -84,6 +87,8 @@ fn collision_start(start: StartFact) -> Option<CollisionStart> {
     Some(CollisionStart {
         entity1: owner_entity(start.owners[0])?,
         entity2: owner_entity(start.owners[1])?,
+        collider1: owner_entity(start.colliders[0])?,
+        collider2: owner_entity(start.colliders[1])?,
         pair: start.pair,
         step: start.step,
         normal: vec3_from_jolt(manifold.normal),

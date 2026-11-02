@@ -71,6 +71,17 @@ pub enum RigidBody {
 /// The shape is read once, when the native body is created. Replacing or removing the `Collider` of
 /// an entity that already has a native body is not applied to that body.
 ///
+/// A `Collider` without a [`RigidBody`] whose `ChildOf` is a root body (a `RigidBody` without
+/// `ChildOf`) is a child of that body's compound shape; deeper descendants are ignored. The
+/// compound holds the body's own collider first (if any), then the children ordered by
+/// [`StableId`], then by spawn order, each at its local `Transform` (a non-unit scale scales the
+/// child; the body itself stays unit-scale). Adding, removing, moving or replacing a child
+/// rebuilds the compound after
+/// [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps; a body whose
+/// first geometry is a compound is created then too. A child that cannot be built refuses the
+/// whole geometry with [`CompoundRebuildFailed`](crate::CompoundRebuildFailed), and the body keeps
+/// its last one. Children take every property from the body.
+///
 /// ```
 /// use bevy::math::Vec3;
 /// use oxijolt_bevy::Collider;

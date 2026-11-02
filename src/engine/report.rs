@@ -2,6 +2,7 @@
 
 use oxijolt::{AnyConstraintId, BodyError, BodyId, ConstraintError, ConstraintType};
 
+use super::compounds::{DetachOutcome, ShapeCommitOutcome};
 use super::order::StableId;
 
 /// Several objects of one creation batch share a stable identity. They were created in `SpawnSeq`
@@ -120,8 +121,9 @@ pub(crate) enum QueueError {
 
 /// What one prepare did. Every list is in execution order, which is the documented order: joint
 /// removals (couplings, then other constraints, each ascending raw id), body removals (ascending raw
-/// id), body creations (ascending `(key, spawn)`), joint creations (non-couplings, then couplings,
-/// each ascending `(key, spawn)`).
+/// id), body creations (ascending `(key, spawn)`), shape commits and detach transactions (each
+/// ascending parent `(key, spawn)`), joint creations (non-couplings, then couplings, each ascending
+/// `(key, spawn)`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PrepareReport {
     /// Joints removed natively, with their owners.
@@ -144,6 +146,10 @@ pub(crate) struct PrepareReport {
     pub(crate) duplicate_joint_stable_ids: Vec<DuplicateStableId>,
     /// Whether any record is still waiting for removal after this prepare.
     pub(crate) pending_after: bool,
+    /// The compound shape commits applied or refused.
+    pub(crate) shape_commits: Vec<ShapeCommitOutcome>,
+    /// The detach transactions run or refused.
+    pub(crate) detaches: Vec<DetachOutcome>,
 }
 
 /// The ownership tables compared with the native world. Every list is ascending by raw id.

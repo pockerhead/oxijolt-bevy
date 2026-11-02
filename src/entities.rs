@@ -2,7 +2,7 @@
 
 use bevy::ecs::entity::Entity;
 use bevy::ecs::system::{Query, Res, SystemParam};
-use oxijolt::{AnyConstraintId, BodyId};
+use oxijolt::{AnyConstraintId, BodyId, SubShapeId};
 
 use crate::joint_ownership::JointHandle;
 use crate::ownership::BodyHandle;
@@ -72,6 +72,17 @@ impl JoltEntities<'_, '_> {
     pub fn joint_of(&self, entity: Entity) -> Option<AnyConstraintId> {
         let id = self.joints.get(entity).ok()?.0;
         (self.world.engine().owner_of_joint(id) == Some(entity.to_bits())).then_some(id)
+    }
+
+    /// The collider entity that `sub_shape` of the live body `id` leads to: the compound child for
+    /// a compound body, the body's entity for a leaf body. Decoded against the body's current
+    /// geometry, so it is valid for ids taken since the last
+    /// [`PhysicsSystems::Prepare`](crate::PhysicsSystems::Prepare) (queries, the last step's
+    /// contacts). `None` as for [`entity_of`](Self::entity_of), or for an id that leads to no
+    /// child of the current geometry.
+    pub fn collider_of(&self, id: BodyId, sub_shape: SubShapeId) -> Option<Entity> {
+        self.entity_of(id)?;
+        Entity::try_from_bits(self.world.engine().collider_of(id, sub_shape)?)
     }
 
     /// The entity that owns the live joint `id`, or `None` (pending removal, stale, foreign or

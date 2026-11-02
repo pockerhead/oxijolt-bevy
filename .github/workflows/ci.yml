@@ -418,6 +418,74 @@ jobs:
       - name: Example breakables
         run: cargo run --locked --example breakables
 
+      - name: M10 compounds and detach (engine and systems)
+        run: |
+          for name in engine::tests::compounds::contacts_name_the_child_on_either_body_side \
+            engine::tests::compounds::a_republish_ends_the_old_child_and_starts_the_new_at_an_equal_key \
+            engine::tests::compounds::a_shape_commit_refuses_stale_unknown_and_constrained_bodies \
+            engine::tests::compounds::detach_creates_the_child_at_its_world_pose_then_shrinks_the_parent \
+            engine::tests::compounds::a_failed_detach_changes_nothing \
+            engine::tests::compounds::detach_refuses_moving_parents_per_motion_type \
+            engine::tests::compounds::detach_refuses_stale_empty_taken_missing_and_constrained_parents \
+            engine::tests::compounds::an_island_is_one_compound_body_at_the_parent_pose \
+            engine::tests::compounds::a_detach_after_a_commit_of_its_parent_in_one_prepare_is_stale \
+            engine::tests::compound_contacts::law7_compound_mid_contact_opt_in_names_the_child \
+            engine::tests::compound_contacts::law7_compound_excursion_names_the_child \
+            engine::tests::compound_contacts::law7_compound_contacts_resync_after_overflow_names_the_children \
+            compounds::tests::commands_queue_requests_in_apply_order \
+            compounds::tests::a_missing_target_writes_target_gone_instead_of_panicking \
+            systems::compound_tests::a_root_with_children_becomes_a_compound_body_at_its_eligibility_tick \
+            systems::compound_tests::a_child_edit_publishes_one_rebuild_after_the_latency \
+            systems::compound_tests::a_build_overtaken_at_its_eligibility_tick_is_dropped \
+            systems::compound_tests::an_unfinished_build_is_completed_inline_at_its_eligibility_tick \
+            systems::compound_tests::detach_collider_creates_a_body_at_the_child_world_pose \
+            systems::compound_tests::detach_island_moves_children_into_one_new_compound_body \
+            systems::compound_tests::detach_from_a_moving_parent_is_refused_before_any_build \
+            systems::compound_tests::a_joint_to_a_detached_child_is_created_in_the_detach_prepare; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+
+      - name: Law 8 compounds
+        run: |
+          for name in law_8_children_are_ordered_by_stable_id_then_spawn_order \
+            law_8_a_scaled_leaf_child_is_accepted_and_invalid_scales_refuse_the_geometry \
+            law_8_a_scaled_compound_root_is_refused_at_creation_and_live \
+            law_8_a_build_overtaken_before_its_eligibility_tick_is_dropped \
+            law_8_a_parent_publishes_at_most_one_geometry_per_tick \
+            law_8_detach_places_the_body_at_the_child_pose_at_rest_with_its_own_mass \
+            law_8_a_failed_detach_commits_nothing \
+            law_8_detach_from_a_moving_parent_is_refused_before_any_build \
+            law_8_constraints_block_rebuilds_and_detaches_with_their_list \
+            law_8_every_refusal_is_typed; do
+            bash ci/exact-test.sh "$name" --test law_compounds || exit 1
+          done
+          for name in law_8_a_root_collider_is_the_first_child \
+            law_8_member_inputs_removed_and_added_again_rebuild_the_compound \
+            law_8_a_child_moves_between_roots \
+            law_8_a_cloned_child_is_a_member_of_its_own \
+            law_8_a_root_whose_rigid_body_comes_back_gets_a_new_body \
+            law_8_despawning_a_root_removes_its_body_and_children \
+            law_8_contacts_name_the_child_collider_on_either_body_side \
+            law_8_a_joint_to_a_compound_child_is_created_when_the_child_detaches \
+            law_8_a_detach_whose_child_is_scaled_while_it_waits_is_refused \
+            law_8_a_detach_queued_before_the_parent_has_a_body_runs_after_its_creation; do
+            bash ci/exact-test.sh "$name" --test law_compounds_lifecycle || exit 1
+          done
+          for name in law_8_a_waiting_detach_whose_root_stops_being_a_root_is_refused \
+            law_8_a_waiting_island_whose_destination_changes_is_refused \
+            law_8_a_waiting_detach_whose_parent_becomes_moving_is_refused \
+            law_8_a_waiting_detach_whose_child_is_despawned_is_target_gone \
+            law_8_a_detach_on_a_root_that_cannot_get_a_body_is_refused; do
+            bash ci/exact-test.sh "$name" --test law_compounds_waiting || exit 1
+          done
+          bash ci/exact-test.sh law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once --test law_compounds_corpus || exit 1
+
+      - name: Law 3 no orphans with compounds
+        run: bash ci/exact-test.sh seeded_compound_sequences_keep_the_no_orphans_law --test law_no_orphans_compounds
+
+      - name: Example compounds
+        run: cargo run --locked --example compounds
+
       - name: Clippy (double-precision)
         run: cargo clippy --locked --all-targets --features double-precision -- -D warnings
 

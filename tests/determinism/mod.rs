@@ -28,7 +28,7 @@ pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
 pub const OUT_ENV: &str = "OXIJOLT_BEVY_LAW4_OUT";
 
 /// The report format version.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 
 /// The ignored test that runs one request in a child process.
 pub const CHILD_TEST: &str = "law4_child";
@@ -48,11 +48,12 @@ pub enum Scene {
     LiveProperties,
     Joints,
     BreakableTower,
+    Compounds,
 }
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 9] = [
+    pub const ALL: [Scene; 10] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
@@ -62,6 +63,7 @@ impl Scene {
         Scene::LiveProperties,
         Scene::Joints,
         Scene::BreakableTower,
+        Scene::Compounds,
     ];
 
     pub fn name(self) -> &'static str {
@@ -75,6 +77,7 @@ impl Scene {
             Scene::LiveProperties => "live_properties",
             Scene::Joints => "joints",
             Scene::BreakableTower => "breakable_tower",
+            Scene::Compounds => "compounds",
         }
     }
 
@@ -172,7 +175,7 @@ pub struct Request {
 
 impl Request {
     /// The plugin settings of the child: the job configuration's, with the request's substeps, the
-    /// scene's layer table and the scene's break cap.
+    /// scene's layer table, the scene's break cap and the scene's compound build latency.
     pub fn settings(&self) -> JoltSettings {
         let mut settings = self.jobs.settings().with_substeps(self.substeps);
         if let Some(layers) = scenes::layers(self.scene) {
@@ -180,6 +183,9 @@ impl Request {
         }
         if let Some(cap) = scenes::max_breaks_per_step(self.scene) {
             settings = settings.with_max_breaks_per_step(cap);
+        }
+        if let Some(latency) = scenes::compound_latency(self.scene) {
+            settings = settings.with_compound_latency(latency);
         }
         settings
     }

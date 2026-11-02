@@ -2,6 +2,7 @@
 
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::HookContext;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::world::DeferredWorld;
@@ -9,6 +10,7 @@ use bevy::log::error;
 use oxijolt::BodyId;
 
 use crate::components::RigidBody;
+use crate::compound_sync::{CompoundMember, mark_dirty};
 use crate::engine::SpawnSeq;
 use crate::property_sync::{PropertyCache, ResolvedProperties};
 use crate::resource::JoltWorld;
@@ -52,6 +54,8 @@ pub(crate) struct CreationSignature {
     pub(crate) present: [bool; 3],
     /// The property components resolved against `motion`.
     pub(crate) properties: ResolvedProperties,
+    /// The compound revision a compound body is created with; `None` for a leaf body.
+    pub(crate) compound: Option<u64>,
 }
 
 /// The bit cache of one live body (ADR 0001, D10): the motion type it was created with and the
@@ -143,15 +147,24 @@ pub(crate) fn assign_spawn_seq_hook(mut world: DeferredWorld, ctx: HookContext) 
 }
 
 /// `on_remove` of `RigidBody`: the native body goes with it, and a later re-add is a fresh attempt.
+/// A compound root loses its compound, and a child collider of a body may become its member.
 pub(crate) fn rigid_body_removed(mut world: DeferredWorld, ctx: HookContext) {
+    mark_dirty(&mut world, ctx.entity);
+    if let Some(parent) = world.get::<ChildOf>(ctx.entity).map(ChildOf::parent) {
+        mark_dirty(&mut world, parent);
+    }
     world
         .commands()
         .entity(ctx.entity)
         .try_remove::<(BodyHandle, BodySync, CreationFailed)>();
 }
 
-/// `on_remove` of `Collider`: a later re-add is a fresh creation attempt.
+/// `on_remove` of `Collider`: a later re-add is a fresh creation attempt, and a compound member
+/// leaves its parent's compound.
 pub(crate) fn collider_removed(mut world: DeferredWorld, ctx: HookContext) {
+    if let Some(parent) = world.get::<CompoundMember>(ctx.entity).map(|m| m.parent) {
+        mark_dirty(&mut world, parent);
+    }
     world
         .commands()
         .entity(ctx.entity)

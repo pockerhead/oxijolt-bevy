@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use oxijolt::{AnyConstraintId, BodyId, Shape};
 
+use super::compounds::CompoundRevision;
 use super::order::OrderKey;
 
 /// The lifecycle state of an ownership record.
@@ -39,8 +40,13 @@ pub(crate) struct BodySlot {
     pub(crate) state: SlotState,
     /// Whether the body was created static.
     pub(crate) is_static: bool,
-    /// The shape the body was created with, which a live mass change gives it again.
+    /// The body's current native shape, which a live mass change gives it again: the creation
+    /// shape, or the last published compound revision's.
     pub(crate) shape: Arc<Shape>,
+    /// The current compound revision; `None` for a leaf body. Updated together with `shape`.
+    pub(crate) compound: Option<Arc<CompoundRevision>>,
+    /// The compound revision of the body's last executed step.
+    pub(crate) stepped: Option<Arc<CompoundRevision>>,
 }
 
 /// Owned bodies, densely indexed by `BodyId::index()`, plus the reverse map by owner key.
@@ -59,6 +65,7 @@ impl BodyTable {
         key: OrderKey,
         is_static: bool,
         shape: Arc<Shape>,
+        compound: Option<Arc<CompoundRevision>>,
     ) {
         let index = id.index() as usize;
         if self.slots.len() <= index {
@@ -75,6 +82,8 @@ impl BodyTable {
             state: SlotState::Live,
             is_static,
             shape,
+            compound,
+            stepped: None,
         });
         self.by_owner.insert(owner, id);
     }

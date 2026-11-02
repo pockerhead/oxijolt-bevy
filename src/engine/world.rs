@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use oxijolt::{AnyConstraintId, BodyId, EventSettings, PhysicsWorld};
 
 use super::breakables::Breakables;
+use super::compounds::{DetachTxn, ShapeCommit};
 use super::contacts::ActivePairs;
 use super::request::{BodyRequest, JointRequest};
 use super::step::StepFacts;
@@ -44,6 +45,12 @@ pub(crate) struct Engine {
     pub(super) broad_phase_optimizations: u64,
     /// The breakable registry and the joints the last step made eligible.
     pub(super) breakables: Breakables,
+    /// Compound geometries waiting for the next prepare, in arrival order.
+    pub(super) shape_commits: Vec<ShapeCommit>,
+    /// Detach transactions waiting for the next prepare, in arrival order.
+    pub(super) detaches: Vec<DetachTxn>,
+    /// The compound bodies whose geometry was published since their last executed step.
+    pub(super) republished: BTreeSet<BodyId>,
 }
 
 impl Engine {
@@ -72,6 +79,9 @@ impl Engine {
             contacts: ActivePairs::default(),
             broad_phase_optimizations: 0,
             breakables: Breakables::default(),
+            shape_commits: Vec::new(),
+            detaches: Vec::new(),
+            republished: BTreeSet::new(),
         }
     }
 
@@ -132,6 +142,7 @@ mod tests {
                 spawn: SpawnSeq(owner),
                 shape: Arc::clone(&shape),
                 settings,
+                compound: None,
             });
         };
 

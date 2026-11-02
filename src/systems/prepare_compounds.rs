@@ -1,0 +1,775 @@
+//! The compound half of `Prepare`: member scans, detach admission, the deterministic build
+//! pipeline, shape commits and compound root creations, and the ECS side of their outcomes.
+//!
+//! Each `Prepare`, before the leaf body candidates:
+//! 1. roots that lost their body get a new incarnation; the roots marked dirty (hooks, observers,
+//!    changed members) are rescanned;
+//! 2. queued detach commands are validated against the fresh membership, and the active detach of
+//!    every root is checked again (target, members, scale, parent motion, destination);
+//! 3. every rescanned root whose wanted geometry changed requests one build on
+//!    `AsyncComputeTaskPool`, eligible at `PhysicsStep + latency`;
+//! 4. builds at their eligibility tick are applied in root `(key, spawn)` order if their
+//!    `(incarnation, revision)` is still the wanted one; an unfinished task is replaced by the
+//!    same pure build run inline, so the outcome never depends on thread timing;
+//! 5. roots whose body lacks the newest geometry queue a shape commit, roots without a body a
+//!    creation request; the waiting detaches of a root without a body that cannot get one (its
+//!    creation refused, or its geometry not built) are refused.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
+use std::sync::Arc;
+
+use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::{ChildOf, Children};
+use bevy::ecs::query::{Added, Changed, Has, Or, QueryState, With, Without};
+use bevy::ecs::world::World;
+use bevy::log::error;
+use bevy::tasks::AsyncComputeTaskPool;
+use bevy::tasks::futures::check_ready;
+use bevy::transform::components::Transform;
+
+use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
+use crate::compound_sync::{
+    Build, BuildInputs, Built, CompoundMember, CompoundRoot, DirtyCompounds, LeafInput,
+    MemberInput, Snapshot, Wanted, build,
+};
+use crate::compounds::{
+    CompoundError, CompoundRebuildFailed, DetachError, DetachFailed, DetachQueue,
+};
+use crate::diagnostics::{BodyCreationError, JoltDiagnostics};
+use crate::engine::{
+    BodyRequest, CompoundCommitError, DetachTxn, OrderKey, PrepareReport, ShapeCommit, SpawnSeq,
+};
+use crate::ownership::{BodyHandle, CreationFailed, CreationSignature, SpawnOrder};
+use crate::property_sync::PropertyQuery;
+use crate::resource::JoltWorld;
+use crate::systems::prepare::{Attempt, attempt, creation_signature};
+use crate::systems::prepare_detach::{
+    AdmittedDetach, PendingDetach, apply_detach, detach_error, motion_of, public_blockers,
+    queue_detach, revalidate, validate_detaches,
+};
+
+/// Child colliders of a body whose compound inputs changed since the last `Prepare`.
+pub(crate) type MemberChanges = QueryState<
+    (&'static ChildOf, Option<&'static CompoundMember>),
+    (
+        With<Collider>,
+        Without<RigidBody>,
+        Or<(
+            Changed<Collider>,
+            Changed<Transform>,
+            Changed<ChildOf>,
+            Changed<StableId>,
+            Added<SpawnOrder>,
+        )>,
+    ),
+>;
+
+/// Every compound root.
+pub(crate) type Roots = QueryState<Entity, With<CompoundRoot>>;
+
+/// Compound roots without a native body yet.
+pub(crate) type RootCandidates = QueryState<
+    (
+        Entity,
+        &'static RigidBody,
+        Option<&'static Collider>,
+        Option<&'static Transform>,
+        Option<&'static LinearVelocity>,
+        Option<&'static AngularVelocity>,
+        &'static SpawnOrder,
+        Option<&'static StableId>,
+        Has<ChildOf>,
+        Option<&'static CreationFailed>,
+        PropertyQuery,
+        &'static CompoundRoot,
+    ),
+    Without<BodyHandle>,
+>;
+
+/// The queries of the compound half of `Prepare`.
+pub(crate) type CompoundQueries<'a> =
+    (&'a mut MemberChanges, &'a mut Roots, &'a mut RootCandidates);
+
+/// The compound work of one `Prepare`.
+#[derive(Default)]
+pub(crate) struct CompoundBatch {
+    /// Creations of compound roots.
+    pub(crate) bodies: Vec<BodyRequest>,
+    /// The entity and creation signature of each compound root creation, by owner.
+    pub(crate) owners: Vec<(u64, Entity, CreationSignature)>,
+    /// Compound roots whose creation was rejected before any native call.
+    pub(crate) rejections: Vec<(Entity, CreationSignature, BodyCreationError)>,
+    /// Shape commits.
+    pub(crate) commits: Vec<ShapeCommit>,
+    /// Detach transactions.
+    pub(crate) detaches: Vec<DetachTxn>,
+    /// The entities that become bodies through a detach this `Prepare`.
+    pub(crate) incoming: BTreeSet<Entity>,
+    /// The detach transactions with what their success changes.
+    pub(crate) pending: Vec<PendingDetach>,
+    commit_roots: BTreeMap<u64, Entity>,
+    /// Refused detach commands.
+    pub(crate) detach_failed: Vec<DetachFailed>,
+    rebuild_failed: Vec<CompoundRebuildFailed>,
+    stale: u64,
+    late: u64,
+}
+
+/// The compound messages of one `Prepare`, written after the native pass.
+pub(crate) struct CompoundMessages {
+    detach_failed: Vec<DetachFailed>,
+    rebuild_failed: Vec<CompoundRebuildFailed>,
+}
+
+impl CompoundMessages {
+    /// Writes the messages.
+    pub(crate) fn write(self, world: &mut World) {
+        for message in self.rebuild_failed {
+            world.write_message(message);
+        }
+        for message in self.detach_failed {
+            world.write_message(message);
+        }
+    }
+}
+
+/// Runs the compound half of `Prepare` up to the native pass. `step` is the current
+/// [`PhysicsStep`](crate::PhysicsStep), `latency` the compound build latency.
+pub(crate) fn prepare_compounds(
+    world: &mut World,
+    (changes, roots, candidates): CompoundQueries<'_>,
+    step: u64,
+    latency: u64,
+) -> CompoundBatch {
+    let mut batch = CompoundBatch::default();
+    let mut touched = mem::take(&mut world.resource_mut::<DirtyCompounds>().0);
+    for (child_of, member) in changes.iter(world) {
+        touched.insert(child_of.parent());
+        if let Some(member) = member {
+            touched.insert(member.parent);
+        }
+    }
+    let existing: Vec<Entity> = roots.iter(world).collect();
+    for root in existing {
+        if lifecycle(world, root) {
+            touched.insert(root);
+        }
+    }
+    for &root in &touched {
+        refresh(world, root);
+    }
+    // Detaches of roots despawned or removed since the last `Prepare`, or just now by `refresh`.
+    let orphaned = mem::take(&mut world.resource_mut::<DetachQueue>().orphaned);
+    batch.detach_failed.extend(orphaned);
+    validate_detaches(world, &mut batch, &mut touched);
+    let mut waiting: Vec<Entity> = roots.iter(world).collect();
+    waiting.sort();
+    for root in waiting {
+        if refuse_invalid(world, root, &mut batch) {
+            touched.insert(root);
+        }
+    }
+    for &root in &touched {
+        request(world, root, step, latency, &mut batch);
+    }
+
+    let mut ordered: Vec<((OrderKey, SpawnSeq), Entity)> = roots
+        .iter(world)
+        .map(|root| (order_of(world, root), root))
+        .collect();
+    ordered.sort();
+    admit(world, &ordered, step, &mut batch);
+    reconcile(world, &ordered, candidates, &mut batch);
+
+    let mut diagnostics = world.resource_mut::<JoltDiagnostics>();
+    diagnostics.stale_compound_builds += batch.stale;
+    diagnostics.late_compound_builds += batch.late;
+    batch
+}
+
+/// The `(key, spawn)` of `entity`; entities without a spawn sequence sort last.
+pub(crate) fn order_of(world: &World, entity: Entity) -> (OrderKey, SpawnSeq) {
+    let stable = world.get::<StableId>(entity).map(|&id| id.into());
+    match world.get::<SpawnOrder>(entity).and_then(|order| order.0) {
+        Some(seq) => (OrderKey::new(stable, seq), seq),
+        None => (OrderKey::Spawn(SpawnSeq(u64::MAX)), SpawnSeq(u64::MAX)),
+    }
+}
+
+/// Detects a root that lost its body (a new incarnation) or, without a body, changed its own
+/// collider. Returns whether the root needs a rescan.
+fn lifecycle(world: &mut World, root: Entity) -> bool {
+    let has_handle = world.get::<BodyHandle>(root).is_some();
+    let collider = world.get::<Collider>(root).map(Collider::desc_bits);
+    let Some(mut state) = world.get_mut::<CompoundRoot>(root) else {
+        return false;
+    };
+    if state.has_body && !has_handle {
+        state.incarnation += 1;
+        state.has_body = false;
+        state.latest = None;
+        state.wanted = None;
+        return true;
+    }
+    !state.has_body && state.snapshot.leaf.as_ref().map(|leaf| leaf.desc) != collider
+}
+
+/// Rescans the members of `root`, keeps `CompoundMember` in step, and adds or drops its
+/// [`CompoundRoot`].
+fn refresh(world: &mut World, root: Entity) {
+    let Ok(entity) = world.get_entity(root) else {
+        return;
+    };
+    let is_root = entity.contains::<RigidBody>() && !entity.contains::<ChildOf>();
+    let body = entity.get::<BodyHandle>().map(|handle| handle.0);
+    let mut members = Vec::new();
+    if is_root && let Some(children) = entity.get::<Children>() {
+        for &child in &**children {
+            let Ok(child_ref) = world.get_entity(child) else {
+                continue;
+            };
+            if child_ref.contains::<RigidBody>() {
+                continue;
+            }
+            let (Some(collider), Some(seq)) = (
+                child_ref.get::<Collider>(),
+                child_ref.get::<SpawnOrder>().and_then(|order| order.0),
+            ) else {
+                continue;
+            };
+            let stable = child_ref.get::<StableId>().map(|&id| id.into());
+            members.push(MemberInput {
+                entity: child,
+                order: (OrderKey::new(stable, seq), seq),
+                desc: collider.desc_bits(),
+                shape: Arc::clone(collider.shape()),
+                pose: child_ref.get::<Transform>().copied(),
+            });
+        }
+    }
+    members.sort_by_key(|member| member.order);
+
+    let current_leaf = || {
+        entity.get::<Collider>().map(|collider| LeafInput {
+            entity: root,
+            desc: collider.desc_bits(),
+            shape: Arc::clone(collider.shape()),
+        })
+    };
+    let (leaf, old) = match world.get::<CompoundRoot>(root) {
+        Some(state) => {
+            let leaf = if state.has_body {
+                state.snapshot.leaf.clone()
+            } else {
+                current_leaf()
+            };
+            let old: Vec<Entity> = state.snapshot.members.iter().map(|m| m.entity).collect();
+            (leaf, Some((old, state.has_body)))
+        }
+        None if is_root && !members.is_empty() => {
+            // A leaf body that gains children keeps the shape it was created with as its leaf.
+            let leaf = match body {
+                Some(id) => {
+                    let engine = world.resource::<JoltWorld>().engine();
+                    match (engine.shape_of(id), current_leaf()) {
+                        (Some(shape), Some(leaf)) => Some(LeafInput {
+                            shape: Arc::clone(shape),
+                            ..leaf
+                        }),
+                        _ => None,
+                    }
+                }
+                None => current_leaf(),
+            };
+            (leaf, None)
+        }
+        None => return,
+    };
+
+    for member in &members {
+        let held = world.get::<CompoundMember>(member.entity).map(|m| m.parent);
+        if held != Some(root) {
+            world
+                .entity_mut(member.entity)
+                .insert(CompoundMember { parent: root });
+        }
+    }
+    let has_body = match &old {
+        Some((old, has_body)) => {
+            for &entity in old {
+                if members.iter().any(|m| m.entity == entity) {
+                    continue;
+                }
+                if world
+                    .get::<CompoundMember>(entity)
+                    .is_some_and(|m| m.parent == root)
+                    && let Ok(mut entity) = world.get_entity_mut(entity)
+                {
+                    entity.remove::<CompoundMember>();
+                }
+            }
+            *has_body
+        }
+        None => {
+            world.entity_mut(root).insert(CompoundRoot {
+                has_body: body.is_some(),
+                ..CompoundRoot::default()
+            });
+            body.is_some()
+        }
+    };
+    if !has_body && (!is_root || members.is_empty()) {
+        world.entity_mut(root).remove::<CompoundRoot>();
+        return;
+    }
+    if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
+        state.snapshot = Snapshot { leaf, members };
+    }
+}
+
+/// Refuses the active detach of `root` while it can no longer run, so the next one becomes
+/// active. Returns whether any was refused (the root then needs a new request).
+fn refuse_invalid(world: &mut World, root: Entity, batch: &mut CompoundBatch) -> bool {
+    let mut refused = false;
+    loop {
+        let Some(state) = world.get::<CompoundRoot>(root) else {
+            return refused;
+        };
+        let Some(front) = state.detaches.front().cloned() else {
+            return refused;
+        };
+        let Some(error) = revalidate(world, root, &front, &state.snapshot.members) else {
+            return refused;
+        };
+        batch.detach_failed.push(DetachFailed {
+            target: front.target(),
+            parent: Some(root),
+            error,
+        });
+        if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
+            state.detaches.pop_front();
+        }
+        refused = true;
+    }
+}
+
+/// Requests one build for `root` when its wanted geometry (its members and its active detach)
+/// differs from the last request and from the geometry it has.
+fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut CompoundBatch) {
+    let has_handle = world.get::<BodyHandle>(root).is_some();
+    let Some(mut state) = world.get_mut::<CompoundRoot>(root) else {
+        return;
+    };
+    let detach = if state.has_body && has_handle {
+        state.detaches.front().cloned()
+    } else {
+        None
+    };
+    if detach.is_none() {
+        if state
+            .latest
+            .as_ref()
+            .is_some_and(|(snapshot, _)| snapshot.same(&state.snapshot))
+        {
+            state.wanted = None;
+            return;
+        }
+        if state.snapshot.is_empty() {
+            state.wanted = None;
+            let key = (state.revision, CompoundError::EmptyParent);
+            if state.has_body && state.reported.as_ref() != Some(&key) {
+                state.reported = Some(key);
+                batch.rebuild_failed.push(CompoundRebuildFailed {
+                    parent: root,
+                    error: CompoundError::EmptyParent,
+                });
+            }
+            return;
+        }
+    }
+    if state
+        .wanted
+        .as_ref()
+        .is_some_and(|wanted| wanted.detach == detach && wanted.snapshot.same(&state.snapshot))
+    {
+        return;
+    }
+    state.revision += 1;
+    let revision = state.revision;
+    let inputs = Arc::new(BuildInputs {
+        revision,
+        snapshot: state.snapshot.clone(),
+        detach: detach.clone(),
+    });
+    let task = AsyncComputeTaskPool::try_get().map(|pool| {
+        let inputs = Arc::clone(&inputs);
+        pool.spawn(async move { build(&inputs) })
+    });
+    let incarnation = state.incarnation;
+    state.builds.push(Build {
+        incarnation,
+        revision,
+        eligible: step + latency,
+        inputs,
+        task,
+    });
+    let snapshot = state.snapshot.clone();
+    state.wanted = Some(Wanted {
+        revision,
+        snapshot,
+        detach,
+        resolved: false,
+    });
+}
+
+/// Takes the builds at their eligibility tick, in root order: the wanted one is applied (its
+/// task's result, or the same build inline when the task has not finished), the others are
+/// dropped as stale.
+fn admit(
+    world: &mut World,
+    ordered: &[((OrderKey, SpawnSeq), Entity)],
+    step: u64,
+    batch: &mut CompoundBatch,
+) {
+    let mut admitted = Vec::new();
+    let mut retry = Vec::new();
+    for &(order, root) in ordered {
+        let Some(mut state) = world.get_mut::<CompoundRoot>(root) else {
+            continue;
+        };
+        if state.builds.iter().all(|b| b.eligible > step) {
+            continue;
+        }
+        let incarnation = state.incarnation;
+        let wanted = state
+            .wanted
+            .as_ref()
+            .filter(|wanted| !wanted.resolved)
+            .map(|wanted| wanted.revision);
+        let (eligible, waiting): (Vec<Build>, Vec<Build>) = mem::take(&mut state.builds)
+            .into_iter()
+            .partition(|b| b.eligible <= step);
+        state.builds = waiting;
+        let mut chosen = None;
+        for candidate in eligible {
+            if candidate.incarnation == incarnation && Some(candidate.revision) == wanted {
+                chosen = Some(candidate);
+            } else {
+                batch.stale += 1;
+            }
+        }
+        let Some(mut chosen) = chosen else {
+            continue;
+        };
+        let ready = chosen
+            .task
+            .as_mut()
+            .filter(|task| task.is_finished())
+            .and_then(check_ready);
+        let result = ready.unwrap_or_else(|| {
+            batch.late += 1;
+            build(&chosen.inputs)
+        });
+        if let Some(wanted) = state.wanted.as_mut() {
+            wanted.resolved = true;
+        }
+        match (result, &chosen.inputs.detach) {
+            (Ok(Built::Rebuild(revision)), _) => {
+                state.latest = Some((chosen.inputs.snapshot.clone(), revision));
+            }
+            (Err(error), None) => {
+                let key = (chosen.revision, error);
+                if state.reported.as_ref() != Some(&key) {
+                    batch.rebuild_failed.push(CompoundRebuildFailed {
+                        parent: root,
+                        error: key.1.clone(),
+                    });
+                    state.reported = Some(key);
+                }
+            }
+            (
+                Ok(Built::Detach {
+                    remainder,
+                    output,
+                    local,
+                }),
+                Some(request),
+            ) => admitted.push(AdmittedDetach {
+                root,
+                order,
+                request: request.clone(),
+                snapshot: chosen.inputs.snapshot.clone(),
+                remainder,
+                output,
+                local,
+            }),
+            (Ok(Built::Detach { .. }), None) => {
+                error!("a rebuild of {root} produced a detach result");
+            }
+            (Err(error), Some(request)) => {
+                state.detaches.pop_front();
+                batch.detach_failed.push(DetachFailed {
+                    target: request.target(),
+                    parent: Some(root),
+                    error: detach_error(error, request.target()),
+                });
+                retry.push(root);
+            }
+        }
+    }
+    world.resource_mut::<DirtyCompounds>().0.extend(retry);
+    for detach in admitted {
+        queue_detach(world, detach, batch);
+    }
+}
+
+/// Queues a shape commit for every root whose body lacks its newest geometry, and a creation
+/// request for every compound root without a body. Refuses the waiting detaches of every root
+/// without a body that cannot get one with its current inputs.
+fn reconcile(
+    world: &mut World,
+    ordered: &[((OrderKey, SpawnSeq), Entity)],
+    candidates: &mut RootCandidates,
+    batch: &mut CompoundBatch,
+) {
+    let detaching: BTreeSet<Entity> = batch.pending.iter().map(|p| p.root).collect();
+    let mut properties = world.query::<(&RigidBody, PropertyQuery)>();
+    for &(order, root) in ordered {
+        if detaching.contains(&root) {
+            continue;
+        }
+        let (Some(state), Some(handle)) = (
+            world.get::<CompoundRoot>(root),
+            world.get::<BodyHandle>(root),
+        ) else {
+            continue;
+        };
+        let Some((_, latest)) = &state.latest else {
+            continue;
+        };
+        let current = world
+            .resource::<JoltWorld>()
+            .engine()
+            .compound_of(handle.0)
+            .map(|revision| revision.revision);
+        if current == Some(latest.revision) {
+            continue;
+        }
+        let mass = properties
+            .get(world, root)
+            .ok()
+            .and_then(|(&motion, item)| item.resolve(motion).mass)
+            .map(f32::from_bits);
+        let owner = root.to_bits();
+        batch.commits.push(ShapeCommit {
+            owner,
+            order,
+            revision: Arc::clone(latest),
+            mass,
+        });
+        batch.commit_roots.insert(owner, root);
+    }
+
+    let mut uncreated = BTreeSet::new();
+    for (
+        entity,
+        motion,
+        collider,
+        transform,
+        linear,
+        angular,
+        order,
+        stable,
+        has_parent,
+        failed,
+        properties,
+        state,
+    ) in candidates.iter(world)
+    {
+        let Some((_, latest)) = &state.latest else {
+            if build_failed(state) {
+                uncreated.insert(entity);
+            }
+            continue;
+        };
+        let signature = creation_signature(
+            *motion,
+            collider.map_or([0; 4], Collider::desc_bits),
+            (transform, linear, angular),
+            order,
+            stable,
+            has_parent,
+            properties.resolve(*motion),
+            Some(latest.revision),
+        );
+        if failed.is_some_and(|failed| failed.0 == signature) {
+            uncreated.insert(entity);
+            continue;
+        }
+        match attempt(
+            entity,
+            *motion,
+            (&latest.shape, Some(latest)),
+            (transform, linear, angular),
+            order,
+            stable,
+            has_parent,
+            &signature.properties,
+        ) {
+            Attempt::Request(request) => {
+                batch.owners.push((request.owner, entity, signature));
+                batch.bodies.push(request);
+            }
+            Attempt::Rejected(error) => {
+                uncreated.insert(entity);
+                batch.rejections.push((entity, signature, error));
+            }
+        }
+    }
+
+    for &(_, root) in ordered {
+        if !uncreated.contains(&root) {
+            continue;
+        }
+        let Some(mut state) = world.get_mut::<CompoundRoot>(root) else {
+            continue;
+        };
+        for request in mem::take(&mut state.detaches) {
+            batch.detach_failed.push(DetachFailed {
+                target: request.target(),
+                parent: Some(root),
+                error: DetachError::ParentNotCreated,
+            });
+        }
+    }
+}
+
+/// Whether a root without a body has no geometry and none on the way: its last build failed and
+/// nothing new is requested until its inputs change.
+fn build_failed(state: &CompoundRoot) -> bool {
+    !state.has_body
+        && state.builds.is_empty()
+        && state.wanted.as_ref().is_some_and(|wanted| wanted.resolved)
+}
+
+/// Applies the outcomes of the shape commits, compound creations and detach transactions of
+/// `report`: diagnostics, failures, and the ECS side of each committed detach.
+pub(crate) fn apply_compound_outcomes(
+    world: &mut World,
+    batch: CompoundBatch,
+    report: &PrepareReport,
+) -> CompoundMessages {
+    let CompoundBatch {
+        owners,
+        pending,
+        commit_roots,
+        mut detach_failed,
+        mut rebuild_failed,
+        ..
+    } = batch;
+    let mut rebuilds = 0;
+
+    for outcome in &report.shape_commits {
+        let Some(&root) = commit_roots.get(&outcome.owner) else {
+            continue;
+        };
+        let error = match &outcome.result {
+            Ok(_) => {
+                rebuilds += 1;
+                if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
+                    state.reported = None;
+                }
+                continue;
+            }
+            Err(CompoundCommitError::UsedByConstraint(list)) => {
+                CompoundError::UsedByConstraint(public_blockers(list))
+            }
+            Err(CompoundCommitError::Native(error)) => CompoundError::Native(*error),
+            // Retried at the next `Prepare`.
+            Err(_) => continue,
+        };
+        if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
+            let key = (outcome.revision, error);
+            if state.reported.as_ref() != Some(&key) {
+                rebuild_failed.push(CompoundRebuildFailed {
+                    parent: root,
+                    error: key.1.clone(),
+                });
+                state.reported = Some(key);
+            }
+        }
+    }
+
+    for &(owner, _) in &report.created_bodies {
+        let Some(&(_, entity, _)) = owners.iter().find(|(o, _, _)| *o == owner) else {
+            continue;
+        };
+        let Some(mut state) = world.get_mut::<CompoundRoot>(entity) else {
+            continue;
+        };
+        state.has_body = true;
+        // A detach queued before the body existed is requested at the next `Prepare`.
+        if !state.detaches.is_empty() {
+            world.resource_mut::<DirtyCompounds>().0.insert(entity);
+        }
+    }
+
+    for outcome in &report.detaches {
+        let Some(detach) = pending.iter().find(|p| {
+            p.root.to_bits() == outcome.parent && p.request.target().to_bits() == outcome.owner
+        }) else {
+            continue;
+        };
+        world.resource_mut::<DirtyCompounds>().0.insert(detach.root);
+        let error = match &outcome.result {
+            Ok(id) => {
+                rebuilds += 1;
+                apply_detach(world, detach, *id);
+                continue;
+            }
+            Err(error) => error,
+        };
+        if outcome.breach {
+            error!(
+                "detach from {}: the parent refused its remainder after the new body was created; \
+                 the new body was removed again",
+                detach.root
+            );
+        }
+        let error = match error {
+            CompoundCommitError::MovingParent(motion) => {
+                DetachError::MovingParent(motion_of(*motion))
+            }
+            CompoundCommitError::UsedByConstraint(list) => {
+                DetachError::UsedByConstraint(public_blockers(list))
+            }
+            CompoundCommitError::EmptyParent => DetachError::EmptyParent,
+            CompoundCommitError::Native(error) => DetachError::Native(*error),
+            // Not a refusal of the request: build it again at the next `Prepare`.
+            CompoundCommitError::MissingBody
+            | CompoundCommitError::Stale { .. }
+            | CompoundCommitError::OwnerTaken => {
+                if let Some(mut state) = world.get_mut::<CompoundRoot>(detach.root) {
+                    state.wanted = None;
+                }
+                continue;
+            }
+        };
+        if let Some(mut state) = world.get_mut::<CompoundRoot>(detach.root) {
+            state.detaches.pop_front();
+            state.wanted = None;
+        }
+        detach_failed.push(DetachFailed {
+            target: detach.request.target(),
+            parent: Some(detach.root),
+            error,
+        });
+    }
+
+    world.resource_mut::<JoltDiagnostics>().compound_rebuilds += rebuilds;
+    CompoundMessages {
+        detach_failed,
+        rebuild_failed,
+    }
+}

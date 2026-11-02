@@ -1,6 +1,7 @@
 //! `Prepare`: the tick decision, native removals and creations, and the handles they give.
 
 use std::collections::BTreeMap;
+use std::mem;
 use std::sync::Arc;
 
 use bevy::ecs::entity::Entity;
@@ -12,21 +13,26 @@ use bevy::log::{error, warn};
 use bevy::math::Vec3;
 use bevy::time::{Fixed, Time};
 use bevy::transform::components::Transform;
-use oxijolt::BodySettings;
+use oxijolt::{BodySettings, Shape};
 
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
+use crate::compound_sync::CompoundRoot;
 use crate::convert::{quat_to_jolt, translation_to_jolt, vec3_to_jolt};
 use crate::diagnostics::{
     BodyCreationError, BodyCreationFailed, BodyRemovalFailed, BodyRemovalFailure, JoltDiagnostics,
 };
 use crate::engine::{
-    BodyRequest, CreationError, CreationObject, Engine, NativeObject, OrderKey, RemovalError,
+    BodyRequest, CompoundRevision, CreationError, CreationObject, Engine, NativeObject, OrderKey,
+    RemovalError,
 };
 use crate::ownership::{BodyHandle, BodySync, CreationFailed, CreationSignature, SpawnOrder};
 use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsPaused, PhysicsStep, StepConfig, TickPlan};
 use crate::systems::prepare_breakables::{BreakableEntities, StaleBreakables, sync_breakables};
+use crate::systems::prepare_compounds::{
+    CompoundQueries, apply_compound_outcomes, prepare_compounds,
+};
 use crate::systems::prepare_joint_solver::{SolverJoints, StaleSolverJoints, sync_joint_solver};
 use crate::systems::prepare_joints::{
     JointCandidates, LiveJoints, apply_joint_outcomes, gather_joints, record_joint_diagnostics,
@@ -49,11 +55,11 @@ pub(crate) type Candidates = QueryState<
         Option<&'static CreationFailed>,
         PropertyQuery,
     ),
-    Without<BodyHandle>,
+    (Without<BodyHandle>, Without<CompoundRoot>),
 >;
 
 /// One body creation the ECS side asks for, or a rejection found before any native call.
-enum Attempt {
+pub(crate) enum Attempt {
     Request(BodyRequest),
     Rejected(BodyCreationError),
 }
@@ -77,12 +83,14 @@ pub(crate) fn prepare(
     joint_candidates: &mut JointCandidates,
     live_joints: &mut LiveJoints,
     (breakables, stale_breakables, solver_joints, stale_solver): JointOptionQueries<'_>,
+    compound_queries: CompoundQueries<'_>,
 ) -> Result {
     let paused = world.resource::<PhysicsPaused>().0;
     let dt = world
         .get_resource::<Time<Fixed>>()
         .map_or(0.0, |time| time.timestep().as_secs_f32());
     let substeps = world.resource::<StepConfig>().substeps;
+    let latency = u64::from(world.resource::<StepConfig>().compound_latency.get());
     let physics_step = world.resource::<PhysicsStep>().get();
     let check = Engine::check_step(dt, substeps);
     let steps = !paused && check.is_ok();
@@ -94,10 +102,16 @@ pub(crate) fn prepare(
     };
     world.resource_mut::<JoltDiagnostics>().step_error = check.err();
 
+    let mut compound = prepare_compounds(world, compound_queries, physics_step, latency);
+
     // Iteration order does not matter: the engine sorts by `(OrderKey, SpawnSeq)`, never by entity.
-    let mut owners: BTreeMap<u64, (Entity, CreationSignature)> = BTreeMap::new();
-    let mut requests = Vec::new();
-    let mut rejections = Vec::new();
+    let mut owners: BTreeMap<u64, (Entity, CreationSignature)> = compound
+        .owners
+        .iter()
+        .map(|(owner, entity, signature)| (*owner, (*entity, signature.clone())))
+        .collect();
+    let mut requests = mem::take(&mut compound.bodies);
+    let mut rejections = mem::take(&mut compound.rejections);
     for (
         entity,
         motion,
@@ -112,30 +126,24 @@ pub(crate) fn prepare(
         properties,
     ) in candidates.iter(world)
     {
-        let signature = CreationSignature {
-            motion: *motion,
-            collider: collider.desc_bits(),
-            translation: transform.map_or([0; 3], |t| t.translation.to_array().map(f32::to_bits)),
-            rotation: transform.map_or([0; 4], |t| t.rotation.to_array().map(f32::to_bits)),
-            scale: transform.map_or([0; 3], |t| t.scale.to_array().map(f32::to_bits)),
-            linear: linear.map_or([0; 3], |v| v.0.to_array().map(f32::to_bits)),
-            angular: angular.map_or([0; 3], |v| v.0.to_array().map(f32::to_bits)),
-            stable: stable.map(|id| id.0),
+        let signature = creation_signature(
+            *motion,
+            collider.desc_bits(),
+            (transform, linear, angular),
+            order,
+            stable,
             has_parent,
-            has_order: order.0.is_some(),
-            present: [transform.is_some(), linear.is_some(), angular.is_some()],
-            properties: properties.resolve(*motion),
-        };
+            properties.resolve(*motion),
+            None,
+        );
         if failed.is_some_and(|failed| failed.0 == signature) {
             continue;
         }
         match attempt(
             entity,
             *motion,
-            collider,
-            transform,
-            linear,
-            angular,
+            (collider.shape(), None),
+            (transform, linear, angular),
             order,
             stable,
             has_parent,
@@ -149,13 +157,19 @@ pub(crate) fn prepare(
         }
     }
 
-    let mut joints = gather_joints(world, joint_candidates);
+    let mut joints = gather_joints(world, joint_candidates, &compound.incoming);
 
     let report = {
         let mut jolt = world.resource_mut::<JoltWorld>();
         let engine = jolt.engine_mut();
         for request in requests {
             engine.queue_body(request);
+        }
+        for commit in mem::take(&mut compound.commits) {
+            engine.queue_shape_commit(commit);
+        }
+        for txn in mem::take(&mut compound.detaches) {
+            engine.queue_detach(txn);
         }
         for request in joints.requests.drain(..) {
             engine.queue_joint(request);
@@ -191,6 +205,8 @@ pub(crate) fn prepare(
             }
         }
     }
+
+    let compound_messages = apply_compound_outcomes(world, compound, &report);
 
     let mut creation_failed = Vec::new();
     for failure in &report.creation_failures {
@@ -304,21 +320,61 @@ pub(crate) fn prepare(
     for message in breakable_messages.unsupported {
         world.write_message(message);
     }
+    compound_messages.write(world);
     Ok(())
 }
 
-/// The creation request for one candidate, or why it cannot be created.
+/// The optional pose and velocity components of a candidate.
+pub(crate) type Motion<'a> = (
+    Option<&'a Transform>,
+    Option<&'a LinearVelocity>,
+    Option<&'a AngularVelocity>,
+);
+
+/// The bits of every creation input of a candidate; `compound` is the revision of a compound
+/// body's first geometry.
 #[expect(
     clippy::too_many_arguments,
     reason = "one argument per query item of the candidate"
 )]
-fn attempt(
+pub(crate) fn creation_signature(
+    motion: RigidBody,
+    collider: [u32; 4],
+    (transform, linear, angular): Motion<'_>,
+    order: &SpawnOrder,
+    stable: Option<&StableId>,
+    has_parent: bool,
+    properties: ResolvedProperties,
+    compound: Option<u64>,
+) -> CreationSignature {
+    CreationSignature {
+        motion,
+        collider,
+        translation: transform.map_or([0; 3], |t| t.translation.to_array().map(f32::to_bits)),
+        rotation: transform.map_or([0; 4], |t| t.rotation.to_array().map(f32::to_bits)),
+        scale: transform.map_or([0; 3], |t| t.scale.to_array().map(f32::to_bits)),
+        linear: linear.map_or([0; 3], |v| v.0.to_array().map(f32::to_bits)),
+        angular: angular.map_or([0; 3], |v| v.0.to_array().map(f32::to_bits)),
+        stable: stable.map(|id| id.0),
+        has_parent,
+        has_order: order.0.is_some(),
+        present: [transform.is_some(), linear.is_some(), angular.is_some()],
+        properties,
+        compound,
+    }
+}
+
+/// The creation request for one candidate, or why it cannot be created. `shape` is the body's
+/// shape with the compound revision it belongs to, if any.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per query item of the candidate"
+)]
+pub(crate) fn attempt(
     entity: Entity,
     motion: RigidBody,
-    collider: &Collider,
-    transform: Option<&Transform>,
-    linear: Option<&LinearVelocity>,
-    angular: Option<&AngularVelocity>,
+    (shape, compound): (&Arc<Shape>, Option<&Arc<CompoundRevision>>),
+    (transform, linear, angular): Motion<'_>,
     order: &SpawnOrder,
     stable: Option<&StableId>,
     has_parent: bool,
@@ -358,7 +414,8 @@ fn attempt(
         owner: entity.to_bits(),
         key: OrderKey::new(stable.map(|&id| id.into()), seq),
         spawn: seq,
-        shape: Arc::clone(collider.shape()),
+        shape: Arc::clone(shape),
         settings,
+        compound: compound.cloned(),
     })
 }

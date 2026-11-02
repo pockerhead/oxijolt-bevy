@@ -2,6 +2,8 @@
 //! events law (law 7), proven on a real `PhysicsWorld`.
 
 mod breakables;
+mod compound_contacts;
+mod compounds;
 mod contacts;
 mod contacts_overflow;
 mod contacts_sleep;

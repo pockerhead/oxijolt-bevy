@@ -4,7 +4,9 @@ use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::Message;
 use bevy::math::Vec3;
-use oxijolt::{CollisionEstimate, SubShapeIdPair, WorldEvents};
+use oxijolt::{BodyId, CollisionEstimate, SubShapeId, SubShapeIdPair, WorldEvents};
+
+use crate::engine::BodyRevision;
 
 /// Opts an entity's contacts in to [`CollisionStart`] and [`CollisionEnd`] messages.
 ///
@@ -108,6 +110,13 @@ pub struct CollisionStart {
     pub entity1: Entity,
     /// The entity of `pair.body2`.
     pub entity2: Entity,
+    /// The collider entity of `pair.sub_shape1`: the compound child it hit for a compound body,
+    /// else `entity1`. When a compound body's geometry is republished and the same sub-shape id
+    /// now leads to another child, the contact ends naming the old child and starts again naming
+    /// the new one, with [`ImpactEstimate::NotRecorded`].
+    pub collider1: Entity,
+    /// The collider entity of `pair.sub_shape2`, as [`collider1`](Self::collider1).
+    pub collider2: Entity,
     /// The two bodies and sub-shapes that touch: the contact's identity. `body1` has the lower
     /// `BodyId`.
     pub pair: SubShapeIdPair,
@@ -157,8 +166,9 @@ pub enum ImpactEstimate {
     NoPoints,
     /// No estimate was recorded: a start synthesized by adding [`CollisionEventsEnabled`]
     /// mid-contact, or for a contact Jolt still held after reporting it ended in an incomplete
-    /// step. It carries no estimate even when the native `Added` its geometry comes from had one (a
-    /// sleeping contact woken in the publishing step). Not seen for a native start.
+    /// step, or for a contact restarted because a republished compound geometry gave its sub-shape
+    /// to another child. It carries no estimate even when the native `Added` its geometry comes
+    /// from had one (a sleeping contact woken in the publishing step). Not seen for a native start.
     NotRecorded,
 }
 
@@ -187,6 +197,11 @@ pub struct CollisionEnd {
     pub side1: CollisionSide,
     /// The side of `pair.body2`.
     pub side2: CollisionSide,
+    /// The collider entity its [`CollisionStart`] named for `pair.sub_shape1`, also when that
+    /// child was detached, removed or despawned since.
+    pub collider1: Entity,
+    /// The collider entity its [`CollisionStart`] named for `pair.sub_shape2`.
+    pub collider2: Entity,
     /// The contact, as in its [`CollisionStart`].
     pub pair: SubShapeIdPair,
     /// The [`PhysicsStep`](crate::PhysicsStep) of the step that ended the contact. For an end
@@ -225,11 +240,15 @@ pub enum CollisionSide {
 /// works only while that batch is buffered (one fixed cycle). It always is for a native start; the
 /// raw batch of a synthesized start is usually older (unless the publishing step woke the
 /// contact), so a consumer that wants it keeps the batches itself.
+///
+/// A record's sub-shape ids name compound children only together with the geometry the body had
+/// when the batch was recorded: [`collider`](Self::collider) decodes them against it.
 #[derive(Message, Clone, Debug, PartialEq)]
 pub struct StepEvents {
     pub(crate) step: u64,
     pub(crate) maintenance: bool,
     pub(crate) events: WorldEvents,
+    pub(crate) revisions: Vec<BodyRevision>,
 }
 
 impl StepEvents {
@@ -247,5 +266,43 @@ impl StepEvents {
     /// The raw events: contacts, activations, soft-body records and rejected contact settings.
     pub fn events(&self) -> &WorldEvents {
         &self.events
+    }
+
+    /// The collider entity a contact record of this batch names with `body` and `sub_shape`: the
+    /// compound child for a compound body, decoded against the geometry the body had when the
+    /// batch was recorded, else the body's entity. `None` for a body no contact record of this
+    /// batch names, a body the plugin does not own, or an id that leads to no child.
+    ///
+    /// A `ContactEvent::Removed` record of a contact made before the body's geometry was
+    /// republished refers to the previous geometry: read it with
+    /// [`collider_before_rebuild`](Self::collider_before_rebuild). With
+    /// [`JoltSettings::substeps`](crate::JoltSettings::substeps) above 1, a key with both an Added
+    /// made after the republish and Removed records in one batch cannot be split per record,
+    /// because records are sorted by key and kind; [`CollisionStart`] and [`CollisionEnd`] are
+    /// exact in that case.
+    pub fn collider(&self, body: BodyId, sub_shape: SubShapeId) -> Option<Entity> {
+        self.revision(body)?
+            .collider(sub_shape)
+            .and_then(Entity::try_from_bits)
+    }
+
+    /// The collider entity `body` and `sub_shape` named under the geometry the body had at its
+    /// previous executed step, for a body whose geometry was republished since; `None` otherwise.
+    /// See [`collider`](Self::collider).
+    pub fn collider_before_rebuild(&self, body: BodyId, sub_shape: SubShapeId) -> Option<Entity> {
+        self.revision(body)?
+            .collider_before_rebuild(sub_shape)
+            .and_then(Entity::try_from_bits)
+    }
+
+    /// The geometry record of a body named by this batch's contacts.
+    fn revision(&self, body: BodyId) -> Option<&BodyRevision> {
+        let index = self
+            .revisions
+            .binary_search_by_key(&body.to_raw(), |revision| revision.id.to_raw())
+            .ok()?;
+        self.revisions
+            .get(index)
+            .filter(|revision| revision.id == body)
     }
 }

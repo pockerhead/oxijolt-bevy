@@ -77,6 +77,7 @@ impl ActivePairs {
                     candidates.push(Candidate::Excursion {
                         pair: group.pair,
                         owners: view.owners(&group.pair),
+                        colliders: view.colliders(&group.pair),
                         record: Box::new(record),
                     });
                 }
@@ -85,8 +86,11 @@ impl ActivePairs {
             Prior::Cached if !in_due && r == a && a >= 1 => {
                 let fresh = record_of(group, key, step, &mut out.issues);
                 if let Some(entry) = self.pairs.get_mut(&key) {
+                    // The end names what the start named; the restarted contact names the current
+                    // geometry's children (a republish can replace them at an equal key).
                     ends.push(entry.clone());
                     entry.reported = false;
+                    entry.colliders = view.colliders(&entry.pair);
                     if let Some(fresh) = fresh {
                         entry.record = fresh;
                     }
@@ -157,6 +161,7 @@ impl ActivePairs {
         let entry = PairEntry {
             pair,
             owners: view.owners(&pair),
+            colliders: view.colliders(&pair),
             cached: true,
             reported: false,
             record,

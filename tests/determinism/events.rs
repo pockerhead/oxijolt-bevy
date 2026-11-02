@@ -22,7 +22,7 @@ pub const REMOVED: u8 = 4;
 pub const ACTIVATION: u8 = 5;
 /// A `CollisionStart` message.
 pub const START: u8 = 6;
-/// A `CollisionEnd` message: `key, step, side1, side2` (0 Live, 1 Removed).
+/// A `CollisionEnd` message: `key, step, side1, side2` (0 Live, 1 Removed), collider labels.
 pub const END: u8 = 7;
 /// A `JointBroken` message: `joint raw, body1 raw, body2 raw, force bits, torque bits, step`.
 pub const BROKEN: u8 = 8;
@@ -171,8 +171,9 @@ pub fn batch(batch: &StepEvents) -> Vec<EventDigest> {
 }
 
 /// A `CollisionStart`: key, step, recorded_at, normal, depth, points, impact tag and, when
-/// estimated, the estimate.
-pub fn start(start: &CollisionStart) -> EventDigest {
+/// estimated, the estimate, then the scene labels of `collider1` and `collider2` (`u64::MAX` for
+/// an unlabelled collider).
+pub fn start(start: &CollisionStart, colliders: [u64; 2]) -> EventDigest {
     let mut words = Vec::new();
     key(&mut words, &start.pair);
     words.extend([start.step, start.recorded_at]);
@@ -194,11 +195,13 @@ pub fn start(start: &CollisionStart) -> EventDigest {
         ImpactEstimate::NotRecorded => words.push(NOT_RECORDED),
         other => panic!("GATE broken: the codec has no tag for {other:?}"),
     }
+    words.extend(colliders);
     EventDigest { tag: START, words }
 }
 
-/// A `CollisionEnd`: key, step and the two side tags.
-pub fn end(end: &CollisionEnd) -> EventDigest {
+/// A `CollisionEnd`: key, step, the two side tags and the scene labels of `collider1` and
+/// `collider2` (`u64::MAX` for an unlabelled collider).
+pub fn end(end: &CollisionEnd, colliders: [u64; 2]) -> EventDigest {
     let side = |side: CollisionSide| match side {
         CollisionSide::Live(_) => 0,
         CollisionSide::Removed(_) => 1,
@@ -206,6 +209,7 @@ pub fn end(end: &CollisionEnd) -> EventDigest {
     let mut words = Vec::new();
     key(&mut words, &end.pair);
     words.extend([end.step, side(end.side1), side(end.side2)]);
+    words.extend(colliders);
     EventDigest { tag: END, words }
 }
 
@@ -320,11 +324,13 @@ pub fn check(tag: u8, words: &[u64]) -> Result<(), String> {
                 SENSOR | NO_POINTS | NOT_RECORDED => {}
                 other => return Err(format!("impact tag {other}")),
             }
+            c.skip(2)?;
         }
         END => {
             c.skip(5)?;
             c.flag()?;
             c.flag()?;
+            c.skip(2)?;
         }
         BROKEN => c.skip(6)?,
         _ => return Err(format!("unknown event tag {tag}")),
@@ -383,6 +389,17 @@ impl EventDigest {
         assert_eq!(self.tag, BROKEN, "GATE broken: break data of a non-Broken");
         let float = |word: u64| f32::from_bits(word as u32);
         (self.words[5], float(self.words[3]), float(self.words[4]))
+    }
+
+    /// A Start's or End's collider labels.
+    pub fn colliders(&self) -> [u64; 2] {
+        assert!(
+            matches!(self.tag, START | END),
+            "GATE broken: colliders of a tag {} record",
+            self.tag
+        );
+        let n = self.words.len();
+        [self.words[n - 2], self.words[n - 1]]
     }
 
     /// An End's side tags (0 Live, 1 Removed).

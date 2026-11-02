@@ -162,6 +162,8 @@ mod engine;
 
 mod breakables;
 mod components;
+mod compound_sync;
+mod compounds;
 mod convert;
 mod diagnostics;
 mod entities;
@@ -189,6 +191,11 @@ pub use breakables::{
 pub use components::{
     AngularVelocity, Collider, ExternalForce, ExternalImpulse, ExternalTorque, LinearVelocity,
     RigidBody, StableId, Teleport,
+};
+/// Compound colliders: the detach commands and the typed failures.
+pub use compounds::{
+    CompoundError, CompoundRebuildFailed, ConstraintBlocker, DetachCollider, DetachError,
+    DetachFailed, DetachIsland,
 };
 /// Diagnostics, failure messages and the ownership check.
 pub use diagnostics::{

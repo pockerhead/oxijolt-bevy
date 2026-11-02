@@ -8,13 +8,15 @@ use oxijolt::{
     RackAndPinionConstraintSettings, Shape, SixDofConstraintSettings, SliderConstraintSettings,
 };
 
+use super::compounds::CompoundRevision;
 use super::order::{OrderKey, SpawnSeq};
 
 /// A body waiting for creation at the next prepare.
 ///
 /// `spawn` is unique per engine. That is a precondition the caller's counter supplies; the engine
 /// does not check it (with equal `(key, spawn)` the stable sort keeps arrival order). The body's
-/// `user_data` is overwritten with `owner` at creation.
+/// `user_data` is overwritten with `owner` at creation. A compound body carries its first revision
+/// in `compound`, whose shape is `shape`.
 #[derive(Debug)]
 pub(crate) struct BodyRequest {
     /// The owner key the body is recorded under.
@@ -27,6 +29,8 @@ pub(crate) struct BodyRequest {
     pub(crate) shape: Arc<Shape>,
     /// The native creation settings.
     pub(crate) settings: BodySettings,
+    /// The first compound revision of a compound body; `None` for a leaf body.
+    pub(crate) compound: Option<Arc<CompoundRevision>>,
 }
 
 /// The kinds of joint the engine creates.

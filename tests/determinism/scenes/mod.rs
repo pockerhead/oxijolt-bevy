@@ -3,6 +3,7 @@
 
 mod box_stack;
 mod breakable_tower;
+mod compounds;
 mod deferred_colliders;
 mod despawn_after_events;
 mod forces_and_impulses;
@@ -10,6 +11,8 @@ mod joints;
 mod kinematic_and_teleport;
 mod live_properties;
 mod parallel_spawners;
+
+use std::num::NonZeroU32;
 
 use bevy::prelude::*;
 use oxijolt::CollisionLayers;
@@ -33,6 +36,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::LiveProperties => live_properties::install(app),
         Scene::Joints => joints::install(app),
         Scene::BreakableTower => breakable_tower::install(app),
+        Scene::Compounds => compounds::install(app, request),
     }
 }
 
@@ -48,6 +52,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::LiveProperties => live_properties::expected(step),
         Scene::Joints => joints::expected(step),
         Scene::BreakableTower => breakable_tower::expected(step),
+        Scene::Compounds => compounds::expected(step),
     };
     labels.sort_unstable();
     labels
@@ -58,6 +63,7 @@ pub fn expected_joint_labels(scene: Scene, step: u64) -> Vec<u32> {
     match scene {
         Scene::Joints => joints::expected_joints(step),
         Scene::BreakableTower => breakable_tower::expected_joints(step),
+        Scene::Compounds => compounds::expected_joints(step),
         _ => Vec::new(),
     }
 }
@@ -85,6 +91,12 @@ pub fn max_breaks_per_step(scene: Scene) -> Option<u32> {
     (scene == Scene::BreakableTower).then_some(breakable_tower::CAP)
 }
 
+/// The compound build latency a scene sets through `JoltSettings::with_compound_latency`, `None`
+/// for the default.
+pub fn compound_latency(scene: Scene) -> Option<NonZeroU32> {
+    (scene == Scene::Compounds).then(compounds::latency)
+}
+
 /// The scene's power witnesses over the compared rows of one substeps group; `rows[0]` is the
 /// reference.
 pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String> {
@@ -105,6 +117,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::LiveProperties => live_properties::witnesses(rows),
         Scene::Joints => joints::witnesses(rows),
         Scene::BreakableTower => breakable_tower::witnesses(rows),
+        Scene::Compounds => compounds::witnesses(rows),
     }
 }
 

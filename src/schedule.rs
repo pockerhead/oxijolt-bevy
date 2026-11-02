@@ -1,5 +1,7 @@
 //! The physics system sets, the step counter, the pause switch and the per-tick plan.
 
+use std::num::NonZeroU32;
+
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::SystemSet;
 use bevy::ecs::system::Res;
@@ -103,11 +105,13 @@ impl PhysicsStep {
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PhysicsPaused(pub bool);
 
-/// The collision steps per physics step and the break cap, from the plugin's settings.
+/// The collision steps per physics step, the break cap and the compound build latency, from the
+/// plugin's settings.
 #[derive(Resource, Debug)]
 pub(crate) struct StepConfig {
     pub(crate) substeps: u32,
     pub(crate) max_breaks_per_step: u32,
+    pub(crate) compound_latency: NonZeroU32,
 }
 
 /// What the current tick does, decided by `Prepare`.

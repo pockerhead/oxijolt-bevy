@@ -54,9 +54,32 @@ pub struct JoltDiagnostics {
     pub(crate) joint_removal_failures: Vec<JointRemovalFailure>,
     pub(crate) duplicate_joint_stable_ids: Vec<(StableId, Vec<Entity>)>,
     pub(crate) breakables_visited: usize,
+    pub(crate) compound_rebuilds: u64,
+    pub(crate) stale_compound_builds: u64,
+    pub(crate) late_compound_builds: u64,
 }
 
 impl JoltDiagnostics {
+    /// How many compound geometries were published since the plugin was built: rebuilds of a
+    /// compound body's children and the remainders of detaches, at most one per body per tick.
+    /// A compound body's first geometry, published with its creation, is not counted.
+    pub fn compound_rebuilds(&self) -> u64 {
+        self.compound_rebuilds
+    }
+
+    /// How many compound builds were dropped at their eligibility tick because the children (or
+    /// the body) changed after the build was requested; a newer build replaces each.
+    pub fn stale_compound_builds(&self) -> u64 {
+        self.stale_compound_builds
+    }
+
+    /// How many compound builds had not finished on the task pool at their eligibility tick and
+    /// were completed in `Prepare` instead (see
+    /// [`JoltSettings::with_compound_latency`](crate::JoltSettings::with_compound_latency)).
+    pub fn late_compound_builds(&self) -> u64 {
+        self.late_compound_builds
+    }
+
     /// How many breakable joints the last executed break pass evaluated: registered, enabled, and
     /// with an endpoint active before the step or put to sleep by it. Sleeping joints and joints
     /// woken by a collision inside the step are not counted. Unchanged on ticks without a step.

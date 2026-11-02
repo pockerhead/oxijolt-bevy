@@ -52,6 +52,7 @@ pub(super) fn body(
         spawn: SpawnSeq(spawn),
         shape: Arc::clone(shape),
         settings,
+        compound: None,
     }
 }
 

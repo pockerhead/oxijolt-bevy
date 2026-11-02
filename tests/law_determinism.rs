@@ -315,11 +315,12 @@ fn sample_events() -> [EventDigest; 8] {
                 &[2, 1, 3, 4, 5, 6, 0],
                 &[events::ESTIMATED],
                 &estimate,
+                &[7, u64::MAX],
             ]),
         },
         EventDigest {
             tag: events::END,
-            words: words(&[&key, &[1, 0, 1]]),
+            words: words(&[&key, &[1, 0, 1, 7, u64::MAX]]),
         },
         sample_broken(3, 1000.5, 2),
     ]
@@ -501,8 +502,8 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 4\n", "law5 4\n")),
-        ("wrong protocol", replace("law4 4\n", "law4 3\n")),
+        ("wrong magic", replace("law4 5\n", "law5 5\n")),
+        ("wrong protocol", replace("law4 5\n", "law4 4\n")),
         (
             "bad request substeps",
             replace("single,7,12,0,2", "single,7,12,0,3"),
@@ -649,13 +650,13 @@ fn law4_reports_are_validated_strictly() {
         ),
         (
             "event layout",
-            replace("event 7 7 ", "event 7 8 0000000000000000 "),
+            replace("event 7 9 ", "event 7 10 0000000000000000 "),
         ),
         (
             "event flag",
             replace(
-                "0000000000000001 0000000000000000 0000000000000001\nevent 6",
-                "0000000000000001 0000000000000000 0000000000000002\nevent 6",
+                "0000000000000000 0000000000000001 0000000000000007 ffffffffffffffff\nevent 6",
+                "0000000000000000 0000000000000002 0000000000000007 ffffffffffffffff\nevent 6",
             ),
         ),
         (

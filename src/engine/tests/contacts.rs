@@ -829,6 +829,7 @@ fn splice(sim: &mut Sim, contacts: Vec<ContactEvent>) -> Published {
         complete: true,
         persisted: false,
         events,
+        revisions: Vec::new(),
     });
     sim.engine.publish(|_| true, &BTreeSet::new())
 }

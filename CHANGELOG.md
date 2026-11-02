@@ -18,6 +18,9 @@ All notable changes to this crate are documented here. The format follows
 - `BodyInputError` has new variants, one per property: `Friction`, `Restitution`, `CollisionLayer`,
   `GravityScale`, `Sensor`, `Ccd`, `LinearDamping`, `AngularDamping`, `CollisionGroup` and `Mass` (the enum
   is `#[non_exhaustive]`).
+- `CollisionStart` and `CollisionEnd` have new public fields `collider1` and `collider2`, the collider entity
+  of each side (the compound child for a compound body, the body's entity otherwise). Code that constructs
+  these messages must set them.
 
 ### Added
 
@@ -57,11 +60,38 @@ All notable changes to this crate are documented here. The format follows
 - `JointSolverOverrides { priority, velocity_steps_override, position_steps_override }` on any joint kind,
   applied at creation and live through oxijolt's per-constraint solver setters.
 - Example `breakables`.
+- Compound colliders: a `Collider` without `RigidBody` whose `ChildOf` is a body is a child of that body's
+  compound shape, ordered by `StableId`, then spawn order; a root's own `Collider` is the first child. Child
+  colliders may be scaled; compound roots must be unit-scale (`UnsupportedScale`). Rebuilds are built on
+  `AsyncComputeTaskPool` and published deterministically `JoltSettings::with_compound_latency` steps after
+  the edit (getter `compound_latency()`, default 1), at most one per body per step. A geometry that cannot be
+  built, or a body used by constraints, keeps its last geometry and is reported once as
+  `CompoundRebuildFailed` (`CompoundError`, `ConstraintBlocker`).
+- `DetachCollider` (one child becomes its own body) and `DetachIsland` (several children of one parent become
+  one new compound body), entity commands for static compounds: the new body is created at the child's world
+  pose with zero velocities, before the step, and the parent loses the children; a refusal or failure changes
+  nothing and is reported as `DetachFailed` (`DetachError`). Detach from a moving body is refused until oxijolt
+  exposes the centre of mass (pockerhead/oxijolt#12). A waiting detach is checked again at every `Prepare`
+  (target, parent motion type, child scale, island destination); `DetachError::ParentGone` refuses the
+  detaches of a parent that stops being a compound body while they wait, and
+  `DetachError::ParentNotCreated` those of a parent whose body creation is refused or whose geometry cannot
+  be built.
+- `StepEvents::collider` and `StepEvents::collider_before_rebuild`, and `JoltEntities::collider_of`: the
+  collider entity a body and sub-shape id lead to.
+- `JoltDiagnostics::compound_rebuilds()`, `stale_compound_builds()` and `late_compound_builds()`.
+- Example `compounds`.
 
 ### Changed
 
 - Body properties are live. The architecture decision had planned an `UnsupportedLiveChange` message for live
   changes until oxijolt shipped the setters; oxijolt 1.5 ships them, so that message does not exist.
+- The oxijolt dependency is a git dependency on oxijolt main pinned to commit
+  `f57b66ca1ddd9e5795f8a9fc8693323d194fcbed` (version 1.5.0, same vendored Jolt and joltc as the 1.5.0
+  release) instead of crates.io 1.5.0, until oxijolt 1.6.0. The crate cannot be published while the dependency
+  is git-only. The `prebuilt` feature finds no matching release archive for this commit, so oxijolt-sys builds
+  Jolt from source (one build warning; needs CMake and a C++ toolchain). Measured on a Windows MSVC host
+  (16 parallel jobs): a debug `cargo build` after `cargo clean -p oxijolt-sys`
+  takes about 29 s, and 27 s with `double-precision`.
 
 ### Fixed
 

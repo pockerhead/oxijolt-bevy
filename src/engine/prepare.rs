@@ -79,13 +79,16 @@ impl Engine {
         self.joints.joint_of(owner)
     }
 
-    /// Applies the queues natively: removals first, then creations.
+    /// Applies the queues natively: removals, body creations, compound shape commits, detach
+    /// transactions, then joint creations.
     ///
     /// Removal takes the removal closure of the queued bodies and joints and runs it in tiers
     /// (couplings, other constraints, bodies), each ascending by raw id. A failed removal keeps its
     /// record waiting for removal and stays queued for the next prepare. Creation sorts each batch
-    /// by `(key, spawn)` and creates bodies, then non-coupling joints, then couplings. Failed
-    /// creations are consumed, not retried. When a static body was created, removed or moved since
+    /// by `(key, spawn)` and creates bodies, then non-coupling joints, then couplings. Between the
+    /// bodies and the joints, compound shape commits and detach transactions run, each in the
+    /// parent's `(key, spawn)` order (see the `compounds` module), so joints can name a detached
+    /// body in the same prepare. Failed creations are consumed, not retried. When a static body was created, removed or moved since
     /// the last optimization, the broad phase is optimized once at the end.
     pub(crate) fn prepare(&mut self) -> PrepareReport {
         let mut report = PrepareReport::default();
@@ -120,6 +123,9 @@ impl Engine {
         for request in batch {
             self.create_body(request, &mut report);
         }
+
+        self.commit_shapes(&mut report);
+        self.run_detaches(&mut report);
 
         let mut batch = mem::take(&mut self.joint_queue);
         batch.sort_by_key(|r| (r.key, r.spawn));
@@ -266,8 +272,18 @@ impl Engine {
                     .world
                     .body(id)
                     .is_ok_and(|body| body.motion_type() == MotionType::Static);
-                self.bodies
-                    .insert(id, owner, request.key, is_static, request.shape);
+                let compound = request.compound.is_some();
+                self.bodies.insert(
+                    id,
+                    owner,
+                    request.key,
+                    is_static,
+                    request.shape,
+                    request.compound,
+                );
+                if compound {
+                    self.republished.insert(id);
+                }
                 self.statics_dirty |= is_static;
                 report.created_bodies.push((owner, id));
             }
