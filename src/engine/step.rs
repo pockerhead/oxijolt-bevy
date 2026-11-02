@@ -15,6 +15,10 @@ pub(crate) struct StepFacts {
     pub(crate) step: u64,
     /// True for events taken outside a step (a tick that did not step); false for a step's own.
     pub(crate) maintenance: bool,
+    /// False for a step whose report is incomplete (Jolt dropped contacts); true otherwise.
+    pub(crate) complete: bool,
+    /// Whether the world recorded Persisted contacts during the step.
+    pub(crate) persisted: bool,
     /// The events, in the world's canonical order.
     pub(crate) events: WorldEvents,
 }
@@ -83,6 +87,7 @@ impl Engine {
                 return Err(error);
             }
         };
+        let persisted = self.world.event_settings().reports_persisted_contacts();
         let events = self.world.take_events();
         self.deactivated
             .extend(events.activations.iter().filter_map(|event| match event {
@@ -95,6 +100,8 @@ impl Engine {
         self.facts.push(StepFacts {
             step: stamp,
             maintenance: false,
+            complete: report.is_complete(),
+            persisted,
             events,
         });
         Ok(report)
@@ -108,6 +115,8 @@ impl Engine {
             self.facts.push(StepFacts {
                 step: stamp,
                 maintenance: true,
+                complete: true,
+                persisted: false,
                 events,
             });
         }

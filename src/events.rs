@@ -45,6 +45,16 @@ pub struct CollisionEventsEnabled;
 /// A contact persists while its bodies sleep: a sleeping body's contact gives no End, and waking
 /// it gives no new Start.
 ///
+/// After an incomplete step (see
+/// [`JoltDiagnostics::incomplete_steps`](crate::JoltDiagnostics::incomplete_steps)) Jolt can report
+/// a contact ended that it still holds: the contact gets its End, and the next complete step gives
+/// it a synthesized Start ([`ImpactEstimate::NotRecorded`]), so the pairing holds and the messages
+/// match Jolt's contacts again. A contact that ends before that step gets nothing more. With several
+/// collision steps, a contact that ends and begins again within that step cannot be told from one
+/// that begins and ends: it is reported as the latter, a Start and an End in the step, and is
+/// resynchronised in the first later step that tells, until then possibly missing from the
+/// messages. No complete step reports an unexpected contact record for such a contact.
+///
 /// ```
 /// use bevy::prelude::*;
 /// use bevy::time::TimeUpdateStrategy;
@@ -102,8 +112,8 @@ pub struct CollisionStart {
     /// `BodyId`.
     pub pair: SubShapeIdPair,
     /// The [`PhysicsStep`](crate::PhysicsStep) of the step that began the contact, or, for a start
-    /// synthesized by adding [`CollisionEventsEnabled`] mid-contact, of the step it was published
-    /// with.
+    /// synthesized by adding [`CollisionEventsEnabled`] mid-contact or after an incomplete step, of
+    /// the step it was published with.
     pub step: u64,
     /// Unit normal along which body 2 moves out of body 1, world frame.
     pub normal: Vec3,
@@ -116,8 +126,10 @@ pub struct CollisionStart {
     pub impact: ImpactEstimate,
     /// The step of the native `ContactEvent::Added` the geometry comes from. Equal to `step` for a
     /// native start. For a synthesized start it is the contact's last native Added: usually
-    /// earlier, but equal to `step` when that step also woke a sleeping contact. Tell a synthesized
-    /// start by [`ImpactEstimate::NotRecorded`], not by comparing the two steps.
+    /// earlier, but equal to `step` when that step also woke a sleeping contact. A start
+    /// synthesized after an incomplete step takes its geometry from a native Added or
+    /// `ContactEvent::Persisted` of `step` itself. Tell a synthesized start by
+    /// [`ImpactEstimate::NotRecorded`], not by comparing the two steps.
     pub recorded_at: u64,
 }
 
@@ -144,8 +156,9 @@ pub enum ImpactEstimate {
     /// A contact without points: Jolt computes no estimate for it.
     NoPoints,
     /// No estimate was recorded: a start synthesized by adding [`CollisionEventsEnabled`]
-    /// mid-contact. It carries no estimate even when the native `Added` its geometry comes from
-    /// had one (a sleeping contact woken in the publishing step). Not seen for a native start.
+    /// mid-contact, or for a contact Jolt still held after reporting it ended in an incomplete
+    /// step. It carries no estimate even when the native `Added` its geometry comes from had one (a
+    /// sleeping contact woken in the publishing step). Not seen for a native start.
     NotRecorded,
 }
 
@@ -199,6 +212,12 @@ pub enum CollisionSide {
 ///
 /// Batches are written in [`PhysicsSystems::Events`](crate::PhysicsSystems::Events) of the next
 /// executed step, oldest first, and live one fixed cycle like the other messages.
+///
+/// From the step after an incomplete one until a complete step has resynchronised the collision
+/// messages, the batches also hold `ContactEvent::Persisted` records, one for every contact in
+/// every collision step; other batches hold none. That is one complete step, longer only while a
+/// contact the overflow touched keeps ending and beginning again within each step (see
+/// [`CollisionStart`]).
 ///
 /// To read the native `ContactEvent::Added` of a [`CollisionStart`] `start`: take the
 /// `StepEvents` with `step() == start.recorded_at` and `!is_maintenance()`, then its first

@@ -22,7 +22,8 @@ use crate::resource::JoltWorld;
 ///
 /// Nothing here is hidden behind logs: incomplete steps, rejected timesteps, failing removals and
 /// duplicate stable identities are all readable. The plugin also logs a warning when one of them
-/// first appears or changes, not every tick.
+/// first appears or changes, not every tick; a warning about incomplete steps repeats while they
+/// go on (see [`incomplete_steps`](Self::incomplete_steps)).
 ///
 /// ```
 /// use bevy::prelude::*;
@@ -43,6 +44,7 @@ use crate::resource::JoltWorld;
 pub struct JoltDiagnostics {
     pub(crate) last_step_report: Option<StepReport>,
     pub(crate) incomplete_steps: u64,
+    pub(crate) incomplete_warned_at: u64,
     pub(crate) steps_this_frame: u32,
     pub(crate) last_step_duration: Duration,
     pub(crate) step_error: Option<StepError>,
@@ -69,7 +71,18 @@ impl JoltDiagnostics {
         self.last_step_report
     }
 
-    /// How many executed steps were incomplete (dropped contacts) since the plugin was built.
+    /// How many executed steps were incomplete (dropped contacts) since the plugin was built. Every
+    /// incomplete step is counted, logged or not.
+    ///
+    /// The plugin logs a warning at the first incomplete step of an overflow and when another
+    /// buffer overflows, then every 64th incomplete step while they go on, with the count since the
+    /// last warning and this total.
+    ///
+    /// After an incomplete step, collision messages resynchronise with Jolt: a contact that Jolt
+    /// reported ended but still holds gets a new [`CollisionStart`](crate::CollisionStart) in the
+    /// next complete step (see [`ImpactEstimate::NotRecorded`](crate::ImpactEstimate::NotRecorded)),
+    /// and no complete step reports an unexpected contact record for it; the
+    /// [`CollisionStart`](crate::CollisionStart) docs state the one case that takes longer.
     pub fn incomplete_steps(&self) -> u64 {
         self.incomplete_steps
     }

@@ -8,6 +8,14 @@
 //! decides the cause of a native Removed from the state before the step: Jolt checks sleep only
 //! in the last collision step of an update, so a cached pair whose bodies were all inactive after
 //! the previous step gets its sleep Removed now; any other Removed is a separation.
+//!
+//! An incomplete step can leave the set out of step with Jolt's cache: when the contact constraint
+//! buffer is full, Jolt reports Removed for a cached contact whose constraint did not fit but keeps
+//! the contact (`ContactConstraintManager.cpp` 920-926, 991-992), which then lives on with Persisted
+//! records only. So after an incomplete step the world records Persisted until a complete step
+//! resynchronises the set from them (see `ActivePairs::reconcile`). A pair whose records in that
+//! step fit both a held and a not-held contact stays undecided, and the recording goes on until a
+//! complete step decides it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -47,7 +55,8 @@ pub(crate) enum StartImpact {
     Sensor,
     /// A contact without points: Jolt computes no estimate.
     NoPoints,
-    /// No estimate: a start synthesized by a mid-contact opt-in, or an Added that lacked one.
+    /// No estimate: a start synthesized by a mid-contact opt-in or a resynchronisation, or an
+    /// Added that lacked one.
     NotRecorded,
 }
 
@@ -117,6 +126,13 @@ pub(crate) struct ActivePairs {
     /// The removal journal: each removed body with the length of the batch queue at its removal,
     /// so its ends come before the first step batch after it.
     pub(super) removals: Vec<(BodyId, usize)>,
+    /// Whether a step was incomplete since the last resynchronisation: the next complete step
+    /// recorded with Persisted resynchronises every pair.
+    pub(super) resync: bool,
+    /// The pairs a resynchronisation left undecided: the next complete step recorded with
+    /// Persisted decides them again. The world records Persisted while `resync` is set or this is
+    /// not empty.
+    pub(super) undecided: BTreeSet<PairKey>,
 }
 
 /// A contact's start.
@@ -219,6 +235,8 @@ struct Group<'a> {
     removed: u32,
     /// The first Added in canonical order.
     first: Option<Added<'a>>,
+    /// The manifold of the first Persisted in canonical order.
+    persisted: Option<&'a ContactManifold>,
 }
 
 /// A start decided after the batch's rules ran.
@@ -240,6 +258,8 @@ impl Engine {
     /// start.
     ///
     /// Activity is read from the current world, so call it after every step, before the next.
+    /// It also turns the recording of Persisted contacts on while a resynchronisation is due and
+    /// off once it is done.
     pub(crate) fn publish(
         &mut self,
         eligible: impl Fn(u64) -> bool,
@@ -289,6 +309,12 @@ impl Engine {
             }),
             None => {}
         }
+        let settings = self.world.event_settings();
+        let record = self.contacts.resync || !self.contacts.undecided.is_empty();
+        if settings.reports_persisted_contacts() != record {
+            self.world
+                .set_event_settings(settings.persisted_contacts(record));
+        }
         out
     }
 }
@@ -315,6 +341,7 @@ fn groups(contacts: &[ContactEvent]) -> BTreeMap<PairKey, Group<'_>> {
             added: 0,
             removed: 0,
             first: None,
+            persisted: None,
         });
         match event {
             ContactEvent::Added {
@@ -330,8 +357,10 @@ fn groups(contacts: &[ContactEvent]) -> BTreeMap<PairKey, Group<'_>> {
                 });
             }
             ContactEvent::Removed(_) => group.removed += 1,
-            // Never recorded: Persisted stays off.
-            ContactEvent::Persisted { .. } => {}
+            // Recorded only while a resynchronisation is due.
+            ContactEvent::Persisted { manifold, .. } => {
+                group.persisted.get_or_insert(manifold);
+            }
         }
     }
     groups
@@ -383,13 +412,57 @@ impl ActivePairs {
             self.sleep_due.remove(&key);
         }
 
+        let records = groups(&batch.events.contacts);
+        let mut revived = BTreeSet::new();
+        let mut absorbed = BTreeSet::new();
+        // The keys this batch resynchronises: every key after an incomplete step, else the
+        // undecided ones.
+        let scope: BTreeSet<PairKey> = if batch.complete && batch.persisted {
+            let undecided = mem::take(&mut self.undecided);
+            if mem::take(&mut self.resync) {
+                let cached = self.pairs.iter().filter(|(_, entry)| entry.cached);
+                records
+                    .keys()
+                    .chain(cached.map(|(key, _)| key))
+                    .copied()
+                    .collect()
+            } else {
+                undecided
+            }
+        } else {
+            BTreeSet::new()
+        };
+        if !scope.is_empty() {
+            self.undecided = self.reconcile(
+                view,
+                &records,
+                &scope,
+                &removed,
+                step,
+                &mut revived,
+                &mut absorbed,
+                out,
+            );
+        }
+        if !batch.complete {
+            self.resync = true;
+        }
+
         // Per-key rules.
         let due = mem::take(&mut self.sleep_due);
         let mut grouped = BTreeSet::new();
         let mut candidates = Vec::new();
-        for (key, group) in groups(&batch.events.contacts) {
+        for (&key, group) in &records {
+            if revived.contains(&key) {
+                candidates.push(Candidate::Entry(key));
+            }
+            if absorbed.contains(&key) {
+                continue;
+            }
+            // A resynchronised set may lack a removed body's pair that Jolt still held.
+            let gone = scope.contains(&key) && names(&key, &removed);
             let mut removed = group.removed;
-            if removed > 0 && stale.remove(&key) {
+            if removed > 0 && (stale.remove(&key) || gone) {
                 removed -= 1;
             }
             if group.added == 0 && removed == 0 {
@@ -399,7 +472,7 @@ impl ActivePairs {
             let counts = (group.added, removed);
             let rule = Rule {
                 key,
-                group: &group,
+                group,
                 counts,
                 step,
                 in_due: due.contains(&key),
@@ -481,6 +554,87 @@ impl ActivePairs {
                 }
             }
         }
+    }
+
+    /// Resynchronises the pairs of `scope` with Jolt's contact cache as it was before a complete
+    /// step recorded with Persisted; returns the pairs that stayed undecided.
+    ///
+    /// In such a step every pair the cache holds gets a Persisted or a Removed in each collision
+    /// step, and a pair it does not hold can only begin with an Added. So the cache held a pair
+    /// with more Removed than Added records, or with Persisted records only, and did not hold a
+    /// pair with more Added than Removed records, or with no record. Equal non-zero counts fit both
+    /// with several collision steps (the contact ended and began again within the step, or began
+    /// and ended): such a pair keeps its state and stays undecided. Its per-key rule still runs.
+    ///
+    /// A held pair the set lacks gets a cached entry (in `revived`) whose start is synthesized
+    /// with the geometry of its Persisted record and no estimate, unless it has more Removed than
+    /// Added records: then the contact ended within the step, its end was already emitted with the
+    /// incomplete step, and its records are explained (in `absorbed`, no rule runs). A kept entry
+    /// of a held pair becomes cached. A cached entry of a pair the cache did not hold ends at
+    /// `step`. Pairs of bodies removed before the batch (`removed`) were ended already and are
+    /// skipped.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the batch, its scope and the two key sets the per-key rules read"
+    )]
+    fn reconcile(
+        &mut self,
+        view: &View<'_>,
+        records: &BTreeMap<PairKey, Group<'_>>,
+        scope: &BTreeSet<PairKey>,
+        removed: &BTreeSet<u32>,
+        step: u64,
+        revived: &mut BTreeSet<PairKey>,
+        absorbed: &mut BTreeSet<PairKey>,
+        out: &mut Published,
+    ) -> BTreeSet<PairKey> {
+        let mut undecided = BTreeSet::new();
+        for &key in scope {
+            if names(&key, removed) {
+                continue;
+            }
+            let group = records.get(&key);
+            let held = match group {
+                None => false,
+                Some(group) if group.added > group.removed => false,
+                Some(group) if group.removed > group.added || group.added == 0 => true,
+                Some(_) => {
+                    undecided.insert(key);
+                    continue;
+                }
+            };
+            match (self.pairs.get_mut(&key), group) {
+                (Some(entry), _) if held => entry.cached = true,
+                (Some(entry), _) if entry.cached => {
+                    if let Some(entry) = self.pairs.remove(&key) {
+                        push_end(out, &entry, step, |id, owner| view.live(id, owner));
+                    }
+                    self.sleep_due.remove(&key);
+                }
+                (None, Some(group)) if held && group.removed > group.added => {
+                    absorbed.insert(key);
+                }
+                (None, Some(group)) if held => {
+                    if let Some(manifold) = group.persisted {
+                        let entry = PairEntry {
+                            pair: group.pair,
+                            owners: view.owners(&group.pair),
+                            cached: true,
+                            reported: false,
+                            record: StartRecord {
+                                manifold: manifold.clone(),
+                                impact: StartImpact::NotRecorded,
+                                recorded_at: step,
+                            },
+                        };
+                        self.pairs.insert(key, entry);
+                        revived.insert(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        undecided
     }
 
     /// One start per untold contact of an owner that just opted in, stamped `step`, with the

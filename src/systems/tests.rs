@@ -287,6 +287,43 @@ fn incomplete_step_reaches_diagnostics() -> TestResult {
 }
 
 #[test]
+fn every_incomplete_step_is_counted() -> TestResult {
+    // The fixture of `incomplete_step_reaches_diagnostics`, run long enough for the dropped-contacts
+    // warning to stay silent on most incomplete steps.
+    let mut app = app(WorldSettings::default()
+        .max_body_pairs(1)
+        .max_contact_constraints(1));
+    spawn(
+        &mut app,
+        RigidBody::Static,
+        Collider::cuboid(Vec3::new(20.0, 0.5, 5.0))?,
+        Vec3::ZERO,
+    );
+    for i in 0..16 {
+        spawn(
+            &mut app,
+            RigidBody::Dynamic,
+            Collider::sphere(0.5)?,
+            Vec3::new(2.0 * i as f32 - 15.0, 0.9, 0.0),
+        );
+    }
+    let mut incomplete = 0;
+    for _ in 0..100 {
+        tick(&mut app);
+        let report = diagnostics(&app)
+            .last_step_report()
+            .ok_or("no step report")?;
+        incomplete += u64::from(!report.is_complete());
+    }
+    assert!(
+        incomplete >= 2,
+        "GATE broken: {incomplete} incomplete steps"
+    );
+    assert_eq!(diagnostics(&app).incomplete_steps(), incomplete);
+    Ok(())
+}
+
+#[test]
 fn ownership_report_keeps_every_native_list() -> TestResult {
     let shape = Arc::new(Shape::new_sphere(0.5)?);
 

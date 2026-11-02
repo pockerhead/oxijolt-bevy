@@ -78,6 +78,8 @@ jobs:
             systems::tests::paused_prepare_drains_events_into_maintenance_facts \
             systems::tests::invalid_timestep_prepare_drains_events_into_maintenance_facts \
             systems::tests::incomplete_step_reaches_diagnostics \
+            systems::tests::every_incomplete_step_is_counted \
+            systems::step::tests::dropped_contacts_warning_repeats_with_the_overflow \
             systems::tests::ownership_report_keeps_every_native_list; do
             bash ci/exact-test.sh "$name" --lib || exit 1
           done
@@ -126,7 +128,14 @@ jobs:
             contacts::law7_opt_out_preserves_eventual_end \
             contacts::law7_unreported_pairs_never_end_in_messages \
             contacts::law7_invalid_counts_are_issues_and_keep_pairing \
-            contacts::law7_impact_absence_is_classified; do
+            contacts::law7_impact_absence_is_classified \
+            contacts_overflow::law7_contacts_resync_after_incomplete_steps \
+            contacts_overflow::law7_contacts_resync_after_incomplete_steps_with_substeps \
+            contacts_overflow::law7_contacts_resync_skips_pairs_of_removed_bodies \
+            contacts_overflow::law7_resync_reads_the_persisted_records \
+            contacts_overflow::law7_lost_contact_ends_in_the_first_complete_step \
+            contacts_overflow::law7_undecided_contact_resolves_late \
+            contacts_overflow::law7_undecided_then_removed_is_no_issue; do
             bash ci/exact-test.sh "engine::tests::$name" --lib || exit 1
           done
 

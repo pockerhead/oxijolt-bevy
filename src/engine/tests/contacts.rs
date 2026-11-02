@@ -674,7 +674,7 @@ fn law7_opt_out_preserves_eventual_end() -> TestResult {
 }
 
 /// Checks one publish against the pairing law and updates the outstanding starts.
-fn check_pairing(published: &Published, outstanding: &mut BTreeSet<PairKey>, step: u64) {
+pub(super) fn check_pairing(published: &Published, outstanding: &mut BTreeSet<PairKey>, step: u64) {
     let mut counts: BTreeMap<PairKey, (i32, i32)> = BTreeMap::new();
     for fact in &published.starts {
         counts.entry(raw_key(&fact.pair)).or_default().0 += 1;
@@ -826,6 +826,8 @@ fn splice(sim: &mut Sim, contacts: Vec<ContactEvent>) -> Published {
     sim.engine.facts.push(StepFacts {
         step: sim.step,
         maintenance: false,
+        complete: true,
+        persisted: false,
         events,
     });
     sim.engine.publish(|_| true, &BTreeSet::new())

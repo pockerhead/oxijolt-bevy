@@ -62,3 +62,17 @@ All notable changes to this crate are documented here. The format follows
 
 - Body properties are live. The architecture decision had planned an `UnsupportedLiveChange` message for live
   changes until oxijolt shipped the setters; oxijolt 1.5 ships them, so that message does not exist.
+
+### Fixed
+
+- Collision messages after an incomplete step. When the contact constraint buffer is full, Jolt can report a
+  contact Removed that it still holds; the active-pair set lost such contacts until they ended, and their
+  later Removed was logged as an unexpected contact record. The world now records Persisted contacts from the
+  step after an incomplete one until a complete step resynchronises the set: a contact Jolt still holds gets a
+  synthesized `CollisionStart` (`ImpactEstimate::NotRecorded`), a contact that ended meanwhile gets nothing
+  more, and `StepEvents` of those steps hold the Persisted records. With several collision steps, a contact
+  that ends and begins again within that step is resynchronised in the first later step that tells it apart.
+- The dropped-contacts warning repeats while steps stay incomplete: at the first incomplete step of an
+  overflow, when another buffer overflows, and then every 64th incomplete step, with the count since the last
+  warning and the total. It was logged once per overflow. `JoltDiagnostics::incomplete_steps()` counts every
+  incomplete step, as before.

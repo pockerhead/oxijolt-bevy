@@ -3,6 +3,7 @@
 
 mod breakables;
 mod contacts;
+mod contacts_overflow;
 mod contacts_sleep;
 mod joint_solver;
 mod joints;
