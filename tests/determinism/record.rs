@@ -9,12 +9,13 @@ use bevy::tasks::ComputeTaskPool;
 use oxijolt::BodyId;
 use oxijolt_bevy::{
     BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, CollisionEnd, CollisionSide,
-    CollisionStart, JoltDiagnostics, JoltEntities, JoltWorld, PhysicsStep, PhysicsSystems,
-    StepEvents,
+    CollisionStart, JointCreationFailed, JointImpulses, JointOrphaned, JointRemovalFailed,
+    JoltDiagnostics, JoltEntities, JoltWorld, PhysicsStep, PhysicsSystems, StepEvents,
 };
 
 use super::{
-    BodyDigest, Diag, Metadata, Precision, Probe, Report, Request, TickDigest, events, scenes,
+    BodyDigest, Diag, JointDigest, Metadata, Precision, Probe, Report, Request, TickDigest, events,
+    joints, scenes,
 };
 use crate::support;
 
@@ -115,6 +116,9 @@ pub fn build(request: &Request) -> App {
     support::collect::<BodyCreationFailed>(&mut app);
     support::collect::<BodyInputRejected>(&mut app);
     support::collect::<BodyRemovalFailed>(&mut app);
+    support::collect::<JointCreationFailed>(&mut app);
+    support::collect::<JointRemovalFailed>(&mut app);
+    support::collect::<JointOrphaned>(&mut app);
     let mut recording = Recording::default();
     recording.meta.pool_threads = pool_threads;
     app.insert_resource(recording)
@@ -184,9 +188,49 @@ fn record_events(
     digests
 }
 
+/// The digests of every labelled entity mapped to a live joint, sorted by raw id, and their
+/// `(label, raw)` pairs, sorted by label. Scanned apart from the bodies: an entity can own both.
+fn record_joints(
+    labelled: &Query<(Entity, &Label)>,
+    entities: &JoltEntities,
+    impulses: &JointImpulses,
+    world: &JoltWorld,
+    step: u64,
+    recording: &mut Recording,
+) -> (Vec<JointDigest>, Vec<(u32, u32)>) {
+    let mut digests = Vec::new();
+    let mut labels = Vec::new();
+    for (entity, label) in labelled {
+        let Some(id) = entities.joint_of(entity) else {
+            continue;
+        };
+        labels.push((label.0, id.to_raw()));
+        let kind = joints::kind_code(id.kind());
+        let enabled = joints::native_enabled(world, id);
+        let impulse = impulses.get(entity);
+        match (kind, enabled, impulse) {
+            (Some(kind), Some(enabled), Some(impulse)) => digests.push(JointDigest {
+                raw: id.to_raw(),
+                kind,
+                enabled,
+                impulses: joints::impulse_bits(&impulse),
+            }),
+            _ => recording.probe(step, label.0, "unreadable", Vec::new()),
+        }
+    }
+    digests.sort_by_key(|joint| joint.raw);
+    labels.sort_unstable();
+    (digests, labels)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Bevy system: each parameter is one system param"
+)]
 fn record(
     labelled: Query<(Entity, &Label)>,
     bodies: JoltEntities,
+    impulses: JointImpulses,
     world: Res<JoltWorld>,
     step: Res<PhysicsStep>,
     frames: Res<Frames>,
@@ -225,6 +269,8 @@ fn record(
     }
     digests.sort_by_key(|body| body.raw);
     labels.sort_unstable();
+    let (joint_digests, joint_labels) =
+        record_joints(&labelled, &bodies, &impulses, &world, step, &mut recording);
     sightings.sort_unstable();
     for (label, bits) in sightings {
         recording.seen.insert(label);
@@ -235,9 +281,11 @@ fn record(
         step,
         bodies: digests,
         events,
+        joints: joint_digests,
     });
     recording.meta.frames.push((step, frames.0));
     recording.meta.labels.push((step, labels));
+    recording.meta.joint_labels.push((step, joint_labels));
 }
 
 /// Builds and runs `request`, then collects its report.
@@ -263,6 +311,9 @@ pub fn run(request: &Request) -> Report {
         input_rejected: support::collected::<BodyInputRejected>(&app).len() as u64,
         removal_failed: support::collected::<BodyRemovalFailed>(&app).len() as u64,
         incomplete_steps: app.world().resource::<JoltDiagnostics>().incomplete_steps(),
+        joint_creation_failed: support::collected::<JointCreationFailed>(&app).len() as u64,
+        joint_removal_failed: support::collected::<JointRemovalFailed>(&app).len() as u64,
+        joint_orphaned: support::collected::<JointOrphaned>(&app).len() as u64,
     };
     let mut recording = app
         .world_mut()

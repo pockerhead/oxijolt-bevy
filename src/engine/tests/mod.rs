@@ -3,6 +3,7 @@
 
 mod contacts;
 mod contacts_sleep;
+mod joints;
 mod ordering;
 mod properties;
 mod removal;

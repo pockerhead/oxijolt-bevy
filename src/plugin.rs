@@ -14,6 +14,9 @@ use crate::engine::Engine;
 use crate::error::JoltInitError;
 use crate::events::{CollisionEnd, CollisionStart, StepEvents};
 use crate::jobs::JobSystemChoice;
+use crate::joint_diagnostics::{
+    JointCreationFailed, JointLiveChangeUnsupported, JointOrphaned, JointRemovalFailed,
+};
 use crate::ownership::SpawnCounter;
 use crate::resource::JoltWorld;
 use crate::schedule::{
@@ -275,6 +278,10 @@ impl Plugin for JoltPlugin {
             .add_message::<BodyCreationFailed>()
             .add_message::<BodyRemovalFailed>()
             .add_message::<BodyInputRejected>()
+            .add_message::<JointCreationFailed>()
+            .add_message::<JointRemovalFailed>()
+            .add_message::<JointOrphaned>()
+            .add_message::<JointLiveChangeUnsupported>()
             .add_message::<CollisionStart>()
             .add_message::<CollisionEnd>()
             .add_message::<StepEvents>()

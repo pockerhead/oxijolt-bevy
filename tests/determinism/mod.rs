@@ -6,10 +6,12 @@
 //! probes, diagnostics) is recorded beside them for the parent's protocol and power checks.
 
 pub mod events;
+pub mod joints;
 pub mod record;
 pub mod scenes;
 
 pub use events::EventDigest;
+pub use joints::JointDigest;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,7 @@ pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
 pub const OUT_ENV: &str = "OXIJOLT_BEVY_LAW4_OUT";
 
 /// The report format version.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// The ignored test that runs one request in a child process.
 pub const CHILD_TEST: &str = "law4_child";
@@ -43,11 +45,12 @@ pub enum Scene {
     ForcesAndImpulses,
     DeferredColliders,
     LiveProperties,
+    Joints,
 }
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 7] = [
+    pub const ALL: [Scene; 8] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
@@ -55,6 +58,7 @@ impl Scene {
         Scene::ForcesAndImpulses,
         Scene::DeferredColliders,
         Scene::LiveProperties,
+        Scene::Joints,
     ];
 
     pub fn name(self) -> &'static str {
@@ -66,6 +70,7 @@ impl Scene {
             Scene::ForcesAndImpulses => "forces_and_impulses",
             Scene::DeferredColliders => "deferred_colliders",
             Scene::LiveProperties => "live_properties",
+            Scene::Joints => "joints",
         }
     }
 
@@ -233,7 +238,7 @@ impl Precision {
 }
 
 /// The physics state of one live body after a tick: its raw `BodyId`, native pose and velocity bits
-/// and its active flag. Never an `Entity` or `user_data`. Joint enabled flags join with M8.
+/// and its active flag. Never an `Entity` or `user_data`. Joints have their own [`JointDigest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BodyDigest {
     pub raw: u32,
@@ -245,24 +250,29 @@ pub struct BodyDigest {
     pub active: bool,
 }
 
-/// Every live scene body after one tick, sorted by raw id, and the tick's canonical event stream:
-/// its raw batches, then its `CollisionEnd`s, then its `CollisionStart`s, each in message order.
-/// With [`BodyDigest`] and [`EventDigest`] the only equality data: no `Entity`, no `user_data`, no
-/// frame.
+/// Every live scene body after one tick, sorted by raw id, the tick's canonical event stream (its
+/// raw batches, then its `CollisionEnd`s, then its `CollisionStart`s, each in message order) and
+/// every live labelled joint, sorted by raw id. With [`BodyDigest`], [`EventDigest`] and
+/// [`JointDigest`] the only equality data: no `Entity`, no `user_data`, no frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TickDigest {
     pub step: u64,
     pub bodies: Vec<BodyDigest>,
     pub events: Vec<EventDigest>,
+    pub joints: Vec<JointDigest>,
 }
 
-/// Diagnostics the plugin reported during a child run; every one is zero in a valid run.
+/// Diagnostics the plugin reported during a child run; every one is zero in a valid run, except the
+/// orphans a scene scripts ([`scenes::expected_diag`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Diag {
     pub creation_failed: u64,
     pub input_rejected: u64,
     pub removal_failed: u64,
     pub incomplete_steps: u64,
+    pub joint_creation_failed: u64,
+    pub joint_removal_failed: u64,
+    pub joint_orphaned: u64,
 }
 
 /// A scene probe: bits of some value read at a step, for one labelled entity.
@@ -281,6 +291,8 @@ pub struct Metadata {
     pub frames: Vec<(u64, u64)>,
     /// `(step, [(label, raw)])`: the mapped labels after each tick, sorted by label.
     pub labels: Vec<(u64, Vec<(u32, u32)>)>,
+    /// `(step, [(label, raw)])`: the labels mapped to a live joint after each tick, sorted by label.
+    pub joint_labels: Vec<(u64, Vec<(u32, u32)>)>,
     /// `(label, Entity bits)` at the first sighting of each label.
     pub entities: Vec<(u32, u64)>,
     /// `(step, label, label)`: a contact the scene asked about.
@@ -323,6 +335,24 @@ impl Metadata {
             .map(|&(_, raw)| raw))
     }
 
+    /// The labels mapped to a live joint after `step`.
+    pub fn joint_labels_at(&self, step: u64) -> Result<&[(u32, u32)], String> {
+        self.joint_labels
+            .iter()
+            .find(|(at, _)| *at == step)
+            .map(|(_, labels)| labels.as_slice())
+            .ok_or_else(|| format!("no joint labels at step {step}"))
+    }
+
+    /// The raw joint id of `label` after `step`, `None` when it is not mapped to a live joint.
+    pub fn joint_raw_of(&self, step: u64, label: u32) -> Result<Option<u32>, String> {
+        Ok(self
+            .joint_labels_at(step)?
+            .iter()
+            .find(|(l, _)| *l == label)
+            .map(|&(_, raw)| raw))
+    }
+
     /// The frame `step` ran in.
     pub fn frame_of(&self, step: u64) -> Result<u64, String> {
         self.frames
@@ -356,6 +386,23 @@ impl Report {
             .ok_or_else(|| format!("no body {raw:08x} at tick {step}"))
     }
 
+    /// The digest of the joint mapped to `label` after `step`.
+    pub fn joint_of_label(&self, step: u64, label: u32) -> Result<&JointDigest, String> {
+        let raw = self
+            .meta
+            .joint_raw_of(step, label)?
+            .ok_or_else(|| format!("joint label {label} is not mapped at step {step}"))?;
+        let tick = usize::try_from(step)
+            .ok()
+            .and_then(|step| step.checked_sub(1))
+            .and_then(|index| self.ticks.get(index))
+            .ok_or_else(|| format!("no tick {step}"))?;
+        tick.joints
+            .iter()
+            .find(|joint| joint.raw == raw)
+            .ok_or_else(|| format!("no joint {raw:08x} at tick {step}"))
+    }
+
     /// The digest of the body mapped to `label` after `step`.
     pub fn body_of_label(&self, step: u64, label: u32) -> Result<&BodyDigest, String> {
         let raw = self
@@ -375,10 +422,11 @@ impl Report {
         for tick in &self.ticks {
             let _ = writeln!(
                 out,
-                "tick {} {} {}",
+                "tick {} {} {} {}",
                 tick.step,
                 tick.bodies.len(),
-                tick.events.len()
+                tick.events.len(),
+                tick.joints.len()
             );
             for b in &tick.bodies {
                 let _ = write!(out, "body {:08x}", b.raw);
@@ -397,6 +445,9 @@ impl Report {
                 }
                 out.push('\n');
             }
+            for joint in &tick.joints {
+                joints::encode(&mut out, joint);
+            }
         }
         let meta = &self.meta;
         for (step, frame) in &meta.frames {
@@ -404,6 +455,13 @@ impl Report {
         }
         for (step, labels) in &meta.labels {
             let _ = write!(out, "meta labels {step} {}", labels.len());
+            for (label, raw) in labels {
+                let _ = write!(out, " {label}:{raw:08x}");
+            }
+            out.push('\n');
+        }
+        for (step, labels) in &meta.joint_labels {
+            let _ = write!(out, "meta joints {step} {}", labels.len());
             for (label, raw) in labels {
                 let _ = write!(out, " {label}:{raw:08x}");
             }
@@ -444,8 +502,14 @@ impl Report {
         let d = meta.diag;
         let _ = writeln!(
             out,
-            "meta diag {} {} {} {}",
-            d.creation_failed, d.input_rejected, d.removal_failed, d.incomplete_steps
+            "meta diag {} {} {} {} {} {} {}",
+            d.creation_failed,
+            d.input_rejected,
+            d.removal_failed,
+            d.incomplete_steps,
+            d.joint_creation_failed,
+            d.joint_removal_failed,
+            d.joint_orphaned
         );
         let _ = writeln!(out, "meta pool {}", meta.pool_threads);
         let _ = writeln!(out, "end {n}");
@@ -490,11 +554,16 @@ impl Report {
         let mut ticks = Vec::new();
         for expected in 1..=n {
             let (at, header) = next("a tick record")?;
-            let (step, count, events) = match header[..] {
-                ["tick", step, count, events] => (decimal(step), decimal(count), decimal(events)),
+            let (step, count, events, joint_count) = match header[..] {
+                ["tick", step, count, events, joints] => (
+                    decimal(step),
+                    decimal(count),
+                    decimal(events),
+                    decimal(joints),
+                ),
                 _ => return Err(format!("line {at}: expected tick {expected}: {header:?}")),
             };
-            let (step, count, events) = (step?, count?, events?);
+            let (step, count, events, joint_count) = (step?, count?, events?, joint_count?);
             if step != expected {
                 return Err(format!("line {at}: tick {step}, expected {expected}"));
             }
@@ -513,10 +582,23 @@ impl Report {
                 let event = parse_event(&f).map_err(|err| format!("line {at}: {err}"))?;
                 digests.push(event);
             }
+            let mut joint_digests: Vec<JointDigest> = Vec::new();
+            for _ in 0..joint_count {
+                let (at, f) = next("a joint record")?;
+                let joint = joints::parse(&f).map_err(|err| format!("line {at}: {err}"))?;
+                if joint_digests
+                    .last()
+                    .is_some_and(|last| last.raw >= joint.raw)
+                {
+                    return Err(format!("line {at}: joint raw ids not strictly increasing"));
+                }
+                joint_digests.push(joint);
+            }
             ticks.push(TickDigest {
                 step,
                 bodies,
                 events: digests,
+                joints: joint_digests,
             });
         }
 
@@ -628,6 +710,15 @@ fn parse_meta(
             }
             meta.labels.push((step, pairs));
         }
+        "joints" if f.len() >= 3 => {
+            let step = decimal(f[1])?;
+            let mut pairs = Vec::new();
+            for item in counted(2)? {
+                let (l, raw) = item.split_once(':').ok_or("joint label pair without ':'")?;
+                pairs.push((label(l)?, hex(raw, 8)? as u32));
+            }
+            meta.joint_labels.push((step, pairs));
+        }
         "entity" if f.len() == 3 => meta.entities.push((label(f[1])?, hex(f[2], 16)?)),
         "contact" if f.len() == 4 => {
             meta.contacts
@@ -663,12 +754,15 @@ fn parse_meta(
                 .collect::<Result<_, _>>()?;
             meta.candidates.push((decimal(f[1])?, labels));
         }
-        "diag" if f.len() == 5 && !*diag => {
+        "diag" if f.len() == 8 && !*diag => {
             meta.diag = Diag {
                 creation_failed: decimal(f[1])?,
                 input_rejected: decimal(f[2])?,
                 removal_failed: decimal(f[3])?,
                 incomplete_steps: decimal(f[4])?,
+                joint_creation_failed: decimal(f[5])?,
+                joint_removal_failed: decimal(f[6])?,
+                joint_orphaned: decimal(f[7])?,
             };
             *diag = true;
         }
@@ -697,8 +791,8 @@ fn hex(s: &str, width: usize) -> Result<u64, String> {
     u64::from_str_radix(s, 16).map_err(|err| format!("{s:?}: {err}"))
 }
 
-/// The first physics difference between two reports: tick, then population or raw id and field,
-/// then the event stream. Metadata never takes part.
+/// The first physics difference between two reports: tick, then body population or raw id and
+/// field, then the joints, then the event stream. Metadata never takes part.
 pub fn first_divergence(reference: &Report, other: &Report) -> Option<String> {
     if reference.ticks.len() != other.ticks.len() {
         return Some(format!(
@@ -736,6 +830,9 @@ pub fn first_divergence(reference: &Report, other: &Report) -> Option<String> {
                 continue;
             };
             return Some(format!("tick {step}: body {raw:08x} {field}"));
+        }
+        if let Some(divergence) = joints::divergence(step, &a.joints, &b.joints) {
+            return Some(divergence);
         }
         if a.events.len() != b.events.len() {
             return Some(format!(

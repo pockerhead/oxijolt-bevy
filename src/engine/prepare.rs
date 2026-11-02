@@ -10,8 +10,8 @@ use oxijolt::{
 use super::closure::removal_closure;
 use super::order::duplicate_stable_ids;
 use super::report::{
-    CreationError, CreationFailure, JointOrphaned, NativeObject, OrphanReport, PrepareReport,
-    QueueError, RemovalError, RemovalFailure,
+    CreationError, CreationFailure, CreationObject, JointOrphaned, NativeObject, OrphanReport,
+    PrepareReport, QueueError, RemovalError, RemovalFailure,
 };
 use super::request::{BodyRequest, JointDesc, JointRequest};
 use super::table::SlotState;
@@ -24,10 +24,6 @@ impl Engine {
     }
 
     /// Queues a joint for creation at the next prepare. No native call.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "joint components arrive with M8")
-    )]
     pub(crate) fn queue_joint(&mut self, request: JointRequest) {
         self.joint_queue.push(request);
     }
@@ -52,10 +48,6 @@ impl Engine {
     /// # Errors
     ///
     /// [`QueueError::UnknownJoint`] when `id` names no record of this engine.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "joint components arrive with M8")
-    )]
     pub(crate) fn queue_joint_removal(&mut self, id: AnyConstraintId) -> Result<(), QueueError> {
         let slot = self
             .joints
@@ -78,19 +70,11 @@ impl Engine {
     }
 
     /// The owner of a live joint. Pending, stale and foreign ids give `None`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "joint components arrive with M8")
-    )]
     pub(crate) fn owner_of_joint(&self, id: AnyConstraintId) -> Option<u64> {
         self.joints.owner_of(id)
     }
 
     /// The live joint of an owner.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "joint components arrive with M8")
-    )]
     pub(crate) fn joint_of(&self, owner: u64) -> Option<AnyConstraintId> {
         self.joints.joint_of(owner)
     }
@@ -268,6 +252,7 @@ impl Engine {
         if self.bodies.is_reserved(owner) {
             report.creation_failures.push(CreationFailure {
                 owner,
+                object: CreationObject::Body,
                 error: CreationError::OwnerTaken,
             });
             return;
@@ -287,6 +272,7 @@ impl Engine {
             }
             Err(error) => report.creation_failures.push(CreationFailure {
                 owner,
+                object: CreationObject::Body,
                 error: CreationError::Body(error),
             }),
         }
@@ -302,6 +288,7 @@ impl Engine {
             }
             Err(error) => report.creation_failures.push(CreationFailure {
                 owner: request.owner,
+                object: CreationObject::Joint,
                 error,
             }),
         }
@@ -318,6 +305,31 @@ impl Engine {
         let body1 = self.live_body(request.bodies[0])?;
         let body2 = self.live_body(request.bodies[1])?;
         match &request.desc {
+            JointDesc::Fixed(settings) => self
+                .world
+                .create_constraint(body1, body2, settings)
+                .map(|id| (id.into(), [None, None]))
+                .map_err(CreationError::Joint),
+            JointDesc::Point(settings) => self
+                .world
+                .create_constraint(body1, body2, settings)
+                .map(|id| (id.into(), [None, None]))
+                .map_err(CreationError::Joint),
+            JointDesc::Distance(settings) => self
+                .world
+                .create_constraint(body1, body2, settings)
+                .map(|id| (id.into(), [None, None]))
+                .map_err(CreationError::Joint),
+            JointDesc::SixDof(settings) => self
+                .world
+                .create_constraint(body1, body2, &**settings)
+                .map(|id| (id.into(), [None, None]))
+                .map_err(CreationError::Joint),
+            JointDesc::Pulley(settings) => self
+                .world
+                .create_constraint(body1, body2, settings)
+                .map(|id| (id.into(), [None, None]))
+                .map_err(CreationError::Joint),
             JointDesc::Hinge(settings) => self
                 .world
                 .create_constraint(body1, body2, settings)

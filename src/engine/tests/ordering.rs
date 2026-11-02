@@ -15,8 +15,8 @@ use super::support::{
 use crate::engine::Engine;
 use crate::engine::order::StableId;
 use crate::engine::report::{
-    CreationError, CreationFailure, DuplicateStableId, JointOrphaned, NativeObject, PrepareReport,
-    QueueError, RemovalError, RemovalFailure,
+    CreationError, CreationFailure, CreationObject, DuplicateStableId, JointOrphaned, NativeObject,
+    PrepareReport, QueueError, RemovalError, RemovalFailure,
 };
 use crate::engine::request::JointRequest;
 
@@ -368,6 +368,7 @@ fn creation_failures_are_typed_and_commit_nothing() -> TestResult {
         report.creation_failures,
         [CreationFailure {
             owner: 2,
+            object: CreationObject::Body,
             error: CreationError::Body(BodyError::TooManyBodies),
         }]
     );
@@ -392,6 +393,7 @@ fn creation_failures_are_typed_and_commit_nothing() -> TestResult {
         report.creation_failures,
         [CreationFailure {
             owner: 10,
+            object: CreationObject::Joint,
             error: CreationError::MissingBody { owner: 99 },
         }]
     );
@@ -406,6 +408,7 @@ fn creation_failures_are_typed_and_commit_nothing() -> TestResult {
         report.creation_failures,
         [CreationFailure {
             owner: 20,
+            object: CreationObject::Joint,
             error: CreationError::MissingReference { owner: 12 },
         }]
     );
@@ -423,6 +426,7 @@ fn creation_failures_are_typed_and_commit_nothing() -> TestResult {
         report.creation_failures,
         [CreationFailure {
             owner: 20,
+            object: CreationObject::Joint,
             error: CreationError::WrongReferenceKind {
                 owner: 12,
                 kind: ConstraintType::Slider,
@@ -445,6 +449,7 @@ fn creation_failures_are_typed_and_commit_nothing() -> TestResult {
         report.creation_failures,
         [CreationFailure {
             owner: 1,
+            object: CreationObject::Body,
             error: CreationError::OwnerTaken,
         }]
     );
@@ -462,6 +467,7 @@ fn creation_failures_are_typed_and_commit_nothing() -> TestResult {
         report.creation_failures,
         [CreationFailure {
             owner: 10,
+            object: CreationObject::Joint,
             error: CreationError::OwnerTaken,
         }]
     );
@@ -497,6 +503,7 @@ fn creation_failures_are_typed_and_commit_nothing() -> TestResult {
         report.creation_failures,
         [CreationFailure {
             owner: 2,
+            object: CreationObject::Body,
             error: CreationError::OwnerTaken,
         }]
     );

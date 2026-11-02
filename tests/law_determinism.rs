@@ -1,6 +1,7 @@
 //! Law 4: determinism. One binary gives bit-identical per-tick physics digests (raw `BodyId`,
-//! native pose and velocity bits, active flag) and the canonical event stream (every raw batch,
-//! `CollisionEnd` and `CollisionStart`, in message order) for Jolt's thread pool with 1 and 4
+//! native pose and velocity bits, active flag), the canonical event stream (every raw batch,
+//! `CollisionEnd` and `CollisionStart`, in message order) and every live labelled joint (raw id,
+//! kind, native enabled flag, impulse readout bits) for Jolt's thread pool with 1 and 4
 //! workers,
 //! without worker threads, and on Bevy's compute pool with 1 and 4 threads, and for 1 and 7 fixed
 //! ticks per update, on every corpus scene. Until oxijolt can read back a world's job system
@@ -10,16 +11,16 @@
 //! Each `(scene, jobs, chunk)` runs in its own child process of this binary (Bevy's task pools
 //! are process-global). The parent validates every report, then requires equality with the
 //! `(pool1, chunk 1)` row, then checks that the scenes had power: a 1-ulp control diverges, entity
-//! bits differ between rows, the labelled population is as scripted, no diagnostic fired, and each
-//! scene's witnesses hold.
+//! bits differ between rows, the labelled body and joint populations are as scripted, no diagnostic
+//! fired besides the scripted orphans, and each scene's witnesses hold.
 
 mod determinism;
 mod support;
 
 use determinism::{
-    BodyDigest, CHILD_ENV, Diag, EventDigest, Jobs, Metadata, OUT_ENV, Precision, Probe, Report,
-    Request, Scene, TickDigest, events, first_divergence, record, run_child, run_child_with_filter,
-    scenes,
+    BodyDigest, CHILD_ENV, Diag, EventDigest, Jobs, JointDigest, Metadata, OUT_ENV, Precision,
+    Probe, Report, Request, Scene, TickDigest, events, first_divergence, record, run_child,
+    run_child_with_filter, scenes,
 };
 use oxijolt_bevy::JobSystemChoice;
 
@@ -146,7 +147,7 @@ fn power(
         if report.precision != Precision::current() {
             return Err(format!("{name}: precision {:?}", report.precision));
         }
-        if report.meta.diag != Diag::default() {
+        if report.meta.diag != scenes::expected_diag(scene) {
             return Err(format!("{name}: diagnostics {:?}", report.meta.diag));
         }
         if report.ticks.len() as u64 != scene.ticks() {
@@ -158,6 +159,21 @@ fn power(
             if seen != expected {
                 return Err(format!(
                     "{name}: labels at step {step} {seen:?}, expected {expected:?}"
+                ));
+            }
+        }
+        if report.meta.joint_labels.len() != report.meta.labels.len() {
+            return Err(format!(
+                "{name}: {} joint label records",
+                report.meta.joint_labels.len()
+            ));
+        }
+        for (step, labels) in &report.meta.joint_labels {
+            let seen: Vec<u32> = labels.iter().map(|&(label, _)| label).collect();
+            let expected = scenes::expected_joint_labels(scene, *step);
+            if seen != expected {
+                return Err(format!(
+                    "{name}: joint labels at step {step} {seen:?}, expected {expected:?}"
                 ));
             }
         }
@@ -276,6 +292,16 @@ fn sample_events() -> [EventDigest; 7] {
     ]
 }
 
+fn sample_joint(raw: u32, kind: u8, enabled: bool, seed: u32) -> JointDigest {
+    let arity = determinism::joints::ARITY[usize::from(kind)] as u32;
+    JointDigest {
+        raw,
+        kind,
+        enabled,
+        impulses: (0..arity).map(|i| seed + i).collect(),
+    }
+}
+
 fn sample_report() -> Report {
     let [batch, added, persisted, removed, activation, start, end] = sample_events();
     Report {
@@ -286,11 +312,16 @@ fn sample_report() -> Report {
                 step: 1,
                 bodies: vec![sample_body(0x0080_0000, 1), sample_body(0x0080_0001, 2)],
                 events: vec![batch.clone(), added, persisted, removed, activation],
+                joints: vec![
+                    sample_joint(1, determinism::joints::FIXED, true, 10),
+                    sample_joint(2, determinism::joints::GEAR, false, 20),
+                ],
             },
             TickDigest {
                 step: 2,
                 bodies: vec![sample_body(0x0080_0001, 3)],
                 events: vec![batch, end, start],
+                joints: vec![sample_joint(2, determinism::joints::GEAR, true, 30)],
             },
         ],
         meta: Metadata {
@@ -299,6 +330,7 @@ fn sample_report() -> Report {
                 (1, vec![(0, 0x0080_0000), (7, 0x0080_0001)]),
                 (2, vec![(7, 0x0080_0001)]),
             ],
+            joint_labels: vec![(1, vec![(100, 1), (101, 2)]), (2, vec![(101, 2)])],
             entities: vec![(0, 0x0000_0001_0000_000c), (7, 0x0000_0001_0000_000d)],
             contacts: vec![(2, 0, 7)],
             probes: vec![
@@ -322,6 +354,9 @@ fn sample_report() -> Report {
                 input_rejected: 1,
                 removal_failed: 2,
                 incomplete_steps: 3,
+                joint_creation_failed: 4,
+                joint_removal_failed: 5,
+                joint_orphaned: 6,
             },
             pool_threads: 2,
         },
@@ -394,8 +429,8 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 2\n", "law5 2\n")),
-        ("wrong protocol", replace("law4 2\n", "law4 1\n")),
+        ("wrong magic", replace("law4 3\n", "law5 3\n")),
+        ("wrong protocol", replace("law4 3\n", "law4 2\n")),
         ("bad request echo", replace("single,7,", "single,3,")),
         (
             "unknown precision",
@@ -424,7 +459,7 @@ fn law4_reports_are_validated_strictly() {
         ),
         (
             "duplicate diag",
-            replace("meta pool 2\n", "meta pool 2\nmeta diag 0 0 0 0\n"),
+            replace("meta pool 2\n", "meta pool 2\nmeta diag 0 0 0 0 0 0 0\n"),
         ),
         ("missing pool", replace("meta pool 2\n", "")),
         ("probe count", replace("pose 2", "pose 3")),
@@ -432,11 +467,76 @@ fn law4_reports_are_validated_strictly() {
         ("missing end", replace("end 2\n", "")),
         ("mismatched end", replace("end 2\n", "end 3\n")),
         ("no final newline", replace("end 2\n", "end 2")),
-        ("event count too high", replace("tick 1 2 5", "tick 1 2 6")),
-        ("event count too low", replace("tick 1 2 5", "tick 1 2 4")),
+        (
+            "event count too high",
+            replace("tick 1 2 5 2", "tick 1 2 6 2"),
+        ),
+        (
+            "event count too low",
+            replace("tick 1 2 5 2", "tick 1 2 4 2"),
+        ),
         (
             "tick header without events",
-            replace("tick 1 2 5", "tick 1 2"),
+            replace("tick 1 2 5 2", "tick 1 2"),
+        ),
+        (
+            "tick header without joints",
+            replace("tick 1 2 5 2", "tick 1 2 5"),
+        ),
+        (
+            "joint count too high",
+            replace("tick 1 2 5 2", "tick 1 2 5 3"),
+        ),
+        (
+            "joint count too low",
+            replace("tick 1 2 5 2", "tick 1 2 5 1"),
+        ),
+        (
+            "unsorted joint raw ids",
+            replace("joint 00000002 6 0", "joint 00000000 6 0"),
+        ),
+        (
+            "duplicate joint raw id",
+            replace("joint 00000002 6 0", "joint 00000001 6 0"),
+        ),
+        (
+            "unknown joint kind",
+            replace("joint 00000002 6 0 1", "joint 00000002 9 0 1"),
+        ),
+        (
+            "wrong joint arity",
+            replace(
+                "joint 00000002 6 0 1 00000014",
+                "joint 00000002 6 0 2 00000014 00000014",
+            ),
+        ),
+        (
+            "joint kind with another arity",
+            replace("joint 00000002 6 0 1", "joint 00000002 0 0 1"),
+        ),
+        (
+            "joint flag",
+            replace("joint 00000002 6 0 1", "joint 00000002 6 2 1"),
+        ),
+        (
+            "truncated joint",
+            replace("joint 00000002 6 0 1 00000014\n", "joint 00000002 6 0 1\n"),
+        ),
+        (
+            "extra joint field",
+            replace(
+                "joint 00000002 6 0 1 00000014\n",
+                "joint 00000002 6 0 1 00000014 00000000\n",
+            ),
+        ),
+        (
+            "joint hex width",
+            replace("joint 00000002 6 0 1 00000014", "joint 00000002 6 0 1 014"),
+        ),
+        ("joint labels count", replace("joints 2 1", "joints 2 2")),
+        (
+            "short diag",
+            replace("meta diag 0 1 2 3 4 5 6\n", "meta diag 0 1 2 3\n"),
         ),
         ("unknown event tag", replace("event 4 4 ", "event 8 4 ")),
         ("event word count", replace("event 4 4 ", "event 4 5 ")),
@@ -522,6 +622,35 @@ fn law4_equality_ignores_metadata_and_sees_one_physics_field() {
         divergence.contains("tick 2") && divergence.contains("event count"),
         "{divergence}"
     );
+
+    for field in ["raw", "kind", "enabled", "impulse"] {
+        let mut other = sample_report();
+        let joint = &mut other.ticks[0].joints[1];
+        let expected = match field {
+            "raw" => {
+                joint.raw = 3;
+                "joint population"
+            }
+            "kind" => {
+                joint.kind = determinism::joints::RACK_AND_PINION;
+                "kind"
+            }
+            "enabled" => {
+                joint.enabled = !joint.enabled;
+                "enabled"
+            }
+            _ => {
+                joint.impulses[0] ^= 1;
+                "impulses"
+            }
+        };
+        let divergence = first_divergence(&reference, &other)
+            .unwrap_or_else(|| panic!("one joint {field} bit differs: no divergence"));
+        assert!(
+            divergence.contains("tick 1") && divergence.contains(expected),
+            "{field}: {divergence}"
+        );
+    }
 
     let mut other = sample_report();
     other.ticks.pop();

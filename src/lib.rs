@@ -90,6 +90,27 @@
 //!   only that component gets no input and no readback, until it is inserted again. Absence is
 //!   seen at fixed ticks only: a removal undone before the next fixed tick is not observed.
 //!
+//! # Joints
+//!
+//! Nine joint components connect two body entities: [`FixedJoint`], [`PointJoint`],
+//! [`HingeJoint`], [`SliderJoint`], [`DistanceJoint`], [`SixDofJoint`] and [`PulleyJoint`], and the
+//! couplings [`GearJoint`] (two hinges) and [`RackAndPinionJoint`] (a hinge and a slider), which
+//! also name the entities of the joints they couple. Each wraps oxijolt's settings of its kind.
+//!
+//! - One entity holds one joint. The native joint is created in [`PhysicsSystems::Prepare`] once
+//!   its bodies (and references) are live: bodies first, then the non-coupling joints, then the
+//!   couplings, each in [`StableId`]-then-spawn order. Settings are read at creation only; a live
+//!   edit is reported as [`JointLiveChangeUnsupported`] and changes nothing.
+//! - A failed creation is one [`JointCreationFailed`] message per distinct inputs; it is retried
+//!   once a body or reference appears or the component changes.
+//! - Removing the component or despawning the entity removes the native joint at the next executed
+//!   `Prepare`. Removing a body or a referenced joint takes the joints and couplings that depend on
+//!   it along (couplings first); each of those entities gets [`JointDisabled`] and one
+//!   [`JointOrphaned`] message once its native joint is gone.
+//! - [`JointDisabled`] is also a live toggle: it disables the native constraint without removing it.
+//! - [`JointImpulses`] reads the typed raw impulses ([`JointImpulse`]) of the last executed step;
+//!   [`JoltEntities::joint_of`] and [`JoltEntities::entity_of_joint`] map joints to entities.
+//!
 //! # Collision events
 //!
 //! Contacts of an entity with the [`CollisionEventsEnabled`] marker are reported as messages,
@@ -134,6 +155,10 @@ mod entities;
 mod error;
 mod events;
 mod jobs;
+mod joint_diagnostics;
+mod joint_impulses;
+mod joint_ownership;
+mod joints;
 mod ownership;
 mod plugin;
 mod properties;
@@ -162,6 +187,18 @@ pub use events::{
 };
 /// The job system Jolt's jobs run on.
 pub use jobs::JobSystemChoice;
+/// Joint diagnostics: creation and removal failures, orphans and unsupported live edits.
+pub use joint_diagnostics::{
+    JointCreationError, JointCreationFailed, JointLiveChangeUnsupported, JointOrphaned,
+    JointRemovalFailed, JointRemovalFailure,
+};
+/// Typed raw impulse readouts of live joints.
+pub use joint_impulses::{JointImpulse, JointImpulses};
+/// The joint components and the live toggle.
+pub use joints::{
+    DistanceJoint, FixedJoint, GearJoint, HingeJoint, JointDisabled, PointJoint, PulleyJoint,
+    RackAndPinionJoint, SixDofJoint, SliderJoint,
+};
 /// The plugin and its settings.
 pub use plugin::{JoltPlugin, JoltSettings};
 /// Optional body properties, read at creation and applied live.

@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use oxijolt::{
-    BodySettings, GearConstraintSettings, HingeConstraintSettings, RackAndPinionConstraintSettings,
-    Shape, SliderConstraintSettings,
+    BodySettings, DistanceConstraintSettings, FixedConstraintSettings, GearConstraintSettings,
+    HingeConstraintSettings, PointConstraintSettings, PulleyConstraintSettings,
+    RackAndPinionConstraintSettings, Shape, SixDofConstraintSettings, SliderConstraintSettings,
 };
 
 use super::order::{OrderKey, SpawnSeq};
@@ -35,15 +36,21 @@ pub(crate) struct BodyRequest {
 /// reverse-reference table always equals what native got. This is a closed set on purpose: a generic
 /// settings path could create a coupling whose references the table never sees.
 #[derive(Clone, Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "joint components arrive with M8")
-)]
 pub(crate) enum JointDesc {
+    /// A fixed (weld) constraint.
+    Fixed(FixedConstraintSettings),
+    /// A point (ball) constraint.
+    Point(PointConstraintSettings),
+    /// A distance constraint.
+    Distance(DistanceConstraintSettings),
     /// A hinge.
     Hinge(HingeConstraintSettings),
     /// A slider.
     Slider(SliderConstraintSettings),
+    /// A six-DOF constraint.
+    SixDof(Box<SixDofConstraintSettings>),
+    /// A pulley. It references no constraint, so it is not a coupling.
+    Pulley(PulleyConstraintSettings),
     /// A gear coupling two hinges.
     Gear {
         /// The native settings, without references.
@@ -64,7 +71,7 @@ pub(crate) enum JointDesc {
 
 impl JointDesc {
     /// Whether this joint references other joints (gear, rack and pinion), so it is created after
-    /// them and removed before them.
+    /// them and removed before them. A pulley references none and is not a coupling.
     pub(crate) fn is_coupling(&self) -> bool {
         matches!(self, Self::Gear { .. } | Self::RackAndPinion { .. })
     }

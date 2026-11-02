@@ -32,6 +32,20 @@ All notable changes to this crate are documented here. The format follows
   `PhysicsSystems::SyncToPhysics` of the next fixed tick. A value oxijolt refuses is reported once as a
   `BodyInputRejected` message.
 - Example `properties`.
+- Joint components `FixedJoint`, `PointJoint`, `HingeJoint`, `SliderJoint`, `DistanceJoint`, `SixDofJoint`,
+  `PulleyJoint`, `GearJoint` and `RackAndPinionJoint`, created in `Prepare` after bodies (couplings after
+  their references) and removed with their entity or component. Settings are creation-only: a live edit is
+  reported once as `JointLiveChangeUnsupported`.
+- `JointDisabled`, a live toggle of the native joint that also holds back creation on an entity without one.
+- `JointImpulses` (a `SystemParam`) and `JointImpulse`: typed raw `total_lambda*` readouts per kind, from the
+  last collision step of the last executed step.
+- `JoltEntities::joint_of` and `JoltEntities::entity_of_joint`.
+- Joint diagnostics: `JointCreationFailed` (`JointCreationError`), `JointRemovalFailed`
+  (`JoltDiagnostics::joint_removal_failures`), `JointOrphaned`, and
+  `JoltDiagnostics::duplicate_joint_stable_ids`.
+- `OwnershipReport::live_joints_without_handle` and `OwnershipReport::invalid_joint_handles`, both checked by
+  `is_consistent()`.
+- Example `joints`.
 
 ### Changed
 

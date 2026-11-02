@@ -1,7 +1,10 @@
 //! The plugin's systems, one module per physics phase.
 
 mod events;
+#[cfg(test)]
+mod joint_tests;
 mod prepare;
+mod prepare_joints;
 mod properties;
 #[cfg(test)]
 mod property_tests;

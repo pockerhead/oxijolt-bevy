@@ -13,6 +13,8 @@ use bevy::math::Vec3;
 use oxijolt::{AnyConstraintId, BodyError, BodyId, StepError, StepReport};
 
 use crate::components::StableId;
+use crate::joint_diagnostics::JointRemovalFailure;
+use crate::joint_ownership::JointHandle;
 use crate::ownership::BodyHandle;
 use crate::resource::JoltWorld;
 
@@ -47,6 +49,8 @@ pub struct JoltDiagnostics {
     pub(crate) prepares: u64,
     pub(crate) body_removal_failures: Vec<BodyRemovalFailure>,
     pub(crate) duplicate_stable_ids: Vec<(StableId, Vec<Entity>)>,
+    pub(crate) joint_removal_failures: Vec<JointRemovalFailure>,
+    pub(crate) duplicate_joint_stable_ids: Vec<(StableId, Vec<Entity>)>,
 }
 
 impl JoltDiagnostics {
@@ -95,6 +99,19 @@ impl JoltDiagnostics {
     /// entities in the spawn order they were created in.
     pub fn duplicate_stable_ids(&self) -> &[(StableId, Vec<Entity>)] {
         &self.duplicate_stable_ids
+    }
+
+    /// The native joint removals that are failing right now, retried at every `Prepare`, each
+    /// reported once by a [`JointRemovalFailed`](crate::JointRemovalFailed) message when it first
+    /// appears. Empty again once they succeed.
+    pub fn joint_removal_failures(&self) -> &[JointRemovalFailure] {
+        &self.joint_removal_failures
+    }
+
+    /// The stable identities shared by several joints of the last creation batch, each with its
+    /// entities in the spawn order they were created in.
+    pub fn duplicate_joint_stable_ids(&self) -> &[(StableId, Vec<Entity>)] {
+        &self.duplicate_joint_stable_ids
     }
 }
 
@@ -570,12 +587,19 @@ pub struct OwnershipReport {
     pub pending_joints: Vec<(Entity, AnyConstraintId)>,
     /// Owner keys of records that do not decode as an `Entity`.
     pub invalid_owners: Vec<u64>,
+    /// Live joint records whose entity is dead or does not hold the matching handle.
+    pub live_joints_without_handle: Vec<(Entity, AnyConstraintId)>,
+    /// Entities holding a joint handle with no record of that id owned by them, or whose record
+    /// waits for a removal that was asked for (component removed or entity despawned). A joint the
+    /// removal closure took whose native removal is blocked keeps its handle by design and is not
+    /// listed.
+    pub invalid_joint_handles: Vec<(Entity, AnyConstraintId)>,
 }
 
 impl OwnershipReport {
     /// Every native object has exactly one record, every record its native object, every live
-    /// record its entity and handle, and no pending record a handle. The pending lists may be
-    /// non-empty.
+    /// record its entity and handle, no pending body record a handle, and every joint handle a
+    /// record that allows it. The pending lists may be non-empty.
     pub fn is_consistent(&self) -> bool {
         self.untracked_bodies.is_empty()
             && self.untracked_joints.is_empty()
@@ -585,6 +609,8 @@ impl OwnershipReport {
             && self.handles_without_live_record.is_empty()
             && self.pending_with_handle.is_empty()
             && self.invalid_owners.is_empty()
+            && self.live_joints_without_handle.is_empty()
+            && self.invalid_joint_handles.is_empty()
     }
 
     /// Consistent, and nothing is waiting for removal.
@@ -620,8 +646,13 @@ pub fn ownership_report(world: &mut World) -> Option<OwnershipReport> {
         let mut jolt = world.get_resource_mut::<JoltWorld>()?;
         let engine = jolt.bypass_change_detection().engine_mut();
         let records: Vec<(u64, BodyId, bool)> = engine.body_records().collect();
-        (engine.orphan_report(), records)
+        let joint_records: Vec<(u64, AnyConstraintId, bool)> = engine
+            .joint_records()
+            .map(|(owner, id, live, _)| (owner, id, live))
+            .collect();
+        (engine.orphan_report(), (records, joint_records))
     };
+    let (records, joint_records) = records;
 
     let mut report = OwnershipReport {
         untracked_bodies: orphans.untracked_bodies,
@@ -643,6 +674,10 @@ pub fn ownership_report(world: &mut World) -> Option<OwnershipReport> {
         .into_iter()
         .filter_map(|(owner, id, live)| decode(owner).map(|entity| (entity, id, live)))
         .collect();
+    let joint_records: Vec<(Entity, AnyConstraintId, bool)> = joint_records
+        .into_iter()
+        .filter_map(|(owner, id, live)| decode(owner).map(|entity| (entity, id, live)))
+        .collect();
     report.missing_bodies = missing_bodies;
     report.missing_joints = missing_joints;
     report.pending_bodies = pending_bodies;
@@ -661,12 +696,34 @@ pub fn ownership_report(world: &mut World) -> Option<OwnershipReport> {
         }
     }
 
+    for (entity, id, live) in joint_records {
+        let handle = world
+            .get_entity(entity)
+            .ok()
+            .and_then(|entity| entity.get::<JointHandle>().map(|handle| handle.0));
+        if live && handle != Some(id) {
+            report.live_joints_without_handle.push((entity, id));
+        }
+    }
+
     let mut handles = world.query::<(Entity, &BodyHandle)>();
+    let mut joint_handles = world.query::<(Entity, &JointHandle)>();
     let world: &World = world;
     let engine = world.get_resource::<JoltWorld>()?.engine();
     for (entity, handle) in handles.iter(world) {
         if engine.body_of(entity.to_bits()) != Some(handle.0) {
             report.handles_without_live_record.push((entity, handle.0));
+        }
+    }
+    for (entity, handle) in joint_handles.iter(world) {
+        // Live, or taken by the removal closure without being asked for (its removal is blocked).
+        let allowed = engine
+            .joint_record(handle.0)
+            .is_some_and(|(owner, live, requested)| {
+                owner == entity.to_bits() && (live || !requested)
+            });
+        if !allowed {
+            report.invalid_joint_handles.push((entity, handle.0));
         }
     }
 
@@ -681,7 +738,12 @@ pub fn ownership_report(world: &mut World) -> Option<OwnershipReport> {
     ] {
         list.sort_by_key(|(entity, id)| (id.to_raw(), entity.to_bits()));
     }
-    for list in [&mut report.missing_joints, &mut report.pending_joints] {
+    for list in [
+        &mut report.missing_joints,
+        &mut report.pending_joints,
+        &mut report.live_joints_without_handle,
+        &mut report.invalid_joint_handles,
+    ] {
         list.sort_by_key(|(entity, id)| (id.to_raw(), entity.to_bits()));
     }
     report.invalid_owners.sort_unstable();

@@ -162,9 +162,9 @@ pub(crate) struct ConstraintSlot {
 #[derive(Debug, Default)]
 pub(crate) struct ConstraintTable {
     slots: BTreeMap<u32, ConstraintSlot>,
-    // The couplings that reference each constraint, as the engine passed them to `.constraints(..)`;
-    // oxijolt 1.5 also exposes them through getters; moving the closure onto those belongs to the joints
-    // milestone.
+    // The couplings that reference each constraint, as the engine passed them to `.constraints(..)`.
+    // The removal closure reads this table, not the native coupling getters; the engine's tests use
+    // the getters only to cross-check it.
     referenced_by: BTreeMap<u32, BTreeSet<u32>>,
     by_owner: BTreeMap<u64, AnyConstraintId>,
 }

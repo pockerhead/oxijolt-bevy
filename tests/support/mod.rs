@@ -9,9 +9,11 @@ use bevy::app::{PluginGroupBuilder, TaskPoolOptions, TaskPoolPlugin};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use oxijolt::{BodyId, Quat, RVec3, Vec3 as JoltVec3};
+use oxijolt::{AnyConstraintId, BodyId, Quat, RVec3, Vec3 as JoltVec3};
 use oxijolt_bevy::{
-    JoltEntities, JoltPlugin, JoltSettings, JoltWorld, PhysicsSystems, ownership_report,
+    DistanceJoint, FixedJoint, GearJoint, HingeJoint, JointImpulse, JointImpulses, JoltEntities,
+    JoltPlugin, JoltSettings, JoltWorld, PhysicsSystems, PointJoint, PulleyJoint,
+    RackAndPinionJoint, SixDofJoint, SliderJoint, ownership_report,
 };
 
 /// The fixed rate of every law: Bevy's default, 64 Hz.
@@ -158,8 +160,53 @@ pub fn collected<M: Message>(app: &App) -> &[M] {
     &app.world().resource::<Collected<M>>().0
 }
 
+/// The live joint of `entity`, through `JoltEntities`.
+pub fn joint_of(app: &mut App, entity: Entity) -> Option<AnyConstraintId> {
+    app.world_mut()
+        .run_system_once(move |joints: JoltEntities| joints.joint_of(entity))
+        .expect("JoltEntities is available")
+}
+
+/// The entity of the live joint `id`, through `JoltEntities`.
+pub fn entity_of_joint(app: &mut App, id: AnyConstraintId) -> Option<Entity> {
+    app.world_mut()
+        .run_system_once(move |joints: JoltEntities| joints.entity_of_joint(id))
+        .expect("JoltEntities is available")
+}
+
+/// The impulse readout of the joint of `entity`, through `JointImpulses`.
+pub fn impulse(app: &mut App, entity: Entity) -> Option<JointImpulse> {
+    app.world_mut()
+        .run_system_once(move |impulses: JointImpulses| impulses.get(entity))
+        .expect("JointImpulses is available")
+}
+
+/// Every native constraint, ascending raw id.
+pub fn native_joints(app: &App) -> Vec<AnyConstraintId> {
+    let mut ids: Vec<AnyConstraintId> = app
+        .world()
+        .resource::<JoltWorld>()
+        .constraint_ids()
+        .collect();
+    ids.sort_by_key(|id| id.to_raw());
+    ids
+}
+
+/// Entities with at least one joint component.
+type AnyJointComponent = Or<(
+    With<FixedJoint>,
+    With<PointJoint>,
+    With<HingeJoint>,
+    With<SliderJoint>,
+    With<DistanceJoint>,
+    With<SixDofJoint>,
+    With<PulleyJoint>,
+    With<GearJoint>,
+    With<RackAndPinionJoint>,
+)>;
+
 /// D5 clause 4 measured around every `Prepare`: the bodies pending before it and those of them
-/// still pending after it.
+/// still pending after it, and every joint still pending after it.
 #[derive(Resource, Default)]
 pub struct ClauseFour {
     pending_before: Vec<BodyId>,
@@ -183,6 +230,12 @@ fn after_prepare(world: &mut World) {
             ));
         }
     }
+    // Public tests have no foreign blocker: every joint removal succeeds in its `Prepare`.
+    for (entity, id) in report.pending_joints {
+        clause.violations.push(format!(
+            "clause 4: joint {id:?} of {entity} is still pending after Prepare"
+        ));
+    }
 }
 
 /// Installs the clause-4 probes before and after `Prepare`.
@@ -198,7 +251,8 @@ pub fn d5_probes(app: &mut App) {
     );
 }
 
-/// Every violation of D5 clauses 1-4 right now (clause 4 since the last call).
+/// Every violation of D5 clauses 1-4 right now (clause 4 since the last call), for bodies and
+/// joints.
 pub fn check_d5(app: &mut App) -> Vec<String> {
     let mut violations = Vec::new();
     let report = ownership_report(app.world_mut()).expect("GATE broken: no JoltWorld");
@@ -224,6 +278,34 @@ pub fn check_d5(app: &mut App) -> Vec<String> {
             }
             if !is_native(app, id) {
                 violations.push(format!("clause 1: live {id:?} of {entity} is not native"));
+            }
+        }
+    }
+    for &(entity, id) in &report.pending_joints {
+        if entity_of_joint(app, id).is_some() {
+            violations.push(format!("clause 3: pending joint {id:?} maps to an entity"));
+        }
+        if joint_of(app, entity) == Some(id) {
+            violations.push(format!(
+                "clause 3: {entity} still maps to pending joint {id:?}"
+            ));
+        }
+    }
+    let mut joints = app
+        .world_mut()
+        .query_filtered::<Entity, AnyJointComponent>();
+    let entities: Vec<Entity> = joints.iter(app.world()).collect();
+    for entity in entities {
+        if let Some(id) = joint_of(app, entity) {
+            if entity_of_joint(app, id) != Some(entity) {
+                violations.push(format!(
+                    "clause 2: joint {id:?} does not map back to {entity}"
+                ));
+            }
+            if !app.world().resource::<JoltWorld>().contains_constraint(id) {
+                violations.push(format!(
+                    "clause 1: live joint {id:?} of {entity} is not native"
+                ));
             }
         }
     }

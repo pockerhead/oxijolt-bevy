@@ -86,7 +86,9 @@ detection at `Error`, and a conflict with a Bevy system whose order cannot chang
 `ambiguous_with` on that pair with the reason, never ignored per resource or per schedule.
 
 1. `Prepare`: (a) compute the removal closure (D4) and remove natively, couplings, then other constraints,
-   then bodies; (b) create bodies, then non-coupling joints, then couplings; (c) apply ready compound rebuilds
+   then bodies; (b) create bodies, then non-coupling joints, then couplings (gear and rack and pinion, the
+   kinds that reference constraints; a pulley references none and is in the non-coupling tier, M8); (c) apply
+   ready compound rebuilds
    and shape or motion-type changes whose activation tick is this tick (D6); (d) call `optimize_broad_phase`
    once if statics changed (oxijolt `world.rs` line 584 [src][oj-world]). This is the only place native
    objects are created or removed.
@@ -216,7 +218,11 @@ inputs only.
   [src][oj-cworld]; gear references, `constraint/coupling.rs` lines 156-165 [src][oj-coupling14]). Remove in
   tiers, couplings, then constraints, then bodies, each tier ascending by raw id. A surviving joint entity
   whose native constraint was removed gets a `JointOrphaned` message plus `JointDisabled`, and its handle is
-  cleared.
+  cleared. (M8) A joint the closure took whose native removal is blocked keeps its handle, hidden from
+  `JoltEntities` and `JointImpulses`, until the removal succeeds; only then is it orphaned, so a recreation in
+  the same `Prepare` can never receive the orphan treatment. An explicit removal or despawn in the meantime is
+  not an orphan. An entity holds one joint kind: adding a second kind removes the native joint and is a typed
+  `SeveralKinds` creation failure.
 - **Removal only in `Prepare`, before creation**, so freed indices are reused in a tick-determined order.
   Jolt's body free list is LIFO (vendored Jolt `Jolt/Physics/Body/BodyManager.cpp` lines 241-247 and 357-358
   [src][sys-bm]), so removal order decides the next `BodyId`s.
@@ -873,6 +879,11 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
   reference graph, `JointImpulses` per kind, orphan handling. AC: creation order (references before
   couplings), every removal permutation including anchor-only and hinge-only removal under a gear or rack, no
   surviving handle of a removed native constraint.
+  Joint settings are creation-only, and, as D13 rejects silent no-ops, a live edit of a joint component emits
+  one `JointLiveChangeUnsupported` message per change and never rebuilds the native joint.
+  `JointImpulses` is a read-only `SystemParam` that reads lazily; its values belong to the last executed step
+  and do not change on a tick without a step. `JointDisabled` is a live toggle (applied in ascending raw-id
+  order at the next `Prepare`) and, on an entity without a native joint, holds back creation.
 - **M9 Breakables** (M8, M6): D9. AC: law 10; a standing fixed-joint tower with stated thresholds does not
   break; support removal breaks within a stated window; the cap holds; the visited-set count excludes
   sleepers; `substeps > 1` and non-fixed kinds rejected.

@@ -181,8 +181,9 @@ fn filter_and_mass_changes_wake_the_body_and_its_neighbours() {
     }
 }
 
-/// A kinematic body is woken by its own filter change like a dynamic one (only a static body is
-/// set with `DontActivate`). Every row runs, then the rows that did not wake are reported together.
+/// A kinematic body is woken by its own filter or mass change like a dynamic one (only a static
+/// body is set with `DontActivate`). Every row runs, then the rows that did not wake are reported
+/// together.
 #[test]
 fn filter_changes_wake_a_sleeping_kinematic_body() {
     let table = group_table();
@@ -229,6 +230,18 @@ fn filter_changes_wake_a_sleeping_kinematic_body() {
                 e.insert(Sensor);
             }),
         ),
+        (
+            "mass",
+            Box::new(|e| {
+                e.insert(Mass(500.0));
+            }),
+            Box::new(|e| {
+                e.insert(Mass(500.0));
+            }),
+            Box::new(|e| {
+                e.insert(Mass(600.0));
+            }),
+        ),
     ];
     let mut not_woken = Vec::new();
     for (name, initial, same, new) in rows {
@@ -265,6 +278,6 @@ fn filter_changes_wake_a_sleeping_kinematic_body() {
     assert_eq!(
         not_woken,
         Vec::<&str>::new(),
-        "a filter change left the sleeping kinematic body asleep"
+        "a filter or mass change left the sleeping kinematic body asleep"
     );
 }

@@ -121,8 +121,8 @@ pub(crate) struct SpawnCounter(u64);
 /// authoring component keeps the sequence.
 ///
 /// This is the hook point of every authoring component that creates a native object (`RigidBody`,
-/// `Collider`, and the joint components when they exist). Without the plugin's counter (the plugin
-/// was not added yet) nothing is assigned.
+/// `Collider` and the nine joint components). Without the plugin's counter (the plugin was not
+/// added yet) nothing is assigned.
 pub(crate) fn assign_spawn_seq(world: &mut DeferredWorld, entity: Entity) {
     if !matches!(world.get::<SpawnOrder>(entity), Some(SpawnOrder(None))) {
         return;

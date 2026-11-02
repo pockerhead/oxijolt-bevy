@@ -272,6 +272,73 @@ jobs:
       - name: Plugin alone is ambiguity-free
         run: bash ci/exact-test.sh plugin_alone_has_no_schedule_ambiguities --test plugin
 
+      - name: Joint live edits are reported once
+        run: |
+          for name in live_joint_settings_edit_reports_once \
+            identical_nan_settings_rewrite_reports_once; do
+            bash ci/exact-test.sh "$name" --test law_joints_live_edit || exit 1
+          done
+
+      - name: M8 joints (engine and systems)
+        run: |
+          for name in engine::tests::joints::all_nine_kinds_are_created_and_read \
+            engine::tests::joints::pulley_is_created_in_the_ordinary_tier \
+            engine::tests::joints::pending_joint_reads_none \
+            engine::tests::joints::enabled_toggle_is_applied_in_raw_id_order \
+            engine::tests::joints::disabled_joint_keeps_its_readouts \
+            engine::tests::joints::same_owner_body_and_joint_failures_carry_their_object \
+            engine::tests::joints::reverse_table_matches_coupling_getters \
+            systems::joint_tests::same_entity_body_and_joint_route_by_object \
+            systems::joint_tests::several_kinds_are_rejected_in_one_bundle_and_after_adding_a_second_kind \
+            systems::joint_tests::blocked_closure_joint_keeps_its_handle_then_is_orphaned_once \
+            systems::joint_tests::blocked_closure_joint_explicit_removal_while_blocked_is_not_an_orphan \
+            systems::joint_tests::blocked_closure_joint_with_rebuilt_body \
+            systems::joint_tests::joint_removal_failure_is_reported_once_per_change \
+            systems::joint_tests::toggle_mutation_failure_keeps_the_cache \
+            systems::joint_tests::foreign_handle_reads_none; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+
+      - name: Law 3 joints and couplings
+        run: |
+          for name in joint_and_body_removed_in_one_update_in_both_orders \
+            body_and_joint_on_one_entity_despawn \
+            joint_removal_while_virtual_paused_stays_hidden \
+            zero_tick_updates_keep_joint_state \
+            physics_paused_prepare_creates_and_removes_joints \
+            joint_despawn_after_events_waits_for_next_prepare \
+            joint_creation_failure_is_typed_and_retried_only_after_a_change \
+            remove_and_readd_joint_in_one_update_creates_a_new_joint \
+            cloned_joint_entity_gets_its_own_joint \
+            joint_withdrawn_before_first_prepare_never_reaches_jolt \
+            live_joint_edit_does_not_rebuild \
+            stale_and_foreign_joint_ids_map_to_none \
+            refused_mass_on_a_jointed_body_applies_after_joint_removal \
+            seeded_joint_sequences_leave_no_orphans; do
+            bash ci/exact-test.sh "$name" --test law_joints || exit 1
+          done
+          for name in all_nine_kinds_are_created_after_bodies_and_couplings_after_references \
+            coupling_removal_orders_leave_no_handle_of_a_removed_constraint \
+            missing_reference_is_reported_once_and_retried_when_the_reference_is_enabled \
+            wrong_reference_kind_is_reported_once_and_retried_when_the_reference_is_replaced \
+            joint_spawned_before_the_plugin_is_rejected_once_and_created_after_a_readd; do
+            bash ci/exact-test.sh "$name" --test law_joints_couplings || exit 1
+          done
+
+      - name: Joint impulses
+        run: |
+          for name in every_impulse_field_equals_its_native_getter \
+            fixed_joint_holds_its_load \
+            fixed_joint_reads_torque_off_centre \
+            impulses_do_not_change_without_a_step \
+            sleeping_and_disabled_joints_keep_their_readouts \
+            removed_joint_reads_none; do
+            bash ci/exact-test.sh "$name" --test law_joint_impulses || exit 1
+          done
+
+      - name: Example joints
+        run: cargo run --locked --example joints
+
       - name: Clippy (double-precision)
         run: cargo clippy --locked --all-targets --features double-precision -- -D warnings
 

@@ -19,11 +19,17 @@ use crate::convert::{quat_to_jolt, translation_to_jolt, vec3_to_jolt};
 use crate::diagnostics::{
     BodyCreationError, BodyCreationFailed, BodyRemovalFailed, BodyRemovalFailure, JoltDiagnostics,
 };
-use crate::engine::{BodyRequest, CreationError, Engine, NativeObject, OrderKey, RemovalError};
+use crate::engine::{
+    BodyRequest, CreationError, CreationObject, Engine, NativeObject, OrderKey, RemovalError,
+};
 use crate::ownership::{BodyHandle, BodySync, CreationFailed, CreationSignature, SpawnOrder};
 use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsPaused, PhysicsStep, StepConfig, TickPlan};
+use crate::systems::prepare_joints::{
+    JointCandidates, LiveJoints, apply_joint_outcomes, gather_joints, record_joint_diagnostics,
+    sync_live_joints,
+};
 
 /// Entities with `RigidBody` and `Collider` and no native body yet; a missing creation input is
 /// reported.
@@ -50,11 +56,17 @@ enum Attempt {
     Rejected(BodyCreationError),
 }
 
-/// Decides the tick, removes and creates native bodies, attaches handles and reports failures.
+/// Decides the tick, removes and creates native bodies and joints, attaches handles, applies the
+/// joint toggle and reports failures.
 ///
 /// Exclusive, so nothing runs between a native creation and its handle insert: at an update
 /// boundary no live record lacks its handle. Expected failures are reported, never returned.
-pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result {
+pub(crate) fn prepare(
+    world: &mut World,
+    candidates: &mut Candidates,
+    joint_candidates: &mut JointCandidates,
+    live_joints: &mut LiveJoints,
+) -> Result {
     let paused = world.resource::<PhysicsPaused>().0;
     let dt = world
         .get_resource::<Time<Fixed>>()
@@ -126,11 +138,16 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
         }
     }
 
+    let mut joints = gather_joints(world, joint_candidates);
+
     let report = {
         let mut jolt = world.resource_mut::<JoltWorld>();
         let engine = jolt.engine_mut();
         for request in requests {
             engine.queue_body(request);
+        }
+        for request in joints.requests.drain(..) {
+            engine.queue_joint(request);
         }
         let report = engine.prepare();
         if !steps {
@@ -166,6 +183,9 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
 
     let mut creation_failed = Vec::new();
     for failure in &report.creation_failures {
+        if failure.object != CreationObject::Body {
+            continue;
+        }
         let Some((entity, signature)) = owners.get(&failure.owner) else {
             continue;
         };
@@ -202,7 +222,7 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
                 body,
                 error,
             }),
-            // No joint is owned before joint components exist.
+            // Joint removal failures are recorded by `record_joint_diagnostics`.
             _ => None,
         })
         .collect();
@@ -238,6 +258,11 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
         diagnostics.prepares += 1;
         new
     };
+
+    let (joint_orphaned, joint_creation_failed) = apply_joint_outcomes(world, joints, &report);
+    let joint_removal_failed = record_joint_diagnostics(world, &report);
+    let joint_live_changes = sync_live_joints(world, live_joints);
+
     for message in removal_failed {
         warn!(
             "native removal of body {:?} of {} fails: {}",
@@ -246,6 +271,18 @@ pub(crate) fn prepare(world: &mut World, candidates: &mut Candidates) -> Result 
         world.write_message(message);
     }
     for message in creation_failed {
+        world.write_message(message);
+    }
+    for message in joint_removal_failed {
+        world.write_message(message);
+    }
+    for message in joint_orphaned {
+        world.write_message(message);
+    }
+    for message in joint_creation_failed {
+        world.write_message(message);
+    }
+    for message in joint_live_changes {
         world.write_message(message);
     }
     Ok(())

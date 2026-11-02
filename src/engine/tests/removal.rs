@@ -15,7 +15,8 @@ use super::support::{
 };
 use crate::engine::Engine;
 use crate::engine::report::{
-    CreationError, CreationFailure, JointOrphaned, NativeObject, RemovalError, RemovalFailure,
+    CreationError, CreationFailure, CreationObject, JointOrphaned, NativeObject, RemovalError,
+    RemovalFailure,
 };
 
 fn orphan(owner: u64, joint: AnyConstraintId) -> JointOrphaned {
@@ -287,6 +288,7 @@ fn blocked_joint_removal_is_retried() -> TestResult {
         report.creation_failures,
         [CreationFailure {
             owner: AB,
+            object: CreationObject::Joint,
             error: CreationError::OwnerTaken,
         }]
     );

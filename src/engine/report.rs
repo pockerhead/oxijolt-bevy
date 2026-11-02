@@ -43,11 +43,23 @@ pub(crate) enum CreationError {
     },
 }
 
+/// The kind of request a creation outcome belongs to. One owner key can hold both a body and a
+/// joint, and [`CreationError::OwnerTaken`] comes from both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreationObject {
+    /// A body request.
+    Body,
+    /// A joint request.
+    Joint,
+}
+
 /// A queued object that was not created. The request is consumed: there is no automatic retry.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CreationFailure {
     /// The owner key of the request.
     pub(crate) owner: u64,
+    /// Whether the request was a body or a joint.
+    pub(crate) object: CreationObject,
     /// Why it failed.
     pub(crate) error: CreationError,
 }
@@ -103,10 +115,6 @@ pub(crate) enum QueueError {
     /// No record has this body id.
     UnknownBody(BodyId),
     /// No record has this constraint id.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "joint components arrive with M8")
-    )]
     UnknownJoint(AnyConstraintId),
 }
 

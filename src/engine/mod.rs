@@ -6,6 +6,7 @@
 
 mod closure;
 mod contacts;
+mod joints;
 mod order;
 mod prepare;
 mod properties;
@@ -19,10 +20,9 @@ mod tests;
 mod world;
 
 pub(crate) use contacts::{ContactIssue, EndFact, StartFact, StartImpact};
+pub(crate) use joints::RawJointImpulse;
 pub(crate) use order::{OrderKey, SpawnSeq, StableId};
-pub(crate) use report::{CreationError, NativeObject, RemovalError};
-pub(crate) use request::BodyRequest;
-#[cfg(test)]
-pub(crate) use request::{JointDesc, JointRequest};
+pub(crate) use report::{CreationError, CreationObject, NativeObject, PrepareReport, RemovalError};
+pub(crate) use request::{BodyRequest, JointDesc, JointRequest};
 pub(crate) use step::StepFacts;
 pub(crate) use world::Engine;

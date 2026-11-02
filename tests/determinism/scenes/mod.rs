@@ -5,6 +5,7 @@ mod box_stack;
 mod deferred_colliders;
 mod despawn_after_events;
 mod forces_and_impulses;
+mod joints;
 mod kinematic_and_teleport;
 mod live_properties;
 mod parallel_spawners;
@@ -14,7 +15,7 @@ use oxijolt::CollisionLayers;
 use oxijolt_bevy::{Collider, RigidBody};
 
 use super::record::Label;
-use super::{Jobs, Report, Request, Scene};
+use super::{Diag, Jobs, Report, Request, Scene};
 
 /// The label of every scene's static ground.
 pub const GROUND: u32 = 999;
@@ -29,6 +30,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::ForcesAndImpulses => forces_and_impulses::install(app),
         Scene::DeferredColliders => deferred_colliders::install(app),
         Scene::LiveProperties => live_properties::install(app),
+        Scene::Joints => joints::install(app),
     }
 }
 
@@ -42,9 +44,30 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::ForcesAndImpulses => forces_and_impulses::expected(step),
         Scene::DeferredColliders => deferred_colliders::expected(step),
         Scene::LiveProperties => live_properties::expected(step),
+        Scene::Joints => joints::expected(step),
     };
     labels.sort_unstable();
     labels
+}
+
+/// The labels that must be mapped to a live joint after `step`, sorted.
+pub fn expected_joint_labels(scene: Scene, step: u64) -> Vec<u32> {
+    match scene {
+        Scene::Joints => joints::expected_joints(step),
+        _ => Vec::new(),
+    }
+}
+
+/// The diagnostics a valid run of `scene` reports: none, except the orphans it scripts.
+pub fn expected_diag(scene: Scene) -> Diag {
+    Diag {
+        joint_orphaned: if scene == Scene::Joints {
+            joints::ORPHANS
+        } else {
+            0
+        },
+        ..Diag::default()
+    }
 }
 
 /// The layer table a scene sets through `JoltSettings::with_layers`, `None` for the default.
@@ -62,6 +85,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::ForcesAndImpulses => forces_and_impulses::witnesses(rows),
         Scene::DeferredColliders => deferred_colliders::witnesses(rows),
         Scene::LiveProperties => live_properties::witnesses(rows),
+        Scene::Joints => joints::witnesses(rows),
     }
 }
 
