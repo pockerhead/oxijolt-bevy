@@ -17,7 +17,7 @@ use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::{HookContext, Insert, Remove};
 use bevy::ecs::observer::On;
-use bevy::ecs::query::With;
+use bevy::ecs::query::{Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Query, ResMut};
 use bevy::ecs::world::{DeferredWorld, World};
@@ -28,20 +28,36 @@ use bevy::transform::components::Transform;
 use oxijolt::Shape;
 use oxijolt::limits::MAX_SHAPE_EXTENT;
 
-use crate::components::RigidBody;
+use crate::components::{Collider, RigidBody};
 use crate::compounds::{CompoundError, DetachError, DetachFailed, DetachQueue, DetachRequest};
 use crate::convert::{quat_to_jolt, vec3_to_jolt};
 use crate::engine::{CompoundPart, CompoundRevision, DetachShape, OrderKey, SpawnSeq};
 use crate::ownership::BodyHandle;
 
-/// Marks a collider as a member of the compound of `parent`. Written only by `Prepare`.
+/// The compound membership of a collider: `Some(parent)` while it is a member of the compound of
+/// `parent`. Written only by `Prepare` and the detach commit.
 ///
-/// Its removal (directly or by despawn) marks the parent for a rescan.
-#[derive(Component, Debug)]
+/// Required by [`Collider`], so it is in the collider's archetype from its spawn and joining or
+/// leaving a compound is a write, never an insert or a removal: making 500k children members
+/// moves no entity and grows no storage. Its presence means nothing, only `parent` does. Its
+/// removal by despawn marks the parent for a rescan. A clone starts as no member.
+#[derive(Component, Debug, Default)]
 #[component(on_remove = member_removed, clone_behavior = Ignore)]
 pub(crate) struct CompoundMember {
-    pub(crate) parent: Entity,
+    pub(crate) parent: Option<Entity>,
 }
+
+/// The compound parent `entity` is a member of, if any.
+pub(crate) fn member_parent(world: &World, entity: Entity) -> Option<Entity> {
+    world.get::<CompoundMember>(entity).and_then(|m| m.parent)
+}
+
+/// Marks a member whose in-place `Transform` changes are watched every `Prepare`: a member of a
+/// root without [`FixedChildPoses`](crate::FixedChildPoses), or one without a `Transform`. Written only by `Prepare` and
+/// the detach commit.
+#[derive(Component, Debug)]
+#[component(storage = "SparseSet", clone_behavior = Ignore)]
+pub(crate) struct WatchedPose;
 
 /// The roots whose membership must be rescanned at the next `Prepare`.
 #[derive(Resource, Debug, Default)]
@@ -54,9 +70,51 @@ pub(crate) fn mark_dirty(world: &mut DeferredWorld, entity: Entity) {
     }
 }
 
+/// Marks the parent (`ChildOf`) and the recorded member parent of `entity` for a rescan, each when
+/// present.
+pub(crate) fn dirty_parents(world: &mut DeferredWorld, entity: Entity) {
+    let parent = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    let member = world.get::<CompoundMember>(entity).and_then(|m| m.parent);
+    for root in [parent, member].into_iter().flatten() {
+        mark_dirty(world, root);
+    }
+}
+
+/// `on_insert` and `on_remove` of [`FixedChildPoses`](crate::FixedChildPoses): the root is rescanned, which re-reads every
+/// child pose and re-derives which members are watched.
+pub(crate) fn fixed_child_poses_changed(mut world: DeferredWorld, ctx: HookContext) {
+    mark_dirty(&mut world, ctx.entity);
+}
+
+/// Child colliders that are not bodies, with their recorded member parent.
+type ChildColliders<'w, 's> = Query<
+    'w,
+    's,
+    (&'static ChildOf, Option<&'static CompoundMember>),
+    (With<Collider>, Without<RigidBody>),
+>;
+
+/// Observer: a collider child that gains a parent (or a new one) changes the compounds of the new
+/// parent and of its recorded member parent.
+pub(crate) fn member_parent_inserted(
+    on: On<Insert<ChildOf>>,
+    colliders: ChildColliders,
+    mut dirty: ResMut<DirtyCompounds>,
+) {
+    if let Ok((child_of, member)) = colliders.get(on.entity) {
+        dirty.0.insert(child_of.parent());
+        if let Some(parent) = member.and_then(|m| m.parent) {
+            dirty.0.insert(parent);
+        }
+    }
+}
+
 /// `on_remove` of [`CompoundMember`]: the parent loses a member.
 fn member_removed(mut world: DeferredWorld, ctx: HookContext) {
-    if let Some(parent) = world.get::<CompoundMember>(ctx.entity).map(|m| m.parent) {
+    if let Some(parent) = world
+        .get::<CompoundMember>(ctx.entity)
+        .and_then(|m| m.parent)
+    {
         mark_dirty(&mut world, parent);
     }
 }
@@ -68,8 +126,8 @@ pub(crate) fn member_input_removed<T: Component>(
     members: Query<&CompoundMember>,
     mut dirty: ResMut<DirtyCompounds>,
 ) {
-    if let Ok(member) = members.get(on.entity) {
-        dirty.0.insert(member.parent);
+    if let Some(parent) = members.get(on.entity).ok().and_then(|m| m.parent) {
+        dirty.0.insert(parent);
     }
 }
 
@@ -81,8 +139,8 @@ pub(crate) fn rigid_body_inserted(
     mut dirty: ResMut<DirtyCompounds>,
 ) {
     dirty.0.insert(on.entity);
-    if let Ok(member) = members.get(on.entity) {
-        dirty.0.insert(member.parent);
+    if let Some(parent) = members.get(on.entity).ok().and_then(|m| m.parent) {
+        dirty.0.insert(parent);
     }
 }
 
@@ -97,10 +155,14 @@ pub(crate) fn root_parent_inserted(
     }
 }
 
-/// Observer: see [`root_parent_inserted`].
+/// Compound roots and bodies.
+type RootsOrBodies<'w, 's> = Query<'w, 's, (), Or<(With<CompoundRoot>, With<RigidBody>)>>;
+
+/// Observer: see [`root_parent_inserted`]. An entity with a body that loses its parent may become a
+/// compound root, so it is rescanned too.
 pub(crate) fn root_parent_removed(
     on: On<Remove<ChildOf>>,
-    roots: Query<(), With<CompoundRoot>>,
+    roots: RootsOrBodies,
     mut dirty: ResMut<DirtyCompounds>,
 ) {
     if roots.contains(on.entity) {

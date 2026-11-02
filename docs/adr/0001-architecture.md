@@ -342,6 +342,33 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
   root per tick. Paused or invalid-dt ticks do not advance `PhysicsStep`, so nothing becomes eligible on them.
   A compound root's body is created at its first eligible build. Without Bevy's `multi_threaded` feature the
   task pool runs a spawned task inside `spawn`, so the build happens in `Prepare` there.
+- **Change detection at scale (amended for 500k children).** `Prepare` does not scan the children. Every
+  input of a compound reaches it as a push signal that marks the root in a persistent dirty set:
+  `Collider` and `StableId` are immutable components, so every change is an insert, and their `on_insert`
+  hooks mark the `ChildOf` parent and the recorded member parent; an observer of `Insert<ChildOf>` on collider
+  children marks the new and the old parent (parenting and reparenting); `on_remove` of the membership marker
+  covers despawn and loss of the `Collider`; observers of `Remove<ChildOf | Transform | StableId>` and of
+  `RigidBody` insert and remove cover the rest, including a body that loses its `ChildOf` and so becomes a
+  root of its children. The dirty set is a resource and `Prepare` is an exclusive system with its own change
+  ticks, so an edit made while `Time<Virtual>` is paused, across updates without a fixed tick or under
+  `PhysicsPaused` is published once, at the request tick plus the latency; a `RemovedComponents` reader would
+  lose it (its buffers are swapped every update). Only in-place `Transform` edits are found by change
+  detection: a private sparse marker `WatchedPose` limits `Changed<Transform>` to the members of roots without
+  `FixedChildPoses` and to members that have no `Transform` yet. `FixedChildPoses` on a root is opt-in: its
+  children's poses are re-read only when the root is rescanned for another reason or the marker is inserted
+  again, and removing it restores in-place watching. A detached island does not inherit it. Membership
+  (`CompoundMember { parent: Option<Entity> }`) is required by `Collider`, so it is in the children's archetype from
+  their spawn and joining or leaving a compound is a write: making 500k children members moves no entity and grows
+  no storage in `Prepare`. `WatchedPose` is a sparse-set marker (the detector's archetype filter needs its
+  presence); the leavers of a rescan are found through an ordered set. The work of the last
+  `Prepare` is published as `JoltDiagnostics::compound_children_scanned` (the members' rows the pose detector
+  visits plus the children of rescanned roots), zero for a settled world of marked roots. Measured in
+  [docs/bench/compound-scale.md](../bench/compound-scale.md): 0.10 ms of `Prepare` for 535k unchanged
+  children under 1217 marked roots, as at 50k. Rejected: a scan of every member per tick (1.2 ms at 535k,
+  the cost this replaces); `RemovedComponents` readers (lose removals across ticks without a `Prepare`);
+  a sparse-set membership marker inserted by `Prepare` (measured: its set grows at 2^19 members and `Prepare` at
+  that crossing is 2.2-2.5 times its neighbours, against 1.0-1.2 with the required component for marked roots;
+  the required component costs the game's spawn up to about 2 ms at its table's doubling instead).
 - **Refusals (amended in M10).** An invalid child (a zero, non-finite or, for a sphere, non-uniform scale; a
   missing `Transform`; a child pose outside oxijolt's shape extent) refuses the whole publication and the body
   keeps its last geometry; so does a parent whose last child is gone (`CompoundError::EmptyParent`). Each
@@ -965,7 +992,7 @@ feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
 
 Status checked on 2026-11-02 against the oxijolt 1.5.0 source (docs.rs source view), oxijolt main at the
 pinned commit `f57b66c` (D14) and `gh issue view`. #4, #6, #7, #8 and #9 shipped in 1.5.0; their GitHub
-issues were still open on 2026-11-01. #5, #10, #11, #12 and #13 are open. Work for #5, #10 and #11 is on main
+issues were still open on 2026-11-01. #5, #10, #11, #12, #13 and #14 are open. Work for #5, #10 and #11 is on main
 at `f57b66c` but not in a release; #12 and #13 are on neither. The decisions above state 1.5.0 capability;
 nothing here relies on work that is not on the pinned commit. Shipped means available in oxijolt, not yet
 wrapped by the plugin: each one is wrapped by the milestone of the decision it affects.
@@ -982,6 +1009,7 @@ wrapped by the plugin: each one is wrapped by the milestone of the decision it a
 | [pockerhead/oxijolt#11](https://github.com/pockerhead/oxijolt/issues/11) | WorldSettings read-only getters (limits, gravity, layers, solver steps, slop) | D8, D15 `JoltSettings::world()` | open; not in 1.5.0. At `f57b66c`: `PhysicsWorld::max_bodies`, `max_body_pairs`, `max_contact_constraints`, `temp_allocator_size` and `layers` (`world.rs` lines 589-618 [src][oj-world]); not wrapped by M10; `world()` still returns the opaque base settings |
 | [pockerhead/oxijolt#12](https://github.com/pockerhead/oxijolt/issues/12) | Public centre-of-mass getters for bodies and shapes | D6 detach from a moving parent | open; not at `f57b66c`. Until it ships, detach from a dynamic or kinematic parent is a typed refusal; a static parent is fully supported. The pin moves to a commit with #12 as a separate item |
 | [pockerhead/oxijolt#13](https://github.com/pockerhead/oxijolt/issues/13) | Change the shape of a static body that is used by constraints | D6 rebuild of a constrained compound | open; not at `f57b66c`; does not block M10. Until it ships, rebuilding or detaching from a parent that a constraint names is a typed `UsedByConstraint` refusal, and the plugin never removes or recreates joints itself |
+| [pockerhead/oxijolt#14](https://github.com/pockerhead/oxijolt/issues/14) | set_shape: wake only around changed sub-shapes, not the whole old+new bounds | D6 rebuild of a live compound | open; not at `f57b66c`. Until it ships, every rebuild of a compound wakes every body within the speculative contact distance of the body's whole bounds (measured in [docs/bench/compound-scale.md](../bench/compound-scale.md): all sleepers on a growing heap); the plugin adds no workaround |
 
 ## 7. Milestones
 

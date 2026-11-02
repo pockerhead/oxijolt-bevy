@@ -22,10 +22,11 @@ use oxijolt::{BodyId, BodySettings, MotionType, ShapeError};
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
 use crate::compound_sync::{
     BuiltBatch, CompoundMember, CompoundRoot, DirtyCompounds, ISLAND_REVISION, MemberInput,
-    Snapshot, is_held,
+    Snapshot, WatchedPose, is_held, member_parent,
 };
 use crate::compounds::{
     CompoundError, ConstraintBlocker, DetachError, DetachFailed, DetachQueue, DetachRequest,
+    FixedChildPoses,
 };
 use crate::convert::{quat_from_jolt, translation_from_jolt};
 use crate::engine::{
@@ -144,12 +145,12 @@ fn check_detach(
     }
     let mut parent = None;
     for &child in &children {
-        let Some(member) = world.get::<CompoundMember>(child) else {
+        let Some(member) = member_parent(world, child) else {
             return Err((parent, DetachError::NotCompoundChild(child)));
         };
         match parent {
-            None => parent = Some(member.parent),
-            Some(parent) if parent != member.parent => {
+            None => parent = Some(member),
+            Some(parent) if parent != member => {
                 return Err((Some(parent), DetachError::MixedParents));
             }
             Some(_) => {}
@@ -553,17 +554,21 @@ fn apply_output(world: &mut World, detach: &PendingOutput, id: BodyId) {
     let sync = BodySync::created(&signature);
     match &detach.island {
         None => {
-            world
-                .entity_mut(target)
-                .remove::<(ChildOf, CompoundMember)>()
-                .insert((
-                    motion,
-                    transform,
-                    velocities.0,
-                    velocities.1,
-                    BodyHandle(id),
-                    sync,
-                ));
+            // `ChildOf` goes while the membership still names the parent, so its removal
+            // observer marks the parent for a rescan.
+            let mut entity = world.entity_mut(target);
+            entity.remove::<(ChildOf, WatchedPose)>();
+            if let Some(mut membership) = entity.get_mut::<CompoundMember>() {
+                membership.parent = None;
+            }
+            entity.insert((
+                motion,
+                transform,
+                velocities.0,
+                velocities.1,
+                BodyHandle(id),
+                sync,
+            ));
         }
         Some((snapshot, revision)) => {
             world.entity_mut(target).insert((
@@ -581,10 +586,21 @@ fn apply_output(world: &mut World, detach: &PendingOutput, id: BodyId) {
                     ..CompoundRoot::default()
                 },
             ));
+            // The same watch policy as a rescan, so the next one changes nothing.
+            let fixed = world.get::<FixedChildPoses>(target).is_some();
             for member in &snapshot.members {
-                world
-                    .entity_mut(member.entity)
-                    .insert((ChildOf(target), CompoundMember { parent: target }));
+                let mut entity = world.entity_mut(member.entity);
+                entity.insert((
+                    ChildOf(target),
+                    CompoundMember {
+                        parent: Some(target),
+                    },
+                ));
+                if fixed && entity.contains::<Transform>() {
+                    entity.remove::<WatchedPose>();
+                } else {
+                    entity.insert(WatchedPose);
+                }
             }
         }
     }

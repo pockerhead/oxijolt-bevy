@@ -464,7 +464,8 @@ jobs:
             compound_sync::tests::the_planned_remainder_is_the_compound_of_the_remainder_snapshot \
             compound_sync::tests::an_uncertified_parent_covers_the_first_request_only \
             compound_sync::tests::certified_compounds_build_every_subset \
-            compound_sync::tests::certified_parents_with_massless_children_build_every_subset; do
+            compound_sync::tests::certified_parents_with_massless_children_build_every_subset \
+            compound_sync::tests::the_capsule_bound_is_the_norm_of_jolts_capsule_box; do
             bash ci/exact-test.sh "$name" --lib || exit 1
           done
 
@@ -525,6 +526,32 @@ jobs:
           done
           bash ci/exact-test.sh law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once --test law_compounds_corpus || exit 1
           bash ci/exact-test.sh law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once_at_two_substeps --test law_compounds_corpus || exit 1
+
+      - name: Law 8 compounds at scale
+        run: |
+          for name in systems::compound_scan_tests::membership_is_required_by_collider_so_members_stay_in_their_spawn_archetype \
+            systems::compound_scan_tests::members_of_a_fixed_root_are_watched_only_without_a_pose \
+            systems::compound_scan_tests::a_detached_collider_loses_membership_and_watching \
+            systems::compound_scan_tests::island_members_are_watched_from_the_commit_unless_the_destination_is_fixed; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+          for name in scale_counter_is_zero_for_a_settled_world_of_fixed_roots \
+            scale_counter_counts_the_watched_members_of_a_default_world \
+            scale_counter_of_a_mixed_world_counts_only_the_watched_roots \
+            scale_every_signal_rebuilds_a_fixed_root_once \
+            scale_every_signal_rebuilds_a_watched_root_once \
+            scale_fixed_child_poses_are_reread_on_a_rescan_or_a_reinsert \
+            scale_a_fixed_child_without_a_transform_is_watched_until_it_gets_one \
+            scale_a_body_that_loses_its_parent_becomes_a_compound_root \
+            scale_detach_from_a_fixed_or_watched_root_keeps_the_counter_and_watches_the_island \
+            scale_a_held_fixed_root_is_rebuilt_from_its_current_children_on_release \
+            scale_a_child_added_to_a_live_static_compound_keeps_its_body \
+            scale_edits_made_while_virtual_time_is_paused_are_published_once \
+            scale_edits_made_across_updates_without_a_tick_are_published_once \
+            scale_edits_made_under_physics_paused_are_published_once; do
+            bash ci/exact-test.sh "$name" --test law_compounds_scale || exit 1
+          done
+          bash ci/exact-test.sh scale_oracle_native_compounds_equal_the_reference_after_every_edit --test law_compounds_scale_oracle || exit 1
 
       - name: Law 3 no orphans with compounds
         run: bash ci/exact-test.sh seeded_compound_sequences_keep_the_no_orphans_law --test law_no_orphans_compounds

@@ -195,7 +195,7 @@ pub use components::{
 /// Compound colliders: the detach commands and the typed failures.
 pub use compounds::{
     CompoundError, CompoundRebuildFailed, ConstraintBlocker, DetachCollider, DetachError,
-    DetachFailed, DetachIsland,
+    DetachFailed, DetachIsland, FixedChildPoses,
 };
 /// Diagnostics, failure messages and the ownership check.
 pub use diagnostics::{

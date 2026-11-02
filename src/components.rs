@@ -8,7 +8,11 @@ use bevy::math::Vec3;
 use bevy::transform::components::Transform;
 use oxijolt::{Shape, ShapeError};
 
-use crate::ownership::{SpawnOrder, assign_spawn_seq_hook, collider_removed, rigid_body_removed};
+use crate::compound_sync::CompoundMember;
+use crate::ownership::{
+    SpawnOrder, assign_spawn_seq_hook, collider_inserted, collider_removed, rigid_body_removed,
+    stable_id_inserted,
+};
 
 /// Makes an entity a Jolt rigid body of the given motion type.
 ///
@@ -80,7 +84,10 @@ pub enum RigidBody {
 /// [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps; a body whose
 /// first geometry is a compound is created then too. A child that cannot be built refuses the
 /// whole geometry with [`CompoundRebuildFailed`](crate::CompoundRebuildFailed), and the body keeps
-/// its last one. Children take every property from the body.
+/// its last one. Children take every property from the body. On a root with
+/// [`FixedChildPoses`](crate::FixedChildPoses), moving a child in place does not rebuild.
+///
+/// The component is immutable: change it by inserting a new value.
 ///
 /// ```
 /// use bevy::math::Vec3;
@@ -95,8 +102,13 @@ pub enum RigidBody {
 /// # }
 /// ```
 #[derive(Component, Clone)]
-#[require(SpawnOrder)]
-#[component(on_add = assign_spawn_seq_hook, on_remove = collider_removed)]
+#[require(SpawnOrder, CompoundMember)]
+#[component(
+    immutable,
+    on_add = assign_spawn_seq_hook,
+    on_insert = collider_inserted,
+    on_remove = collider_removed
+)]
 pub struct Collider {
     shape: Arc<Shape>,
     desc: ColliderDesc,
@@ -226,6 +238,8 @@ impl fmt::Debug for Collider {
 /// [`JoltDiagnostics::duplicate_stable_ids`](crate::JoltDiagnostics::duplicate_stable_ids).
 /// Uniqueness across batches is not checked.
 ///
+/// The component is immutable: change it by inserting a new value.
+///
 /// ```
 /// use bevy::prelude::*;
 /// use oxijolt_bevy::{Collider, RigidBody, StableId};
@@ -237,6 +251,7 @@ impl fmt::Debug for Collider {
 /// # }
 /// ```
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[component(immutable, on_insert = stable_id_inserted)]
 pub struct StableId(pub u64);
 
 impl From<StableId> for crate::engine::StableId {

@@ -143,7 +143,7 @@ fn a_root_with_children_becomes_a_compound_body_at_its_eligibility_tick() -> Tes
             .world()
             .get::<CompoundMember>(child)
             .ok_or("no member")?;
-        assert_eq!(member.parent, root);
+        assert_eq!(member.parent, Some(root));
         assert_eq!(body(&app, child), None);
     }
     assert_eq!(
@@ -299,7 +299,12 @@ fn detach_collider_creates_a_body_at_the_child_world_pose() -> TestResult {
     tick(&mut app);
     let detached = body(&app, children[0]).ok_or("no detached body")?;
     assert!(app.world().get::<ChildOf>(children[0]).is_none());
-    assert!(app.world().get::<CompoundMember>(children[0]).is_none());
+    assert_eq!(
+        app.world()
+            .get::<CompoundMember>(children[0])
+            .and_then(|m| m.parent),
+        None
+    );
     assert_eq!(
         app.world().get::<RigidBody>(children[0]),
         Some(&RigidBody::Dynamic)
@@ -366,7 +371,9 @@ fn detach_island_moves_children_into_one_new_compound_body() -> TestResult {
             Some(destination)
         );
         assert_eq!(
-            app.world().get::<CompoundMember>(child).map(|m| m.parent),
+            app.world()
+                .get::<CompoundMember>(child)
+                .and_then(|m| m.parent),
             Some(destination)
         );
     }

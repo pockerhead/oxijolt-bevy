@@ -8,8 +8,12 @@ once. It is a reference point, not a gate.
 
 - Command: `cargo +1.98.1 bench --locked --bench detach_batch` (`benches/detach_batch.rs`), run alone.
 - Cargo profile: `bench` (inherits `release`). The raw reports go to `target/bench/detach_batch-release.txt`.
-- Features: default (`prebuilt`), single precision.
-- Source: commit `1ce37c3` plus the uncommitted test, benchmark and certificate changes of the same change set.
+- Features: default, single precision. oxijolt is the git dependency at rev `f57b66c`; at a git rev after 1.5.0
+  the prebuilt archive does not match the native sources, so Jolt is built from source (the build script says
+  "building joltc from source: the native sources differ from the released ones").
+- Source: commit `3196f81` plus the uncommitted tests, documentation and benchmark rows of the compound-scale
+  change set (`docs/bench/compound-scale.md`). The first run of this benchmark was at `1ce37c3` with the same
+  scene.
 - Toolchain: `rustc 1.98.1 (48a229cea 2026-09-01)`.
 - Machine: 11th Gen Intel Core i9-11900K @ 3.50 GHz, 16 logical processors, Windows 11 Pro 10.0.26200.
 
@@ -59,21 +63,21 @@ expected late-build count, and a ray from below that still hits a remaining chil
 
 | row | commits | failures | build inline | build | Prepare | creations | set_shape | remainder | optimize | rest | Step | update |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| n1 | 1 | 0 | no | 0.359 / 0.371 | 0.423 / 0.492 | 0.006 / 0.010 | 0.015 / 0.023 | 0.000 / 0.000 | 0.001 / 0.001 | 0.402 / 0.463 | 0.103 / 0.105 | 0.657 / 0.730 |
-| n1000_ready | 1000 | 0 | no | 0.318 / 0.345 | 3.646 / 3.873 | 0.853 / 0.883 | 0.067 / 0.099 | 0.000 / 0.000 | 0.106 / 0.117 | 2.603 / 2.806 | 0.457 / 0.500 | 4.581 / 4.775 |
-| n1000_inline | 1000 | 0 | yes | 0.267 / 0.290 | 3.868 / 3.935 | 0.869 / 0.884 | 0.059 / 0.069 | 0.000 / 0.000 | 0.106 / 0.123 | 2.561 / 2.663 | 0.461 / 0.551 | 4.777 / 4.954 |
-| n1000_one_failure | 999 | 1 | no | 0.330 / 0.334 | 3.952 / 4.113 | 0.845 / 0.908 | 0.059 / 0.063 | 0.130 / 0.255 | 0.103 / 0.110 | 2.748 / 2.956 | 0.463 / 0.500 | 4.829 / 5.035 |
+| n1 | 1 | 0 | no | 0.347 / 0.355 | 0.400 / 0.425 | 0.004 / 0.004 | 0.015 / 0.021 | 0.000 / 0.000 | 0.001 / 0.001 | 0.382 / 0.400 | 0.100 / 0.135 | 0.652 / 0.691 |
+| n1000_ready | 1000 | 0 | no | 0.322 / 0.341 | 2.885 / 2.906 | 0.615 / 0.627 | 0.057 / 0.066 | 0.000 / 0.000 | 0.105 / 0.110 | 2.104 / 2.149 | 0.469 / 0.482 | 3.867 / 3.892 |
+| n1000_inline | 1000 | 0 | yes | 0.292 / 0.303 | 3.268 / 3.417 | 0.583 / 0.720 | 0.061 / 0.070 | 0.000 / 0.000 | 0.105 / 0.165 | 2.170 / 2.320 | 0.450 / 0.520 | 4.103 / 4.370 |
+| n1000_one_failure | 999 | 1 | no | 0.331 / 0.366 | 3.244 / 3.416 | 0.581 / 0.656 | 0.055 / 0.070 | 0.157 / 0.164 | 0.106 / 0.117 | 2.287 / 2.532 | 0.470 / 0.500 | 4.127 / 4.273 |
 
 ## Reading
 
-- A 1000-child batch costs about 3.6 ms of `Prepare` (3.9 ms with the build inline or with one failed
-  creation), against 0.4 ms for one command. No repetition spiked: in the 1000-command rows the largest
-  commit `Prepare` is within 7 % of the median.
-- The 1000 `create_body` calls take about 0.85 ms, under a quarter of the commit `Prepare`. They do not
+- A 1000-child batch costs about 2.9 ms of `Prepare` (3.3 ms with the build inline or with one failed
+  creation), against 0.4 ms for one command (at `1ce37c3`: 3.6 and 3.9 ms). No repetition spiked: in the
+  1000-command rows the largest commit `Prepare` is within 6 % of the median.
+- The 1000 `create_body` calls take about 0.6 ms, under a quarter of the commit `Prepare`. They do not
   dominate, so this measurement gives no case for a batch body insertion API in oxijolt.
 - The parent's one `set_shape` (500 remaining children) is under 0.1 ms; the inline remainder after one failed
-  creation adds 0.13 ms; `optimize_broad_phase` 0.1 ms.
-- The largest part is the ECS side ("rest", about 2.6 ms for 1000 commits).
+  creation adds 0.16 ms; `optimize_broad_phase` 0.1 ms.
+- The largest part is the ECS side ("rest", about 2.1 ms for 1000 commits).
 - The batch build itself (1000 leaf outputs, the 501-child remainder and the extent certificate) is about
   0.3 ms; off-thread it costs the commit tick nothing.
 - The following `Step`, with 1000 new dynamic bodies, took about 0.46 ms.

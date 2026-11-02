@@ -13,8 +13,8 @@ use oxijolt::{CollisionLayers, PhysicsWorld, WorldSettings};
 use crate::breakables::{BreakableJointRejected, JointBroken, UnsupportedBreakable};
 use crate::components::StableId;
 use crate::compound_sync::{
-    DirtyCompounds, member_input_removed, rigid_body_inserted, root_parent_inserted,
-    root_parent_removed,
+    DirtyCompounds, member_input_removed, member_parent_inserted, rigid_body_inserted,
+    root_parent_inserted, root_parent_removed,
 };
 use crate::compounds::{CompoundRebuildFailed, DetachFailed, DetachQueue};
 use crate::diagnostics::{
@@ -426,6 +426,7 @@ impl Plugin for JoltPlugin {
             .add_observer(member_input_removed::<ChildOf>)
             .add_observer(member_input_removed::<Transform>)
             .add_observer(member_input_removed::<StableId>)
+            .add_observer(member_parent_inserted)
             .add_observer(rigid_body_inserted)
             .add_observer(root_parent_inserted)
             .add_observer(root_parent_removed);

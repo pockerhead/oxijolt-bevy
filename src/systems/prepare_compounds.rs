@@ -2,9 +2,12 @@
 //! pipeline, shape commits and compound root creations, and the ECS side of their outcomes.
 //!
 //! Each `Prepare`, before the leaf body candidates:
-//! 1. roots that lost their body get a new incarnation; the roots marked dirty (hooks, observers,
-//!    changed members) are rescanned, except held roots (a body and a `ChildOf`), which keep
-//!    their members, request no build and get no shape commit;
+//! 1. roots that lost their body get a new incarnation; the roots marked dirty (hooks and
+//!    observers on `Collider`, `StableId`, `ChildOf`, `Transform`, `RigidBody` and
+//!    `FixedChildPoses`) and the parents of watched members whose `Transform` changed are
+//!    rescanned, except held roots (a body and a `ChildOf`), which keep their members, request
+//!    no build and get no shape commit. Nothing else is scanned, so an unchanged world of roots
+//!    with `FixedChildPoses` costs no work per child;
 //! 2. queued detach commands are validated against the fresh membership, and every detach queued
 //!    on a root is checked again (target, members, scale, parent motion, destination); each
 //!    invalid one is refused by target, the others stay;
@@ -27,7 +30,7 @@ use std::sync::Arc;
 
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::{ChildOf, Children};
-use bevy::ecs::query::{Added, Changed, Has, Or, QueryState, With, Without};
+use bevy::ecs::query::{Changed, Has, QueryState, With, Without};
 use bevy::ecs::world::World;
 use bevy::log::error;
 use bevy::tasks::AsyncComputeTaskPool;
@@ -37,10 +40,11 @@ use bevy::transform::components::Transform;
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
 use crate::compound_sync::{
     Build, BuildInputs, Built, CompoundMember, CompoundRoot, DirtyCompounds, LeafInput,
-    MemberInput, Snapshot, UNKNOWN_DESC, Wanted, build, is_held,
+    MemberInput, Snapshot, UNKNOWN_DESC, Wanted, WatchedPose, build, is_held, member_parent,
 };
 use crate::compounds::{
     CompoundError, CompoundRebuildFailed, DetachError, DetachFailed, DetachQueue, DetachRequest,
+    FixedChildPoses,
 };
 use crate::diagnostics::{BodyCreationError, JoltDiagnostics};
 use crate::engine::{
@@ -55,21 +59,10 @@ use crate::systems::prepare_detach::{
     revalidate, validate_detaches,
 };
 
-/// Child colliders of a body whose compound inputs changed since the last `Prepare`.
-pub(crate) type MemberChanges = QueryState<
-    (&'static ChildOf, Option<&'static CompoundMember>),
-    (
-        With<Collider>,
-        Without<RigidBody>,
-        Or<(
-            Changed<Collider>,
-            Changed<Transform>,
-            Changed<ChildOf>,
-            Changed<StableId>,
-            Added<SpawnOrder>,
-        )>,
-    ),
->;
+/// Watched members whose `Transform` changed since the last `Prepare`. Every other compound input
+/// is pushed into [`DirtyCompounds`] by hooks and observers.
+pub(crate) type MemberChanges =
+    QueryState<&'static CompoundMember, (With<WatchedPose>, Changed<Transform>)>;
 
 /// Every compound root.
 pub(crate) type Roots = QueryState<Entity, With<CompoundRoot>>;
@@ -150,11 +143,15 @@ pub(crate) fn prepare_compounds(
 ) -> CompoundBatch {
     let mut batch = CompoundBatch::default();
     let mut touched = mem::take(&mut world.resource_mut::<DirtyCompounds>().0);
-    for (child_of, member) in changes.iter(world) {
-        touched.insert(child_of.parent());
-        if let Some(member) = member {
-            touched.insert(member.parent);
-        }
+    changes.update_archetypes(world);
+    // Candidate rows before the change filter: the work of the detector, not what it yields.
+    let mut scanned: usize = changes
+        .matched_archetypes()
+        .filter_map(|id| world.archetypes().get(id))
+        .map(|archetype| archetype.len() as usize)
+        .sum();
+    for member in changes.iter(world) {
+        touched.extend(member.parent);
     }
     let existing: Vec<Entity> = roots.iter(world).collect();
     for root in existing {
@@ -163,7 +160,7 @@ pub(crate) fn prepare_compounds(
         }
     }
     for &root in &touched {
-        refresh(world, root);
+        refresh(world, root, &mut scanned);
     }
     // Detaches of roots despawned or removed since the last `Prepare`, or just now by `refresh`.
     let orphaned = mem::take(&mut world.resource_mut::<DetachQueue>().orphaned);
@@ -191,6 +188,7 @@ pub(crate) fn prepare_compounds(
     let mut diagnostics = world.resource_mut::<JoltDiagnostics>();
     diagnostics.stale_compound_builds += batch.stale;
     diagnostics.late_compound_builds += batch.late;
+    diagnostics.compound_children_scanned = scanned;
     batch
 }
 
@@ -221,9 +219,11 @@ fn lifecycle(world: &mut World, root: Entity) -> bool {
     !state.has_body && state.snapshot.leaf.as_ref().map(|leaf| leaf.desc) != collider
 }
 
-/// Rescans the members of `root`, keeps `CompoundMember` in step, and adds or drops its
-/// [`CompoundRoot`]. A held root keeps its members as they are.
-fn refresh(world: &mut World, root: Entity) {
+/// Rescans the members of `root`, keeps `CompoundMember::parent` in step, and adds or drops its
+/// [`CompoundRoot`]. A held root keeps its members as they are. Members of a root with
+/// [`FixedChildPoses`] are watched only while they have no `Transform`, the others always. Adds
+/// every direct child it examines to `scanned`.
+fn refresh(world: &mut World, root: Entity, scanned: &mut usize) {
     let Ok(entity) = world.get_entity(root) else {
         return;
     };
@@ -232,8 +232,10 @@ fn refresh(world: &mut World, root: Entity) {
     }
     let is_root = entity.contains::<RigidBody>() && !entity.contains::<ChildOf>();
     let body = entity.get::<BodyHandle>().map(|handle| handle.0);
+    let fixed = entity.contains::<FixedChildPoses>();
     let mut members = Vec::new();
     if is_root && let Some(children) = entity.get::<Children>() {
+        *scanned += children.len();
         for &child in &**children {
             let Ok(child_ref) = world.get_entity(child) else {
                 continue;
@@ -302,25 +304,39 @@ fn refresh(world: &mut World, root: Entity) {
     };
 
     for member in &members {
-        let held = world.get::<CompoundMember>(member.entity).map(|m| m.parent);
+        let held = member_parent(world, member.entity);
+        let watched = world.get::<WatchedPose>(member.entity).is_some();
+        let watch = !fixed || member.pose.is_none();
+        let mut entity = world.entity_mut(member.entity);
         if held != Some(root) {
-            world
-                .entity_mut(member.entity)
-                .insert(CompoundMember { parent: root });
+            // A write into the required component; inserted only for a clone, which has none.
+            match entity.get_mut::<CompoundMember>() {
+                Some(mut membership) => membership.parent = Some(root),
+                None => {
+                    entity.insert(CompoundMember { parent: Some(root) });
+                }
+            }
+        }
+        if watch && !watched {
+            entity.insert(WatchedPose);
+        } else if !watch && watched {
+            entity.remove::<WatchedPose>();
         }
     }
     let has_body = match &old {
         Some((old, has_body)) => {
+            let current: BTreeSet<Entity> = members.iter().map(|m| m.entity).collect();
             for &entity in old {
-                if members.iter().any(|m| m.entity == entity) {
+                if current.contains(&entity) {
                     continue;
                 }
-                if world
-                    .get::<CompoundMember>(entity)
-                    .is_some_and(|m| m.parent == root)
+                if member_parent(world, entity) == Some(root)
                     && let Ok(mut entity) = world.get_entity_mut(entity)
                 {
-                    entity.remove::<CompoundMember>();
+                    entity.remove::<WatchedPose>();
+                    if let Some(mut membership) = entity.get_mut::<CompoundMember>() {
+                        membership.parent = None;
+                    }
                 }
             }
             *has_body

@@ -1,7 +1,8 @@
 //! Compound colliders and detach, headless.
 //!
 //! - A static building is one body: its blocks are `Collider` children (`ChildOf`) of a
-//!   `RigidBody::Static` root, one compound shape built off the main thread.
+//!   `RigidBody::Static` root, one compound shape built off the main thread. The root has
+//!   `FixedChildPoses`, so while nothing changes `Prepare` examines none of its blocks.
 //! - A ball dropped on the roof reports `CollisionStart` with `collider1`/`collider2` naming the
 //!   block it hit, not only the building.
 //! - `DetachCollider` turns one block into its own dynamic body at the block's world pose;
@@ -20,7 +21,8 @@ use bevy::time::TimeUpdateStrategy;
 use oxijolt_bevy::oxijolt::{FixedConstraintSettings, RVec3, Real, Vec3 as JoltVec3};
 use oxijolt_bevy::{
     Collider, CollisionEventsEnabled, CollisionStart, DetachCollider, DetachError, DetachFailed,
-    DetachIsland, FixedJoint, JoltDiagnostics, JoltPlugin, JoltSettings, PhysicsSystems, RigidBody,
+    DetachIsland, FixedChildPoses, FixedJoint, JoltDiagnostics, JoltPlugin, JoltSettings,
+    PhysicsSystems, RigidBody,
 };
 
 /// Half extent of a block, m.
@@ -80,7 +82,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         Transform::from_xyz(0.0, -0.5, 0.0),
     ));
     let building = world
-        .spawn((RigidBody::Static, Transform::from_xyz(0.0, 0.0, 0.0)))
+        .spawn((
+            RigidBody::Static,
+            FixedChildPoses,
+            Transform::from_xyz(0.0, 0.0, 0.0),
+        ))
         .id();
     let mut blocks = Vec::new();
     for floor in 0..FLOORS {
@@ -112,6 +118,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     app.update(); // the first update only starts the clock
     run(&mut app, 10);
+    let scanned = app
+        .world()
+        .resource::<JoltDiagnostics>()
+        .compound_children_scanned();
+    if scanned != 0 {
+        return Err(format!("Prepare examined {scanned} blocks of an unchanged building").into());
+    }
     let hit = app
         .world()
         .resource::<Seen>()

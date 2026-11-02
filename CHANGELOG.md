@@ -21,6 +21,10 @@ All notable changes to this crate are documented here. The format follows
 - `CollisionStart` and `CollisionEnd` have new public fields `collider1` and `collider2`, the collider entity
   of each side (the compound child for a compound body, the body's entity otherwise). Code that constructs
   these messages must set them.
+- `Collider` and `StableId` are immutable components: change one by inserting a new value
+  (`entity.insert(collider)`); `get_mut::<Collider>` and `Mut<StableId>` no longer compile. The plugin
+  registers `on_insert` hooks on both, so a user `on_insert` hook on these types conflicts with it (Bevy allows
+  one hook per kind); observers are unaffected.
 
 ### Added
 
@@ -35,6 +39,14 @@ All notable changes to this crate are documented here. The format follows
   `PhysicsSystems::SyncToPhysics` of the next fixed tick. A value oxijolt refuses is reported once as a
   `BodyInputRejected` message.
 - Example `properties`.
+- `FixedChildPoses`, a marker for a compound root: moving a child's `Transform` in place does not rebuild the
+  compound, and an unchanged world of such roots costs `Prepare` no work per child. Poses are re-read when the
+  root is rescanned for another reason (a child added, removed, replaced, reparented, a `StableId` change) or
+  the marker is inserted again; removing it restores in-place watching.
+- `JoltDiagnostics::compound_children_scanned`: how many compound children the last `Prepare` examined.
+- Benchmark `compound_scale` (`benches/compound_scale.rs`): steady state of 50k and 535k compound children,
+  creation of the 535k-child world, and growth of a live static compound by one child at 1k, 4k and 16k
+  children, with the sleepers each rebuild wakes. Numbers in `docs/bench/compound-scale.md`.
 - Joint components `FixedJoint`, `PointJoint`, `HingeJoint`, `SliderJoint`, `DistanceJoint`, `SixDofJoint`,
   `PulleyJoint`, `GearJoint` and `RackAndPinionJoint`, created in `Prepare` after bodies (couplings after
   their references) and removed with their entity or component. Settings are creation-only: a live edit is
@@ -93,6 +105,19 @@ All notable changes to this crate are documented here. The format follows
 
 ### Changed
 
+- `Prepare` finds compound edits from hooks and observers instead of scanning every compound child each tick:
+  for 535k unchanged children under roots with `FixedChildPoses` it takes 0.10 ms (was 1.2 ms); without the
+  marker 0.50 ms. Edits made while `Time<Virtual>` is paused, across updates without a fixed tick or under
+  `PhysicsPaused` are published once, at the request tick plus the latency.
+- Compound membership is a crate-private component required by `Collider` (every collider entity carries it,
+  one more column in its table), so `Prepare` no longer moves every child into a second table: the creation spike
+  of a 535k-child world in `Prepare` at 2^19 children is 2.0 ms with `FixedChildPoses`, 5.2 ms without (was
+  26.9 ms); the worst frame is now Bevy's own growth of the children's spawn table.
+- A body that loses its `ChildOf` (a root never created because it had a parent, or one that gained and lost a
+  parent before its creation) becomes a compound root of its collider children. Before, it stayed a leaf or
+  bodiless until one of its children changed.
+- Finding the children that left a compound root is no longer quadratic in its children: adding one child to a
+  live static compound of 16k children costs 3 ms of `Prepare` (was 159 ms).
 - Detach batching: every valid `DetachCollider` and `DetachIsland` queued on one parent when its build is
   requested commits in the same `Prepare` with one parent rebuild, and `JoltDiagnostics::compound_rebuilds()`
   counts that rebuild once. The new bodies are created in the `(StableId, spawn)` order of the targets (was

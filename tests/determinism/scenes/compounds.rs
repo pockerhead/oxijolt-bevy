@@ -1,8 +1,10 @@
-//! `compounds`: a static building, one compound of 40 cube children (some with a `StableId`), under
-//! a stream of balls; a child moves at tick 30, one child detaches at tick 40; at tick 48 an island
+//! `compounds`: a static building with `FixedChildPoses`, one compound of 40 cube children (some
+//! with a `StableId`), under a stream of balls; a child moves at tick 30 and the marker is inserted
+//! again in the same tick, so the move is published; one child detaches at tick 40; at tick 48 an island
 //! of two and two collider detaches are queued against their key order as one batch, and one of
 //! the colliders has a zero `Mass`, so its creation fails and the others commit; three children
-//! detach as one island at tick 55; a weld to the building refuses a detach at tick 70, is removed
+//! detach as one island at tick 55 (without the marker, so its members are watched) and one of
+//! them moves in place at tick 65; a weld to the building refuses a detach at tick 70, is removed
 //! at tick 75, the detach succeeds at tick 80 and a new weld is added at tick 90. Builds have a
 //! latency of 2 steps.
 //!
@@ -20,7 +22,8 @@ use bevy::tasks::AsyncComputeTaskPool;
 use oxijolt::{FixedConstraintSettings, RVec3, Real};
 use oxijolt_bevy::{
     Collider, CollisionEventsEnabled, DetachCollider, DetachError, DetachFailed, DetachIsland,
-    FixedJoint, JoltDiagnostics, Mass, PhysicsStep, PhysicsSystems, RigidBody, StableId,
+    FixedChildPoses, FixedJoint, JoltDiagnostics, Mass, PhysicsStep, PhysicsSystems, RigidBody,
+    StableId,
 };
 
 use super::{GROUND, spawn_ground};
@@ -64,6 +67,8 @@ const BATCH_DETACHED: u32 = CHILD + 29;
 const BATCH_FAILED: u32 = CHILD + 28;
 const ISLAND_TICK: u64 = 55;
 const ISLAND_CHILDREN: [u32; 3] = [CHILD + 33, CHILD + 34, CHILD + 32];
+/// An island member moved in place after the island is committed.
+const ISLAND_MOVE_TICK: u64 = 65;
 const WELD_TICK: u64 = 60;
 const REFUSED_TICK: u64 = 70;
 const UNWELD_TICK: u64 = 75;
@@ -78,9 +83,9 @@ const fn committed(tick: u64) -> u64 {
     tick + LATENCY as u64
 }
 
-/// Builds that are applied in a run: the building's creation, the move, and four detaches (the
-/// batch is one build).
-const BUILDS: u64 = 6;
+/// Builds that are applied in a run: the building's creation, the two moves, and four detaches
+/// (the batch is one build).
+const BUILDS: u64 = 7;
 
 pub fn install(app: &mut App, request: &Request) {
     let world = app.world_mut();
@@ -89,6 +94,7 @@ pub fn install(app: &mut App, request: &Request) {
         .spawn((
             RigidBody::Static,
             Transform::from_xyz(0.0, 0.0, 0.0),
+            FixedChildPoses,
             Label(BUILDING),
         ))
         .id();
@@ -213,6 +219,13 @@ fn script(
             let mut moved = transforms
                 .get_mut(entity_of(&labelled, MOVED))
                 .expect("GATE broken: the moved child has a Transform");
+            moved.translation.z += 0.1;
+            commands.entity(building()).insert(FixedChildPoses);
+        }
+        ISLAND_MOVE_TICK => {
+            let mut moved = transforms
+                .get_mut(entity_of(&labelled, ISLAND_CHILDREN[0]))
+                .expect("GATE broken: the island child has a Transform");
             moved.translation.z += 0.1;
         }
         DETACH_TICK => {
@@ -353,9 +366,9 @@ pub fn expected_joints(step: u64) -> Vec<u32> {
 }
 
 /// Witnesses over one substeps group: exactly two refusals, the failed creation of the batch
-/// and the welded detach naming one blocker; six builds applied, every one of
-/// them inline in the parked rows and none stale; five publications (the move, two detaches, the
-/// batch and the island); and a `CollisionStart` naming a building child.
+/// and the welded detach naming one blocker; seven builds applied, every one of
+/// them inline in the parked rows and none stale; six publications (the two moves, two detaches,
+/// the batch and the island); and a `CollisionStart` naming a building child.
 pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
     for (request, report) in rows {
         let name = request.encode();

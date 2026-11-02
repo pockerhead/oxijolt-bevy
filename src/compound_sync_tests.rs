@@ -445,3 +445,47 @@ fn certified_parents_with_massless_children_build_every_subset() {
     assert!(certified_count >= 20, "{certified_count} certified parents");
     assert!(subsets > 300, "{subsets} subsets");
 }
+
+/// The certificate's capsule radius is the norm of Jolt's capsule bounding box half extent,
+/// `(r, h + r, r)` (`CapsuleShape.cpp`: `Vec3::sReplicate(mRadius) + Vec3(0,
+/// mHalfHeightOfCylinder, 0)`), and a capsule at the far end of a parent decides the certificate
+/// at that radius: one `f32` step of the child's position past the limit is not certified.
+#[test]
+fn the_capsule_bound_is_the_norm_of_jolts_capsule_box() {
+    let (h, r) = (1.0_f32, 0.5_f32);
+    let capsule = Collider::capsule(h, r).expect("a capsule");
+    let [r64, h64] = [r, h].map(f64::from);
+    let expected = (r64 * r64 + (h64 + r64) * (h64 + r64) + r64 * r64).sqrt();
+    assert_eq!(
+        half_diagonal(capsule.desc_bits()).to_bits(),
+        expected.to_bits(),
+        "bit-exact"
+    );
+
+    // One capsule at x = t: the parent spans from the origin to t + expected on x.
+    let all = entities(1);
+    let at = |t: f32| Snapshot {
+        leaf: None,
+        members: vec![member(
+            all[0],
+            1,
+            &capsule,
+            Transform::from_xyz(t, 0.0, 0.0),
+        )],
+    };
+    let limit = 0.999 * f64::from(MAX_SHAPE_EXTENT);
+    let mut inside = (limit - expected) as f32;
+    while f64::from(inside) + expected > limit {
+        inside = inside.next_down();
+    }
+    while f64::from(inside.next_up()) + expected <= limit {
+        inside = inside.next_up();
+    }
+    let outside = inside.next_up();
+    assert!(
+        f64::from(outside) + expected > limit,
+        "GATE broken: the outside sample is inside"
+    );
+    assert!(is_certified(&at(inside)), "the span just inside the limit");
+    assert!(!is_certified(&at(outside)), "one step outside the limit");
+}

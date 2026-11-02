@@ -4,6 +4,8 @@
 mod breakable_tests;
 mod breakables;
 #[cfg(test)]
+mod compound_scan_tests;
+#[cfg(test)]
 mod compound_tests;
 mod events;
 #[cfg(test)]

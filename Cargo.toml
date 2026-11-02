@@ -39,5 +39,9 @@ harness = false
 name = "detach_batch"
 harness = false
 
+[[bench]]
+name = "compound_scale"
+harness = false
+
 [lints.rust]
 missing_docs = "warn"

@@ -10,7 +10,7 @@ use bevy::log::error;
 use oxijolt::BodyId;
 
 use crate::components::RigidBody;
-use crate::compound_sync::{CompoundMember, mark_dirty};
+use crate::compound_sync::{CompoundMember, dirty_parents, mark_dirty};
 use crate::engine::SpawnSeq;
 use crate::property_sync::{PropertyCache, ResolvedProperties};
 use crate::resource::JoltWorld;
@@ -159,10 +159,24 @@ pub(crate) fn rigid_body_removed(mut world: DeferredWorld, ctx: HookContext) {
         .try_remove::<(BodyHandle, BodySync, CreationFailed)>();
 }
 
+/// `on_insert` of `Collider` (immutable, so every change is an insert): the compounds of its parent
+/// and of its recorded member parent are rescanned.
+pub(crate) fn collider_inserted(mut world: DeferredWorld, ctx: HookContext) {
+    dirty_parents(&mut world, ctx.entity);
+}
+
+/// `on_insert` of `StableId` (immutable): a member's order may change.
+pub(crate) fn stable_id_inserted(mut world: DeferredWorld, ctx: HookContext) {
+    dirty_parents(&mut world, ctx.entity);
+}
+
 /// `on_remove` of `Collider`: a later re-add is a fresh creation attempt, and a compound member
 /// leaves its parent's compound.
 pub(crate) fn collider_removed(mut world: DeferredWorld, ctx: HookContext) {
-    if let Some(parent) = world.get::<CompoundMember>(ctx.entity).map(|m| m.parent) {
+    if let Some(parent) = world
+        .get::<CompoundMember>(ctx.entity)
+        .and_then(|m| m.parent)
+    {
         mark_dirty(&mut world, parent);
     }
     world

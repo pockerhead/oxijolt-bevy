@@ -57,6 +57,7 @@ pub struct JoltDiagnostics {
     pub(crate) compound_rebuilds: u64,
     pub(crate) stale_compound_builds: u64,
     pub(crate) late_compound_builds: u64,
+    pub(crate) compound_children_scanned: usize,
 }
 
 impl JoltDiagnostics {
@@ -79,6 +80,14 @@ impl JoltDiagnostics {
     /// [`JoltSettings::with_compound_latency`](crate::JoltSettings::with_compound_latency)).
     pub fn late_compound_builds(&self) -> u64 {
         self.late_compound_builds
+    }
+
+    /// How many compound children the last executed `Prepare` examined: children of roots
+    /// rescanned this `Prepare` plus children whose in-place pose is watched. Children of roots
+    /// with [`FixedChildPoses`](crate::FixedChildPoses) count only when their root is rescanned.
+    /// Unchanged on updates without a `Prepare`.
+    pub fn compound_children_scanned(&self) -> usize {
+        self.compound_children_scanned
     }
 
     /// How many breakable joints the last executed break pass evaluated: registered, enabled, and

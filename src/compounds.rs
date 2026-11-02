@@ -8,6 +8,7 @@
 use std::error::Error;
 use std::fmt;
 
+use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::Message;
 use bevy::ecs::resource::Resource;
@@ -17,6 +18,34 @@ use bevy::math::Vec3;
 use oxijolt::{AnyConstraintId, BodyError, ShapeError};
 
 use crate::components::RigidBody;
+use crate::compound_sync::fixed_child_poses_changed;
+
+/// Put on a compound root: its children's poses are fixed, so moving a child's `Transform` in
+/// place does not rebuild the compound, and `Prepare` does no work per child for this root while
+/// nothing else changes.
+///
+/// The poses are re-read whenever the root is rescanned for another reason: a child added,
+/// removed, replaced, reparented, or a [`StableId`](crate::StableId) change. Inserting
+/// `FixedChildPoses` again (even when it is already present) requests that rescan too, so a moved
+/// child is published after [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency)
+/// steps. Removing it restores in-place watching. A child without a `Transform` stays watched, so
+/// inserting its `Transform` is seen. The body created by
+/// [`DetachIsland`] does not inherit it; put it on that body yourself.
+///
+/// ```
+/// use bevy::prelude::*;
+/// use oxijolt_bevy::{Collider, FixedChildPoses, RigidBody};
+///
+/// # fn main() -> Result<(), oxijolt_bevy::oxijolt::ShapeError> {
+/// let mut world = World::new();
+/// let building = world.spawn((RigidBody::Static, FixedChildPoses)).id();
+/// world.spawn((Collider::cuboid(Vec3::splat(0.5))?, Transform::default(), ChildOf(building)));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[component(on_insert = fixed_child_poses_changed, on_remove = fixed_child_poses_changed)]
+pub struct FixedChildPoses;
 
 /// Detaches one compound child into its own body of motion type `motion`.
 ///
