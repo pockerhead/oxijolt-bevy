@@ -1,5 +1,7 @@
 //! Law 4: determinism. One binary gives bit-identical per-tick physics digests (raw `BodyId`,
-//! native pose and velocity bits, active flag) for Jolt's thread pool with 1 and 4 workers,
+//! native pose and velocity bits, active flag) and the canonical event stream (every raw batch,
+//! `CollisionEnd` and `CollisionStart`, in message order) for Jolt's thread pool with 1 and 4
+//! workers,
 //! without worker threads, and on Bevy's compute pool with 1 and 4 threads, and for 1 and 7 fixed
 //! ticks per update, on every corpus scene. Until oxijolt can read back a world's job system
 //! (pockerhead/oxijolt#10), `law4_jobs_select_their_job_system_choice` checks that each row asks
@@ -15,8 +17,9 @@ mod determinism;
 mod support;
 
 use determinism::{
-    BodyDigest, CHILD_ENV, Diag, Jobs, Metadata, OUT_ENV, Precision, Probe, Report, Request, Scene,
-    TickDigest, first_divergence, record, run_child, run_child_with_filter, scenes,
+    BodyDigest, CHILD_ENV, Diag, EventDigest, Jobs, Metadata, OUT_ENV, Precision, Probe, Report,
+    Request, Scene, TickDigest, events, first_divergence, record, run_child, run_child_with_filter,
+    scenes,
 };
 
 /// Runs one law-4 request in a child process. Not a test on its own: without the request in the
@@ -170,6 +173,20 @@ fn power(
                     body.raw, tick.step
                 ));
             }
+            let headers: Vec<&EventDigest> = tick
+                .events
+                .iter()
+                .filter(|event| event.tag == events::BATCH)
+                .collect();
+            if headers.is_empty() {
+                return Err(format!("{name}: no raw batch at tick {}", tick.step));
+            }
+            if let Some(header) = headers.iter().find(|h| h.words[4..7] != [0, 0, 0]) {
+                return Err(format!(
+                    "{name}: soft-body or rejected-settings records at tick {}: {:?}",
+                    tick.step, header.words
+                ));
+            }
         }
     }
     scenes::witnesses(scene, rows)
@@ -208,7 +225,58 @@ fn sample_body(raw: u32, seed: u32) -> BodyDigest {
     }
 }
 
+/// One event of every tag, each with a valid layout.
+fn sample_events() -> [EventDigest; 7] {
+    let key = [0x0080_0000, 0xffff_ffff, 0x0080_0001, 0xffff_ffff];
+    let words = |parts: &[&[u64]]| parts.concat();
+    let manifold = words(&[
+        &key,
+        &[1, 2, 3, 4],                // normal, depth
+        &[1, 5, 6, 7, 8, 9, 10],      // one point
+        &[1, 42, 0, 0],               // materials
+        &[11, 12, 13, 14, 15, 16],    // friction .. inverse inertia scale 2
+        &[0, 17, 18, 19, 20, 21, 22], // sensor flag, surface velocities
+    ]);
+    let estimate = words(&[&[30; 12], &[1, 31], &[32; 6], &[33, 34, 35]]);
+    [
+        EventDigest {
+            tag: events::BATCH,
+            words: vec![1, 0, 3, 1, 0, 0, 0],
+        },
+        EventDigest {
+            tag: events::ADDED,
+            words: words(&[&manifold, &[1], &estimate]),
+        },
+        EventDigest {
+            tag: events::PERSISTED,
+            words: manifold,
+        },
+        EventDigest {
+            tag: events::REMOVED,
+            words: key.to_vec(),
+        },
+        EventDigest {
+            tag: events::ACTIVATION,
+            words: vec![1, 0x0080_0001],
+        },
+        EventDigest {
+            tag: events::START,
+            words: words(&[
+                &key,
+                &[2, 1, 3, 4, 5, 6, 0],
+                &[events::ESTIMATED],
+                &estimate,
+            ]),
+        },
+        EventDigest {
+            tag: events::END,
+            words: words(&[&key, &[1, 0, 1]]),
+        },
+    ]
+}
+
 fn sample_report() -> Report {
+    let [batch, added, persisted, removed, activation, start, end] = sample_events();
     Report {
         request: sample_request(),
         precision: Precision::F32,
@@ -216,10 +284,12 @@ fn sample_report() -> Report {
             TickDigest {
                 step: 1,
                 bodies: vec![sample_body(0x0080_0000, 1), sample_body(0x0080_0001, 2)],
+                events: vec![batch.clone(), added, persisted, removed, activation],
             },
             TickDigest {
                 step: 2,
                 bodies: vec![sample_body(0x0080_0001, 3)],
+                events: vec![batch, end, start],
             },
         ],
         meta: Metadata {
@@ -328,8 +398,8 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 1\n", "law5 1\n")),
-        ("wrong protocol", replace("law4 1\n", "law4 2\n")),
+        ("wrong magic", replace("law4 2\n", "law5 2\n")),
+        ("wrong protocol", replace("law4 2\n", "law4 1\n")),
         ("bad request echo", replace("single,7,", "single,3,")),
         (
             "unknown precision",
@@ -366,6 +436,37 @@ fn law4_reports_are_validated_strictly() {
         ("missing end", replace("end 2\n", "")),
         ("mismatched end", replace("end 2\n", "end 3\n")),
         ("no final newline", replace("end 2\n", "end 2")),
+        ("event count too high", replace("tick 1 2 5", "tick 1 2 6")),
+        ("event count too low", replace("tick 1 2 5", "tick 1 2 4")),
+        (
+            "tick header without events",
+            replace("tick 1 2 5", "tick 1 2"),
+        ),
+        ("unknown event tag", replace("event 4 4 ", "event 8 4 ")),
+        ("event word count", replace("event 4 4 ", "event 4 5 ")),
+        (
+            "truncated event",
+            replace(
+                "event 4 4 0000000000800000 00000000ffffffff 0000000000800001 00000000ffffffff\n",
+                "event 4 3 0000000000800000 00000000ffffffff 0000000000800001\n",
+            ),
+        ),
+        (
+            "event layout",
+            replace("event 7 7 ", "event 7 8 0000000000000000 "),
+        ),
+        (
+            "event flag",
+            replace(
+                "0000000000000001 0000000000000000 0000000000000001\nevent 6",
+                "0000000000000001 0000000000000000 0000000000000002\nevent 6",
+            ),
+        ),
+        (
+            "event hex width",
+            replace("event 5 2 0000000000000001", "event 5 2 001"),
+        ),
+        ("event junk", replace("event 5 2 ", "event 5 2 x ")),
         ("trailing data", format!("{text}meta pool 2\n")),
         ("trailing blank line", format!("{text}\n")),
     ];
@@ -407,6 +508,22 @@ fn law4_equality_ignores_metadata_and_sees_one_physics_field() {
     let divergence = first_divergence(&reference, &other).expect("another body id");
     assert!(
         divergence.contains("tick 2") && divergence.contains("population"),
+        "{divergence}"
+    );
+
+    let mut other = sample_report();
+    other.ticks[1].events[2].words[5] ^= 1;
+    let divergence = first_divergence(&reference, &other).expect("one event word");
+    assert!(
+        divergence.contains("tick 2") && divergence.contains("event 2"),
+        "{divergence}"
+    );
+
+    let mut other = sample_report();
+    other.ticks[1].events.pop();
+    let divergence = first_divergence(&reference, &other).expect("one event fewer");
+    assert!(
+        divergence.contains("tick 2") && divergence.contains("event count"),
         "{divergence}"
     );
 

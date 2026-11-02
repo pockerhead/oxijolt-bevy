@@ -1,12 +1,14 @@
 //! `despawn_after_events`: a system after `PhysicsSystems::Events` despawns one sphere at tick `t`;
 //! at `t + 1` a `FixedUpdate` system despawns another and spawns a replacement. With 7 ticks per
 //! update both despawns fall in one frame, with 1 tick per update in two, so the native removals
-//! must happen in `Prepare` for the replacement to get the same id in both.
+//! must happen in `Prepare` for the replacement to get the same id in both. The spheres report
+//! collisions, so each despawn ends a sphere's ground contact with a tombstone.
 
 use bevy::prelude::*;
-use oxijolt_bevy::{Collider, PhysicsStep, PhysicsSystems, RigidBody};
+use oxijolt_bevy::{Collider, CollisionEventsEnabled, PhysicsStep, PhysicsSystems, RigidBody};
 
 use super::{GROUND, row, spawn_ground};
+use crate::determinism::events::END;
 use crate::determinism::record::{Label, ScenePost};
 use crate::determinism::{Jobs, Report, Request};
 
@@ -25,6 +27,7 @@ fn sphere(label: u32, at: Vec3) -> impl Bundle {
         Collider::sphere(0.4).expect("valid sphere"),
         Transform::from_translation(at),
         Label(label),
+        CollisionEventsEnabled,
     )
 }
 
@@ -133,6 +136,52 @@ pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
                 "high {high_raw:08x} is not above low {low_raw:08x}"
             ));
         }
+    }
+    tombstones(reference)
+}
+
+/// Each scripted despawn ends its sphere's ground contact once, in the next tick, stamped with the
+/// despawn's last step, with the `Removed` side on the despawned body and its entity's label.
+fn tombstones(reference: &Report) -> Result<(), String> {
+    let mut expected = Vec::new();
+    for (t, high, low) in PAIRS {
+        let raw = |step: u64, label: u32| {
+            reference
+                .meta
+                .raw_of(step, label)?
+                .ok_or_else(|| format!("label {label} unmapped at {step}"))
+        };
+        expected.push((t + 1, high, raw(t - 1, high)?));
+        expected.push((t + 1, low, raw(t, low)?));
+    }
+    let mut seen = Vec::new();
+    for tick in &reference.ticks {
+        let ends = tick.events.iter().filter(|event| event.tag == END);
+        for (index, end) in (0u32..).zip(ends) {
+            let sides = end.sides();
+            let Some(removed) = sides.iter().position(|&side| side == 1) else {
+                continue;
+            };
+            if sides == [1, 1] {
+                return Err(format!("tick {}: both sides removed: {end:?}", tick.step));
+            }
+            if end.step() + 1 != tick.step {
+                return Err(format!(
+                    "tick {}: removal end stamped {}",
+                    tick.step,
+                    end.step()
+                ));
+            }
+            let labels = reference.meta.probe(tick.step, index, "end_labels")?;
+            seen.push((tick.step, labels[removed] as u32, end.bodies()[removed]));
+        }
+    }
+    seen.sort_unstable();
+    expected.sort_unstable();
+    if seen != expected {
+        return Err(format!(
+            "removal ends (tick, label, raw) {seen:?}, expected {expected:?}"
+        ));
     }
     Ok(())
 }

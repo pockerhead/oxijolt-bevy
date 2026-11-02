@@ -249,6 +249,7 @@ impl Engine {
         match self.world.remove_body(id) {
             Ok(()) => {
                 self.bodies.remove(id);
+                self.contacts.removals.push((id, self.facts.len()));
                 self.statics_dirty |= is_static;
                 self.body_removals.remove(&id);
                 report.removed_bodies.push((owner, id));

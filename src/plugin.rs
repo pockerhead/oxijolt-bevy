@@ -12,6 +12,7 @@ use crate::diagnostics::{
 };
 use crate::engine::Engine;
 use crate::error::JoltInitError;
+use crate::events::{CollisionEnd, CollisionStart, StepEvents};
 use crate::jobs::JobSystemChoice;
 use crate::ownership::SpawnCounter;
 use crate::resource::JoltWorld;
@@ -19,7 +20,7 @@ use crate::schedule::{
     PhysicsPaused, PhysicsStep, PhysicsSystems, StepConfig, TickPlan, step_executed, tick_steps,
 };
 use crate::systems::{
-    drain_step_facts, prepare, reset_frame_counters, step, sync_from_physics, sync_to_physics,
+    prepare, publish_events, reset_frame_counters, step, sync_from_physics, sync_to_physics,
 };
 
 /// Configuration of [`JoltPlugin`].
@@ -187,6 +188,9 @@ impl Plugin for JoltPlugin {
             .add_message::<BodyCreationFailed>()
             .add_message::<BodyRemovalFailed>()
             .add_message::<BodyInputRejected>()
+            .add_message::<CollisionStart>()
+            .add_message::<CollisionEnd>()
+            .add_message::<StepEvents>()
             .configure_sets(
                 FixedPostUpdate,
                 (
@@ -214,7 +218,7 @@ impl Plugin for JoltPlugin {
                     sync_from_physics
                         .in_set(PhysicsSystems::SyncFromPhysics)
                         .run_if(step_executed),
-                    drain_step_facts
+                    publish_events
                         .in_set(PhysicsSystems::Events)
                         .run_if(step_executed),
                 ),

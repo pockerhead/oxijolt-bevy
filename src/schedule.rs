@@ -17,7 +17,8 @@ use bevy::ecs::system::Res;
 /// - `SyncFromPhysics`: `Transform`, [`LinearVelocity`](crate::LinearVelocity) and
 ///   [`AngularVelocity`](crate::AngularVelocity) of every awake body and of every body the step put
 ///   to sleep, in `BodyId` order.
-/// - `Events`: the ordering point for physics messages; order after it to react within the tick.
+/// - `Events`: writes [`CollisionStart`](crate::CollisionStart), [`CollisionEnd`](crate::CollisionEnd)
+///   and [`StepEvents`](crate::StepEvents); order after it to react within the tick.
 /// - `Breakables`: the ordering point for the breakable-joint pass.
 ///
 /// Gameplay in `FixedUpdate` reads the last tick's results and writes this tick's inputs.
@@ -41,7 +42,7 @@ pub enum PhysicsSystems {
     Step,
     /// Native state back to the components.
     SyncFromPhysics,
-    /// The ordering point for physics messages.
+    /// Writes the collision messages and the raw event batches.
     Events,
     /// The ordering point for the breakable-joint pass.
     Breakables,

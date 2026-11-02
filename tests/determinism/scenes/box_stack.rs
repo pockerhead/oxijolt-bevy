@@ -1,21 +1,27 @@
 //! `box_stack`: a 10 x 5 wall of cubes on the ground, a cube thrown into it and a lone cube aside
-//! that must fall asleep. With `perturb`, the thrown cube's x velocity is 1 ulp larger.
+//! that must fall asleep. With `perturb`, the thrown cube's x velocity is 1 ulp larger. The wall
+//! and the thrown cube report collisions; the sleeper opts in at tick [`OPT_IN`] while asleep on
+//! the ground, which synthesizes a start.
 
 use std::collections::BTreeMap;
 
 use bevy::prelude::*;
 use oxijolt_bevy::{
-    JoltEntities, JoltWorld, LinearVelocity, PhysicsStep, PhysicsSystems, RigidBody,
+    CollisionEventsEnabled, JoltEntities, JoltWorld, LinearVelocity, PhysicsStep, PhysicsSystems,
+    RigidBody,
 };
 
-use super::{GROUND, cube, spawn_ground};
+use super::{GROUND, cube, row, spawn_ground};
+use crate::determinism::events::{ESTIMATED, NOT_RECORDED, START};
 use crate::determinism::record::{Label, Recording};
-use crate::determinism::{Report, Request};
+use crate::determinism::{Jobs, Report, Request};
 
 const COLUMNS: u32 = 10;
 const ROWS: u32 = 5;
 const THROWN: u32 = 60;
 const SLEEPER: u32 = 70;
+/// The tick in whose `FixedUpdate` the sleeper gets [`CollisionEventsEnabled`].
+const OPT_IN: u64 = 150;
 
 fn wall_label(column: u32, row: u32) -> u32 {
     1 + column + COLUMNS * row
@@ -31,6 +37,7 @@ pub fn install(app: &mut App, perturb: bool) {
                 cube(),
                 Transform::from_xyz(column as f32, 0.5 + row as f32, 0.0),
                 Label(wall_label(column, row)),
+                CollisionEventsEnabled,
             ));
         }
     }
@@ -45,6 +52,7 @@ pub fn install(app: &mut App, perturb: bool) {
         Transform::from_xyz(-3.0, 1.5, 0.0),
         LinearVelocity(Vec3::new(vx, 1.0, 0.0)),
         Label(THROWN),
+        CollisionEventsEnabled,
     ));
     world.spawn((
         RigidBody::Dynamic,
@@ -52,12 +60,26 @@ pub fn install(app: &mut App, perturb: bool) {
         Transform::from_xyz(-8.0, 0.5, 3.0),
         Label(SLEEPER),
     ));
-    app.add_systems(
+    app.add_systems(FixedUpdate, opt_in_sleeper).add_systems(
         FixedPostUpdate,
         contact_probe
             .after(PhysicsSystems::SyncFromPhysics)
             .before(PhysicsSystems::Events),
     );
+}
+
+fn opt_in_sleeper(
+    mut commands: Commands,
+    labelled: Query<(Entity, &Label)>,
+    step: Res<PhysicsStep>,
+) {
+    if step.get() + 1 == OPT_IN {
+        for (entity, label) in &labelled {
+            if label.0 == SLEEPER {
+                commands.entity(entity).insert(CollisionEventsEnabled);
+            }
+        }
+    }
 }
 
 /// Records the lowest wall label the thrown cube touched in this tick's step, if any.
@@ -102,6 +124,63 @@ pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
     }
     if reference.body_of_label(last, SLEEPER)?.active {
         return Err(format!("the sleeper is still active at tick {last}"));
+    }
+    event_witnesses(rows)
+}
+
+/// The event stream had power: a tick inside a 7-tick frame reports several starts (so their order
+/// within the tick is observable), a native start carries an impulse estimate, and the sleeper's
+/// opt-in while asleep synthesized its start.
+fn event_witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
+    let reference = &rows[0].1;
+    let chunked = row(rows, Jobs::Pool1, 7)?;
+    let starts = |tick: &crate::determinism::TickDigest| {
+        tick.events
+            .iter()
+            .filter(|event| event.tag == START)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut inside = false;
+    for tick in chunked.ticks.iter().skip(1) {
+        let same_frame =
+            chunked.meta.frame_of(tick.step - 1)? == chunked.meta.frame_of(tick.step)?;
+        if same_frame && starts(tick).len() >= 2 {
+            inside = true;
+            break;
+        }
+    }
+    if !inside {
+        return Err("no tick after the first of its 7-tick frame has two starts".to_owned());
+    }
+    let estimated = reference.ticks.iter().flat_map(starts).any(|start| {
+        start.impact() == ESTIMATED && start.normal_impulse().is_some_and(|impulse| impulse > 0.0)
+    });
+    if !estimated {
+        return Err("no native start carries a positive normal impulse".to_owned());
+    }
+    let sleeper = reference
+        .meta
+        .raw_of(OPT_IN - 1, SLEEPER)?
+        .ok_or("the sleeper is not mapped before the opt-in")?;
+    if reference.body(OPT_IN - 1, sleeper)?.active {
+        return Err(format!("the sleeper is active at tick {}", OPT_IN - 1));
+    }
+    let tick = &reference.ticks[(OPT_IN - 1) as usize];
+    let synthesized: Vec<_> = starts(tick)
+        .into_iter()
+        .filter(|start| start.impact() == NOT_RECORDED)
+        .collect();
+    let [start] = synthesized.as_slice() else {
+        return Err(format!(
+            "tick {OPT_IN} has {} synthesized starts, expected 1",
+            synthesized.len()
+        ));
+    };
+    if !start.bodies().contains(&sleeper) || start.step() != OPT_IN {
+        return Err(format!(
+            "the synthesized start {start:?} is not the sleeper's at {OPT_IN}"
+        ));
     }
     Ok(())
 }

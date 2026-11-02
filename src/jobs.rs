@@ -341,10 +341,13 @@ mod tests {
         recorded_off_stepping: Condvar,
         hold_until: OnceLock<Instant>,
         waited_out_hold: AtomicBool,
+        /// Listener calls on any thread: zero means the scene produced no contact at all.
+        calls: AtomicUsize,
     }
 
     impl ThreadWitness {
         fn record(&self) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
             let id = thread::current().id();
             let mut off_stepping = self.off_stepping.lock().expect("witness lock");
             if id != self.stepping {
@@ -402,6 +405,7 @@ mod tests {
             recorded_off_stepping: Condvar::new(),
             hold_until: OnceLock::new(),
             waited_out_hold: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
         });
         world.set_contact_listener(Some(witness.clone()));
         let cubes = falling_cubes(&mut world);
@@ -414,6 +418,8 @@ mod tests {
             queued > 1,
             "GATE broken: the steps queued {queued} jobs through the adapter, the pool needs two"
         );
+        let calls = witness.calls.load(Ordering::Relaxed);
+        assert!(calls > 0, "GATE broken: no contact callback was recorded");
         let off_stepping = witness.off_stepping.lock().expect("witness lock");
         assert!(
             off_stepping.iter().any(|id| pool_threads.contains(id)),

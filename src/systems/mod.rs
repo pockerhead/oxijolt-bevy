@@ -8,7 +8,7 @@ mod sync_to;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use events::drain_step_facts;
+pub(crate) use events::publish_events;
 pub(crate) use prepare::prepare;
 pub(crate) use step::{reset_frame_counters, step};
 pub(crate) use sync_from::sync_from_physics;

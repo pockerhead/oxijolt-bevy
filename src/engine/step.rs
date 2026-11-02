@@ -1,8 +1,6 @@
 //! Stepping: the native step with its pre-check, the events it records, and the bodies whose pose
 //! the ECS side reads back.
 
-use std::mem;
-
 use oxijolt::{
     ActivationEvent, BodyError, BodyId, PhysicsWorld, Quat, RVec3, StepError, StepReport, Vec3,
     WorldEvents,
@@ -14,31 +12,10 @@ use super::world::Engine;
 #[derive(Debug)]
 pub(crate) struct StepFacts {
     /// The step count the batch is stamped with.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "M6 publishes step facts as messages; M3 drains them"
-        )
-    )]
     pub(crate) step: u64,
     /// True for events taken outside a step (a tick that did not step); false for a step's own.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "M6 publishes step facts as messages; M3 drains them"
-        )
-    )]
     pub(crate) maintenance: bool,
     /// The events, in the world's canonical order.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "M6 publishes step facts as messages; M3 drains them"
-        )
-    )]
     pub(crate) events: WorldEvents,
 }
 
@@ -124,8 +101,9 @@ impl Engine {
     }
 
     /// Takes every batch held so far, oldest first.
+    #[cfg(test)]
     pub(crate) fn take_facts(&mut self) -> Vec<StepFacts> {
-        mem::take(&mut self.facts)
+        std::mem::take(&mut self.facts)
     }
 
     /// The batches held so far, oldest first, without taking them.

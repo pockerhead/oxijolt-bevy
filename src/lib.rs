@@ -84,6 +84,22 @@
 //!   only that component gets no input and no readback, until it is inserted again. Absence is
 //!   seen at fixed ticks only: a removal undone before the next fixed tick is not observed.
 //!
+//! # Collision events
+//!
+//! Contacts of an entity with the [`CollisionEventsEnabled`] marker are reported as messages,
+//! written in [`PhysicsSystems::Events`] of each executed step:
+//!
+//! - [`CollisionStart`] when a contact between two sub-shapes begins, with the contact point,
+//!   normal, depth and, where Jolt computes one, an [`ImpactEstimate`];
+//! - [`CollisionEnd`] once for every reported start, with [`CollisionSide::Removed`] for a side
+//!   whose body was removed;
+//! - [`StepEvents`] for every raw batch of oxijolt events, of every body, opted in or not.
+//!
+//! A contact persists while its bodies sleep. Messages live one fixed cycle: read them after
+//! `PhysicsSystems::Events` in `FixedPostUpdate`, in the next `FixedUpdate`, or in `Update`. The
+//! `collision_events` example reads a start's impulse estimate, finds its native record in
+//! [`StepEvents`] and shows the start synthesized by a mid-contact opt-in.
+//!
 //! # Job systems
 //!
 //! [`JoltSettings::jobs`] chooses where Jolt runs its jobs. The default [`JobSystemChoice`] is Jolt's
@@ -110,6 +126,7 @@ mod convert;
 mod diagnostics;
 mod entities;
 mod error;
+mod events;
 mod jobs;
 mod ownership;
 mod plugin;
@@ -131,6 +148,10 @@ pub use diagnostics::{
 pub use entities::JoltEntities;
 /// Why the plugin could not be created.
 pub use error::JoltInitError;
+/// Collision messages and raw event batches.
+pub use events::{
+    CollisionEnd, CollisionEventsEnabled, CollisionSide, CollisionStart, ImpactEstimate, StepEvents,
+};
 /// The job system Jolt's jobs run on.
 pub use jobs::JobSystemChoice;
 /// The plugin and its settings.

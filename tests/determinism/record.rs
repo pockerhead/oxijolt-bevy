@@ -8,11 +8,14 @@ use bevy::prelude::*;
 use bevy::tasks::ComputeTaskPool;
 use oxijolt::BodyId;
 use oxijolt_bevy::{
-    BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, JoltDiagnostics, JoltEntities,
-    JoltWorld, PhysicsStep, PhysicsSystems,
+    BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, CollisionEnd, CollisionSide,
+    CollisionStart, JoltDiagnostics, JoltEntities, JoltWorld, PhysicsStep, PhysicsSystems,
+    StepEvents,
 };
 
-use super::{BodyDigest, Diag, Metadata, Precision, Probe, Report, Request, TickDigest, scenes};
+use super::{
+    BodyDigest, Diag, Metadata, Precision, Probe, Report, Request, TickDigest, events, scenes,
+};
 use crate::support;
 
 /// A unique per-scene identity of a recorded entity. Physics never reads it.
@@ -129,12 +132,65 @@ fn count_frame(mut frames: ResMut<Frames>) {
     frames.0 += 1;
 }
 
+/// Messages the recorder reads every tick.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Messages<'w, 's> {
+    batches: MessageReader<'w, 's, StepEvents>,
+    starts: MessageReader<'w, 's, CollisionStart>,
+    ends: MessageReader<'w, 's, CollisionEnd>,
+}
+
+/// The label of the entity with `bits`, from first sightings; `u64::MAX` for an unknown entity.
+fn label_of(meta: &Metadata, entity: Entity) -> u64 {
+    meta.entities
+        .iter()
+        .find(|&&(_, bits)| bits == entity.to_bits())
+        .map_or(u64::MAX, |&(label, _)| u64::from(label))
+}
+
+fn side_entity(side: CollisionSide) -> Entity {
+    match side {
+        CollisionSide::Live(entity) | CollisionSide::Removed(entity) => entity,
+    }
+}
+
+/// Encodes the tick's event stream: raw batches, then Ends, then Starts, each in reader order.
+/// The side labels of each message go to `meta.probes` as `(step, index, "end_labels" or
+/// "start_labels", [label1, label2])`, outside the digest.
+fn record_events(
+    messages: &mut Messages,
+    step: u64,
+    recording: &mut Recording,
+) -> Vec<events::EventDigest> {
+    let mut digests: Vec<events::EventDigest> = Vec::new();
+    for batch in messages.batches.read() {
+        digests.extend(events::batch(batch));
+    }
+    let mut probes = Vec::new();
+    for (index, end) in (0u32..).zip(messages.ends.read()) {
+        digests.push(events::end(end));
+        let labels =
+            [end.side1, end.side2].map(|side| label_of(&recording.meta, side_entity(side)));
+        probes.push((index, "end_labels", labels));
+    }
+    for (index, start) in (0u32..).zip(messages.starts.read()) {
+        digests.push(events::start(start));
+        let labels = [start.entity1, start.entity2].map(|entity| label_of(&recording.meta, entity));
+        probes.push((index, "start_labels", labels));
+    }
+    for (index, kind, labels) in probes {
+        recording.probe(step, index, kind, labels.to_vec());
+    }
+    digests
+}
+
 fn record(
     labelled: Query<(Entity, &Label)>,
     bodies: JoltEntities,
     world: Res<JoltWorld>,
     step: Res<PhysicsStep>,
     frames: Res<Frames>,
+    mut messages: Messages,
     mut recording: ResMut<Recording>,
 ) {
     let step = step.get();
@@ -174,9 +230,11 @@ fn record(
         recording.seen.insert(label);
         recording.meta.entities.push((label, bits));
     }
+    let events = record_events(&mut messages, step, &mut recording);
     recording.ticks.push(TickDigest {
         step,
         bodies: digests,
+        events,
     });
     recording.meta.frames.push((step, frames.0));
     recording.meta.labels.push((step, labels));

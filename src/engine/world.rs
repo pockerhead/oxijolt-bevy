@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use oxijolt::{AnyConstraintId, BodyId, EventSettings, PhysicsWorld};
 
+use super::contacts::ActivePairs;
 use super::request::{BodyRequest, JointRequest};
 use super::step::StepFacts;
 use super::table::{BodyTable, ConstraintTable, SlotState};
@@ -36,15 +37,24 @@ pub(crate) struct Engine {
     pub(super) deactivated: Vec<BodyId>,
     /// The events taken from the world, one batch per step or maintenance drain, oldest first.
     pub(super) facts: Vec<StepFacts>,
+    /// The active-pair set that turns the batches into start and end facts.
+    pub(super) contacts: ActivePairs,
     /// How many times prepare optimized the broad phase.
     pub(super) broad_phase_optimizations: u64,
 }
 
 impl Engine {
-    /// Takes ownership of an already created world and turns on activation events.
+    /// Takes ownership of an already created world and turns on activation, contact and
+    /// collision-estimate events.
     pub(crate) fn new(mut world: PhysicsWorld) -> Self {
-        // Sleep sync needs the `Deactivated` events of each step (ADR 0001, D11).
-        world.set_event_settings(EventSettings::default().body_activation(true));
+        // Sleep sync needs the `Deactivated` events of each step (ADR 0001, D11). Contacts are on
+        // from creation: turning them on while bodies touch reports Persisted or Removed without an
+        // Added. Estimates imply contacts; Persisted stays off.
+        world.set_event_settings(
+            EventSettings::default()
+                .body_activation(true)
+                .collision_estimates(true),
+        );
         Self {
             world,
             bodies: BodyTable::default(),
@@ -56,6 +66,7 @@ impl Engine {
             statics_dirty: false,
             deactivated: Vec::new(),
             facts: Vec::new(),
+            contacts: ActivePairs::default(),
             broad_phase_optimizations: 0,
         }
     }

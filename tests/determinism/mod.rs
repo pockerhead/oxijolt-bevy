@@ -5,8 +5,11 @@
 //! own process. Only [`TickDigest`]s enter equality; [`Metadata`] (frames, labels, entity bits,
 //! probes, diagnostics) is recorded beside them for the parent's protocol and power checks.
 
+pub mod events;
 pub mod record;
 pub mod scenes;
+
+pub use events::EventDigest;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,7 +25,7 @@ pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
 pub const OUT_ENV: &str = "OXIJOLT_BEVY_LAW4_OUT";
 
 /// The report format version.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// The ignored test that runs one request in a child process.
 pub const CHILD_TEST: &str = "law4_child";
@@ -218,8 +221,7 @@ impl Precision {
 }
 
 /// The physics state of one live body after a tick: its raw `BodyId`, native pose and velocity bits
-/// and its active flag. Never an `Entity` or `user_data`. Joint enabled flags join with M8 and the
-/// canonical event stream with M6.
+/// and its active flag. Never an `Entity` or `user_data`. Joint enabled flags join with M8.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BodyDigest {
     pub raw: u32,
@@ -231,12 +233,15 @@ pub struct BodyDigest {
     pub active: bool,
 }
 
-/// Every live scene body after one tick, sorted by raw id. With [`BodyDigest`] the only equality
-/// data: no `Entity`, no `user_data`, no frame.
+/// Every live scene body after one tick, sorted by raw id, and the tick's canonical event stream:
+/// its raw batches, then its `CollisionEnd`s, then its `CollisionStart`s, each in message order.
+/// With [`BodyDigest`] and [`EventDigest`] the only equality data: no `Entity`, no `user_data`, no
+/// frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TickDigest {
     pub step: u64,
     pub bodies: Vec<BodyDigest>,
+    pub events: Vec<EventDigest>,
 }
 
 /// Diagnostics the plugin reported during a child run; every one is zero in a valid run.
@@ -356,7 +361,13 @@ impl Report {
         let _ = writeln!(out, "precision {}", self.precision.name());
         let _ = writeln!(out, "ticks {n}");
         for tick in &self.ticks {
-            let _ = writeln!(out, "tick {} {}", tick.step, tick.bodies.len());
+            let _ = writeln!(
+                out,
+                "tick {} {} {}",
+                tick.step,
+                tick.bodies.len(),
+                tick.events.len()
+            );
             for b in &tick.bodies {
                 let _ = write!(out, "body {:08x}", b.raw);
                 for p in b.position {
@@ -366,6 +377,13 @@ impl Report {
                     let _ = write!(out, " {v:08x}");
                 }
                 let _ = writeln!(out, " {}", u8::from(b.active));
+            }
+            for e in &tick.events {
+                let _ = write!(out, "event {} {}", e.tag, e.words.len());
+                for w in &e.words {
+                    let _ = write!(out, " {w:016x}");
+                }
+                out.push('\n');
             }
         }
         let meta = &self.meta;
@@ -460,11 +478,11 @@ impl Report {
         let mut ticks = Vec::new();
         for expected in 1..=n {
             let (at, header) = next("a tick record")?;
-            let (step, count) = match header[..] {
-                ["tick", step, count] => (decimal(step), decimal(count)),
+            let (step, count, events) = match header[..] {
+                ["tick", step, count, events] => (decimal(step), decimal(count), decimal(events)),
                 _ => return Err(format!("line {at}: expected tick {expected}: {header:?}")),
             };
-            let (step, count) = (step?, count?);
+            let (step, count, events) = (step?, count?, events?);
             if step != expected {
                 return Err(format!("line {at}: tick {step}, expected {expected}"));
             }
@@ -477,7 +495,17 @@ impl Report {
                 }
                 bodies.push(body);
             }
-            ticks.push(TickDigest { step, bodies });
+            let mut digests = Vec::new();
+            for _ in 0..events {
+                let (at, f) = next("an event record")?;
+                let event = parse_event(&f).map_err(|err| format!("line {at}: {err}"))?;
+                digests.push(event);
+            }
+            ticks.push(TickDigest {
+                step,
+                bodies,
+                events: digests,
+            });
         }
 
         let mut meta = Metadata::default();
@@ -536,6 +564,26 @@ fn parse_body(f: &[&str]) -> Result<BodyDigest, String> {
         angular: [w32(12)?, w32(13)?, w32(14)?],
         active,
     })
+}
+
+fn parse_event(f: &[&str]) -> Result<EventDigest, String> {
+    if f.len() < 3 || f[0] != "event" {
+        return Err(format!("bad event record {:?}", f.first()));
+    }
+    let tag = u8::try_from(decimal(f[1])?).map_err(|err| format!("event tag: {err}"))?;
+    let n = usize::try_from(decimal(f[2])?).map_err(|err| err.to_string())?;
+    if f.len() - 3 != n {
+        return Err(format!(
+            "{} event words where the count says {n}",
+            f.len() - 3
+        ));
+    }
+    let words = f[3..]
+        .iter()
+        .map(|w| hex(w, 16))
+        .collect::<Result<Vec<_>, _>>()?;
+    events::check(tag, &words)?;
+    Ok(EventDigest { tag, words })
 }
 
 fn parse_meta(
@@ -637,8 +685,8 @@ fn hex(s: &str, width: usize) -> Result<u64, String> {
     u64::from_str_radix(s, 16).map_err(|err| format!("{s:?}: {err}"))
 }
 
-/// The first physics difference between two reports: tick, then population or raw id and field.
-/// Metadata never takes part.
+/// The first physics difference between two reports: tick, then population or raw id and field,
+/// then the event stream. Metadata never takes part.
 pub fn first_divergence(reference: &Report, other: &Report) -> Option<String> {
     if reference.ticks.len() != other.ticks.len() {
         return Some(format!(
@@ -676,6 +724,21 @@ pub fn first_divergence(reference: &Report, other: &Report) -> Option<String> {
                 continue;
             };
             return Some(format!("tick {step}: body {raw:08x} {field}"));
+        }
+        if a.events.len() != b.events.len() {
+            return Some(format!(
+                "tick {step}: event count {} vs {}",
+                a.events.len(),
+                b.events.len()
+            ));
+        }
+        for (i, (x, y)) in a.events.iter().zip(&b.events).enumerate() {
+            if x != y {
+                return Some(format!(
+                    "tick {step}: event {i} tag {} {:016x?} vs tag {} {:016x?}",
+                    x.tag, x.words, y.tag, y.words
+                ));
+            }
         }
     }
     None

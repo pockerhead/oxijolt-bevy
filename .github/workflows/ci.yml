@@ -108,6 +108,46 @@ jobs:
             bash ci/exact-test.sh "$name" --test law_determinism || exit 1
           done
 
+      - name: Law 7 events (engine)
+        run: |
+          for name in contacts::law7_start_carries_manifold_and_estimate \
+            contacts_sleep::law7_sensor_contact_has_no_estimate_and_survives_sleep \
+            contacts_sleep::law7_awake_kinematic_sensor_keeps_a_sleeper \
+            contacts_sleep::law7_repeated_added_after_wake_is_not_a_new_start \
+            contacts_sleep::law7_sleep_removal_and_wake_in_one_batch_continue_the_contact \
+            contacts_sleep::law7_separation_and_sleep_in_one_step_ends_at_once \
+            contacts_sleep::law7_moved_static_delays_end_until_the_sleeper_wakes \
+            contacts_sleep::law7_kept_contact_woken_and_separated_in_one_batch_ends_once \
+            contacts::law7_excursion_within_one_batch \
+            contacts::law7_reentry_within_one_batch_ends_and_restarts \
+            contacts::law7_sub_shape_pairs_are_independent \
+            contacts::law7_removed_body_ends_once_with_a_tombstone \
+            contacts::law7_mid_contact_opt_in_synthesizes_one_start \
+            contacts::law7_opt_out_preserves_eventual_end \
+            contacts::law7_unreported_pairs_never_end_in_messages \
+            contacts::law7_invalid_counts_are_issues_and_keep_pairing \
+            contacts::law7_impact_absence_is_classified; do
+            bash ci/exact-test.sh "engine::tests::$name" --lib || exit 1
+          done
+
+      - name: Law 7 events (App)
+        run: |
+          for name in law7_contact_start_has_point_normal_and_impulse law7_start_and_end_pair_up \
+            law7_only_opted_in_pairs_are_reported law7_sleep_keeps_the_contact \
+            law7_despawn_mid_contact_gives_a_tombstone law7_rigid_body_removal_gives_a_tombstone \
+            law7_mid_contact_opt_in_starts_once law7_opt_in_on_the_wake_step_uses_its_added \
+            law7_opt_out_keeps_the_end \
+            law7_multi_substep_batch_reports_one_start_per_pair \
+            law7_physics_paused_prepare_yields_maintenance_facts \
+            law7_invalid_timestep_prepare_yields_maintenance_facts law7_pending_body_is_not_reported \
+            law7_opt_in_with_a_pending_partner_synthesizes_nothing \
+            law7_messages_survive_multi_tick_and_zero_tick_frames; do
+            bash ci/exact-test.sh "$name" --test law_events_queries || exit 1
+          done
+
+      - name: Example collision_events
+        run: cargo run --locked --example collision_events
+
       - name: M5 job systems
         run: |
           for name in jobs::tests::default_workers_follow_available_parallelism \

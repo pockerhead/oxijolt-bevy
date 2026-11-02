@@ -522,6 +522,35 @@ normal at `toi == 0`.
 
 **Gate.** Law 7 (`tests/law_events_queries.rs`); law 4 hashes the canonical event stream.
 
+**Note (M6).** What M6 settled, against oxijolt 1.5.0 and its vendored Jolt 5.6:
+- Recording is contacts plus collision estimates from world creation, Persisted off (`listener/mod.rs` lines
+  135-164 [src][oj-listener]). It must be on from creation: turning contacts on while bodies touch reports
+  Persisted or Removed without an Added (lines 629-630 [src][oj-listener]).
+- `CollisionStart` carries the Bevy-typed points, normal and depth of the contact's first native Added
+  (`listener/contact.rs` lines 399-421 [src][oj-contact]) and an `ImpactEstimate`: oxijolt's `CollisionEstimate`
+  (lines 562-591 [src][oj-contact]; `listener/estimate.rs` lines 9-48 [src][oj-estimate]), or an explicit
+  absence. Jolt computes none for a sensor contact or one without points (lines 112-119 [src][oj-estimate]); a
+  start synthesized by a mid-contact opt-in carries the geometry of the contact's last native Added (of the
+  publishing step itself when that step woke the contact) and no estimate, and says so. The raw batches are
+  `StepEvents` messages; the `collision_events` example reads a start's native Added from them.
+- A contact persists through sleep. The cause of a native Removed is decided from the state before the step:
+  Jolt checks sleep only in the last collision step (vendored `PhysicsSystem.cpp` lines 2517-2519 [src][sys-ps]),
+  fires removed callbacks per collision step (line 2461 [src][sys-ps]) and wakes a sleeping body during
+  collision detection, picking it up in the same pass (`ContactConstraintManager.cpp` lines 787-796
+  [src][sys-ccm]). So a sleep Removed and a wake Added in one multi-substep batch continue the contact, and a
+  separation in the step the bodies fall asleep ends it at once. Known behaviour: when a partner moves away
+  from a sleeper without waking it (a moved static body), the contact ends when the sleeper wakes; this is
+  deterministic.
+- One Start and at most one End per key per step: several collision steps are summarised, canonical order is
+  not chronology, the Start and End streams have no shared order, and the geometry is the first Added in
+  canonical order.
+- A removed body gives `CollisionSide::Removed(former entity)`, and its End is stamped with the step before the
+  one it is published with; a pending body is never `Live`. Removing the marker does not end a reported
+  contact: its End still comes. Facts of a paused or invalid-timestep `Prepare` publish as maintenance batches
+  with the next executed step.
+- Law 7's sensor, restitution and in-step transient cases cannot be authored through components until M7
+  (sensors and per-body properties); they are in-crate engine tests (section 4, row 7) until then.
+
 ### D12. Layers and the mask question
 
 **Context.** Jolt's layer table is fixed at world creation. Avian users expect membership and filter masks.
@@ -701,7 +730,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
-| 7 | Events and queries, `tests/law_events_queries.rs` | start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through |
+| 7 | Events and queries, `tests/law_events_queries.rs`; until M7 the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients) | start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through |
 | 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing | remove the revision guard; commit the parent rebuild before body creation succeeds |
 | 9 | Interpolation, `tests/law_interpolation.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses | remove the restore; skip the history shift on unchanged ticks |
 | 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; `substeps > 1` and non-fixed kinds rejected; standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
@@ -824,6 +853,8 @@ marked 1.4.0:
 [oj-scaled]: https://docs.rs/crate/oxijolt/1.5.0/source/src/shape/scaled.rs
 [oj-mutable]: https://docs.rs/crate/oxijolt/1.5.0/source/src/shape/mutable.rs
 [oj-listener]: https://docs.rs/crate/oxijolt/1.5.0/source/src/listener/mod.rs
+[oj-contact]: https://docs.rs/crate/oxijolt/1.5.0/source/src/listener/contact.rs
+[oj-estimate]: https://docs.rs/crate/oxijolt/1.5.0/source/src/listener/estimate.rs
 [oj-layers]: https://docs.rs/crate/oxijolt/1.5.0/source/src/layers.rs
 [oj-settings]: https://docs.rs/crate/oxijolt/1.5.0/source/src/world/settings.rs
 [oj-jobs]: https://docs.rs/crate/oxijolt/1.5.0/source/src/job_system.rs
@@ -834,6 +865,8 @@ marked 1.4.0:
 [oj-cargo]: https://docs.rs/crate/oxijolt/1.5.0/source/Cargo.toml
 [sys-bm]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/vendor/JoltPhysics/Jolt/Physics/Body/BodyManager.cpp
 [sys-targets]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/build/targets.rs
+[sys-ps]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/vendor/JoltPhysics/Jolt/Physics/PhysicsSystem.cpp
+[sys-ccm]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/vendor/JoltPhysics/Jolt/Physics/Constraints/ContactConstraintManager.cpp
 [bm-cargo]: https://docs.rs/crate/bevy_math/0.20.1/source/Cargo.toml
 [bti-lib]: https://docs.rs/crate/bevy_transform_interpolation/0.6.0/source/src/lib.rs
 
@@ -844,9 +877,11 @@ marked 1.4.0:
   [`body/poses.rs`][oj-poses], [`body/structure.rs`][oj-structure], [`body/properties.rs`][oj-props],
   [`body/access.rs`][oj-access]
 - [`shape.rs`][oj-shape], [`shape/scaled.rs`][oj-scaled], [`shape/mutable.rs`][oj-mutable]
-- [`listener/mod.rs`][oj-listener], [`layers.rs`][oj-layers], [`world/settings.rs`][oj-settings],
+- [`listener/mod.rs`][oj-listener], [`listener/contact.rs`][oj-contact], [`listener/estimate.rs`][oj-estimate],
+  [`layers.rs`][oj-layers], [`world/settings.rs`][oj-settings],
   [`job_system.rs`][oj-jobs], [`glam_interop/conversions.rs`][oj-glam], [`constraint/solver.rs`][oj-solver],
   [`soft_body/skin.rs`][oj-skin], [`Cargo.toml`][oj-cargo]
-- oxijolt-sys: [vendored Jolt `BodyManager.cpp`][sys-bm], [`build/targets.rs`][sys-targets]
+- oxijolt-sys: [vendored Jolt `BodyManager.cpp`][sys-bm], [`PhysicsSystem.cpp`][sys-ps],
+  [`ContactConstraintManager.cpp`][sys-ccm], [`build/targets.rs`][sys-targets]
 - Other crates: [`bevy_math` 0.20.1 `Cargo.toml`][bm-cargo],
   [`bevy_transform_interpolation` 0.6.0 `src/lib.rs`][bti-lib]
