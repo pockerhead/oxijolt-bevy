@@ -357,7 +357,8 @@ fn law7_query_shape_cast_children_tie_goes_to_the_lowest_sub_shape() {
 fn law7_query_shape_cast_start_overlaps_go_deepest_first() {
     // Two static boxes in front of a sphere at the origin, both overlapping it at the start: the
     // shallow one (depth 0.1) and the deep one (depth 0.2). Either spawn order: the deep one wins,
-    // whatever the body order.
+    // whatever the body order. The sphere's centre stays outside both boxes, and in this scene the
+    // reported depths are the real ones; `law_queries_start_overlaps.rs` pins cases where they are not.
     let radius = 0.25;
     for deep_first in [false, true] {
         let mut app = app();

@@ -174,6 +174,11 @@ pub struct RayHit {
 }
 
 /// The closest hit of [`SpatialQuery::cast_shape`].
+///
+/// If a cast starts overlapping, `distance` is 0 and `penetration_depth` and `normal` are not
+/// reliable: the depth may be smaller than the real one, down to 0; the normal may equal the
+/// negated cast direction; there may be no hit at all (back-face). For the real depth use
+/// [`overlaps()`](SpatialQuery::overlaps).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ShapeHit {
@@ -191,12 +196,11 @@ pub struct ShapeHit {
     /// The contact point on the obstacle in world space, meters (rounded to `f32` with
     /// `double-precision`).
     pub point: Vec3,
-    /// Outward unit normal of the obstacle in world space, or zero when Jolt reports no
-    /// direction (exactly touching cores).
+    /// Outward unit normal of the obstacle in world space, or zero if Jolt reports a zero normal.
+    /// Not reliable if the cast starts overlapping (see [`ShapeHit`]).
     pub normal: Vec3,
     /// How far the shape overlaps the obstacle at the hit, meters: positive only for a shape that
-    /// overlaps at the start. Depth and normal of such a start overlap are reliable only when the
-    /// shape's core does not overlap the obstacle.
+    /// overlaps at the start, and then not reliable (see [`ShapeHit`]).
     pub penetration_depth: f32,
 }
 
@@ -345,14 +349,18 @@ impl SpatialQuery<'_> {
     /// `None`.
     ///
     /// The hit is taken from every hit of the cast: the nearest one, by distance and, among
-    /// obstacles the shape overlaps at the start (distance `0.0`), the deepest first. Exact ties go
-    /// to the lowest body, then the lowest sub-shape ([`BodyId::to_raw`], [`SubShapeId::to_raw`]),
-    /// then the lowest leaf of a compound query shape, so the hit depends neither on worker count
-    /// nor on Jolt's traversal; a long cast through many bodies costs as much as all of its hits.
-    /// A shape that starts inside a convex obstacle and moves out of it does not hit it, and
-    /// triangle back faces are ignored. A convex hull query shape that is not cooked yet is cooked
-    /// on the calling thread the first time; call [`Collider::cook`] on a loading thread to keep
-    /// that out of the frame.
+    /// obstacles the shape overlaps at the start (distance `0.0`), by Jolt's key, the highest
+    /// reported [`ShapeHit::penetration_depth`] first. Exact ties go to the lowest body, then the
+    /// lowest sub-shape ([`BodyId::to_raw`], [`SubShapeId::to_raw`]), then the lowest leaf of a
+    /// compound query shape, so the hit depends neither on worker count nor on Jolt's traversal; a
+    /// long cast through many bodies costs as much as all of its hits. Triangle back faces are
+    /// ignored. A convex hull query shape that is not cooked yet is cooked on the calling thread
+    /// the first time; call [`Collider::cook`] on a loading thread to keep that out of the frame.
+    ///
+    /// If a cast starts overlapping, `distance` is 0 and `penetration_depth` and `normal` are not
+    /// reliable: the depth may be smaller than the real one, down to 0; the normal may equal the
+    /// negated cast direction; there may be no hit at all (back-face). For the real depth use
+    /// [`overlaps()`](Self::overlaps).
     ///
     /// # Errors
     ///

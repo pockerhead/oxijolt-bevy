@@ -123,8 +123,9 @@ impl Engine {
     }
 
     /// Every hit of `cast` on live, not excluded bodies, in oxijolt's order: Jolt's closest-hit
-    /// key (the fraction, or minus the penetration depth at fraction `0.0`, so start overlaps come
-    /// deepest first), then body raw id, then sub-shape raw id, then the query shape's leaf.
+    /// key (the fraction, or minus the reported penetration depth at fraction `0.0`, which is not
+    /// necessarily the real overlap), then body raw id, then sub-shape raw id, then the query
+    /// shape's leaf.
     pub(crate) fn shape_cast_all(
         &self,
         cast: &ShapeCast<'_>,

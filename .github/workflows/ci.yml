@@ -196,6 +196,15 @@ jobs:
             law7_query_collider_of_rejects_a_sub_shape_invalidated_by_a_rebuild; do
             bash ci/exact-test.sh "$name" --test law_queries_shapes || exit 1
           done
+          for name in law7_query_shape_cast_box_inside_a_box_gives_no_hit \
+            law7_query_shape_cast_sphere_centre_inside_a_box_ranks_below_a_shallow_overlap \
+            law7_query_shape_cast_rotated_box_inside_a_box_hits_with_a_near_zero_depth \
+            law7_query_shape_cast_sphere_0_6_off_a_larger_sphere_centre_moving_towards_it \
+            law7_query_shape_cast_sphere_concentric_with_a_larger_sphere \
+            law7_query_shape_cast_sphere_0_01_off_a_larger_sphere_centre_moving_away \
+            law7_query_shape_cast_sphere_centre_inside_a_box_normal_follows_the_sweep; do
+            bash ci/exact-test.sh "$name" --test law_queries_start_overlaps || exit 1
+          done
 
       - name: Law 7 events (App)
         run: |

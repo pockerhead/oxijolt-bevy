@@ -221,10 +221,16 @@ All notable changes to this crate are documented here. The format follows
 
 - `SpatialQuery::cast_shape` is derived from every hit of the cast (oxijolt's `cast_shape_all`,
   pockerhead/oxijolt#20), as `cast_ray` is from every hit of the ray: it returns the nearest hit on a live
-  collider (by distance, and among start overlaps the deepest), so a despawned compound child no longer hides
-  the hit behind it. Exact ties go to the lowest body, then the lowest sub-shape, then the lowest leaf of a
-  compound query shape, whatever the job system; before, the choice followed Jolt's traversal. A long cast
-  through many bodies costs as much as all of its hits (`docs/bench/spatial-queries.md`).
+  collider (by distance, and among start overlaps by Jolt's key, the highest reported depth first), so a
+  despawned compound child no longer hides the hit behind it. Exact ties go to the lowest body, then the
+  lowest sub-shape, then the lowest leaf of a compound query shape, whatever the job system; before, the
+  choice followed Jolt's traversal. A long cast through many bodies costs as much as all of its hits
+  (`docs/bench/spatial-queries.md`).
+- Documented, not changed: `SpatialQuery::cast_shape` casts with Jolt's default
+  `return_deepest_point(false)`. If a cast starts overlapping, `distance` is 0 and `penetration_depth` and
+  `normal` are not reliable: the depth may be smaller than the real one, down to 0; the normal may equal the
+  negated cast direction; there may be no hit at all (back-face). For the real depth use `overlaps()`. The
+  observed behaviour of a few such scenes is pinned in `tests/law_queries_start_overlaps.rs`.
 - `RayHit::distance` is oxijolt's hit distance (pockerhead/oxijolt#21) instead of the plugin's own `f64`
   computation; values are the same, still finite for a near hit at any accepted `max_distance`. Known and not
   worked around: from about 1.8e19 m, where the squared length of the ray overflows `f32`, Jolt's ray test
