@@ -51,5 +51,9 @@ harness = false
 name = "hulls"
 harness = false
 
+[[bench]]
+name = "spatial_queries"
+harness = false
+
 [lints.rust]
 missing_docs = "warn"

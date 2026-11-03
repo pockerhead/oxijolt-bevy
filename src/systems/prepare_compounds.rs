@@ -316,14 +316,11 @@ fn refresh(world: &mut World, root: Entity, scanned: &mut usize) {
         let watched = world.get::<WatchedPose>(member.entity).is_some();
         let watch = !fixed || member.pose.is_none();
         let mut entity = world.entity_mut(member.entity);
-        if held != Some(root) {
-            // A write into the required component; inserted only for a clone, which has none.
-            match entity.get_mut::<CompoundMember>() {
-                Some(mut membership) => membership.parent = Some(root),
-                None => {
-                    entity.insert(CompoundMember { parent: Some(root) });
-                }
-            }
+        if held != Some(root)
+            // `Collider` requires `CompoundMember`, so every member (clones included) has one.
+            && let Some(mut membership) = entity.get_mut::<CompoundMember>()
+        {
+            membership.parent = Some(root);
         }
         if watch && !watched {
             entity.insert(WatchedPose);

@@ -195,6 +195,28 @@ All notable changes to this crate are documented here. The format follows
   cooking 1, 100 and 1000 hulls of 8 to 32 points, the explicit-radius policy, a static compound of 10 000
   hull children against 10 000 cuboid children, and 10 000 bodies from 32 shared hulls against 10 000 unique
   ones.
+- Spatial queries: `SpatialQuery`, a read-only `SystemParam`, with `cast_ray` (first hit), `ray_hits` (every
+  collider a ray hits), `cast_shape` (closest hit of a moving `Collider`) and `overlaps` (every collider a
+  `Collider` overlaps); hit types `RayHit`, `ShapeHit` and `OverlapHit` name the body's entity and the
+  collider entity (the compound child, or the body's entity for a leaf), with world-space points and normals
+  in meters. `SpatialQueryFilter` selects object layers (`with_layers`) and skips the bodies of given entities
+  (`excluding`). Errors are `SpatialQueryError` (`InvalidMaxDistance`, `Collider`, `DespawnedChildHit`,
+  `Native`).
+- Queries see the committed native state of live bodies only: a despawned body or one that lost its
+  `RigidBody` is hidden at once, a body waiting for creation is not there yet, compound children are decoded
+  through the committed geometry, and under `PhysicsInterpolation` queries hit the physics pose, not the eased
+  `Transform`. Multi-hit results hold one hit per collider (nearest crossing for rays, deepest contact for
+  overlaps), sorted by body id, then sub-shape id, not by distance. `cast_ray` is the nearest of all hits
+  (ties to the lowest body, then sub-shape). A ray starting inside a convex shape hits at distance 0 with a
+  zero normal.
+- Limitation until pockerhead/oxijolt#20: `cast_shape` knows only the closest hit, so a closest hit on a
+  despawned compound child whose rebuild has not landed is `SpatialQueryError::DespawnedChildHit(parent)`,
+  and which of several obstacles hit at exactly the same distance is returned is not canonical.
+- Law 4's corpus gains the scene `queries` and a per-tick query digest (report protocol 7; reports of
+  protocol 6 are rejected).
+- Example `spatial_queries` (a ground probe filtered by layer and excluding its own body, and a laser that
+  names the compound child it hits) and benchmark `spatial_queries` (`benches/spatial_queries.rs`, results in
+  `docs/bench/spatial-queries.md`): per-query cost on a scene of 2000 bodies and 20 compounds of 75 children.
 
 ### Changed
 
@@ -234,7 +256,9 @@ All notable changes to this crate are documented here. The format follows
   getters, `set_shape` on a static body that constraints use, `set_shape_waking_in`,
   `Shape::mass_properties`, `BodyMut::check_shape`, `QueryFilter::body_filter`, `PhysicsWorld::cast_ray_all`).
   Detach from moving parents uses #12 (centre of mass), #15 (shape masses for the `Mass` shares), #16
-  (`check_shape` on the remainder) and #19 (`check_body` on each output); the others are not wrapped. The
+  (`check_shape` on the remainder) and #19 (`check_body` on each output); `SpatialQuery` uses #17
+  (`body_filter` on every query) and #18 (`cast_ray_all` for both ray methods); the others (#13, #14) are not
+  wrapped. The
   plugin still refuses a compound rebuild or detach of a parent that a constraint uses (`UsedByConstraint`,
   its own check before `set_shape`), and it never changes the mass of a static body. The read-only APIs are reachable through `JoltWorld`'s `&PhysicsWorld`. The
   re-exported `oxijolt::QueryFilter` gains a `&dyn Fn(BodyId) -> bool + Sync` field, so it is no longer

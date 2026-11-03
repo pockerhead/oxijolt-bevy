@@ -17,8 +17,8 @@ fails otherwise); the other numbers are reference points.
   "building joltc from source: the native sources differ from the released ones").
 - Source: baseline at commit `3b32cad` plus the uncommitted benchmark (Table membership, a scan of every compound
   child per tick, a quadratic leaver loop); SparseSet membership at commit `13e5003` plus the uncommitted benchmark
-  verdict; final at commit `13e5003` plus the uncommitted membership required by `Collider`, benchmark verdict and
-  documentation.
+  verdict; final at the sources committed as `0bbbba9` (membership required by `Collider`, benchmark verdict and
+  documentation). `13e5003` is not an ancestor of `main`.
 - Toolchain: `rustc 1.98.1 (48a229cea 2026-09-01)`.
 - Machine: 11th Gen Intel Core i9-11900K @ 3.50 GHz, 16 logical processors, Windows 11 Pro 10.0.26200.
 
@@ -204,6 +204,8 @@ commit `Prepare`, so the growth rows were run again.
   `cargo +1.98.1 bench --locked --bench compound_scale --no-run`; the parent has no row filter). The child's own
   checks (one rebuild, same `BodyId` and body count, the ray hit) passed in every repetition. Run alone.
 - Source: commit `f1d1efb` (oxijolt pinned at `e054be4`). Same machine, toolchain and profile as above.
+  `f1d1efb` is not on `main`; `git diff f1d1efb 358af78 -- src benches Cargo.toml Cargo.lock` is empty, so the
+  run measured the sources of `358af78`.
 - `f57b66c, recorded` is the growth table above; `f57b66c, last run` is the last full run of this bench before
   the pin moved (its raw report in `target/bench/compound_scale-release.txt`), which shows the run-to-run spread.
 

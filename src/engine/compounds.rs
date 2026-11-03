@@ -64,10 +64,18 @@ impl CompoundRevision {
     /// The collider owner of the child that `sub_shape` (a path from this revision's shape) leads
     /// to; `None` for an id that leads to no child or to a `user_data` outside the table.
     pub(crate) fn collider_of(&self, sub_shape: SubShapeId) -> Option<u64> {
+        self.child_of(sub_shape).map(|(_, collider)| collider)
+    }
+
+    /// The top-level child index and the collider owner that `sub_shape` leads to; `None` as for
+    /// [`collider_of`](Self::collider_of).
+    pub(crate) fn child_of(&self, sub_shape: SubShapeId) -> Option<(u32, u64)> {
         let child = self.shape.compound_sub_shape(sub_shape)?;
-        self.slots
+        let collider = self
+            .slots
             .get(usize::try_from(child.user_data).ok()?)
-            .copied()
+            .copied()?;
+        Some((child.index, collider))
     }
 }
 
@@ -340,11 +348,8 @@ impl Engine {
     /// child's collider for a compound body, the body's owner for a leaf body. `None` for a body
     /// that is not live here, or a sub-shape id that leads to no child of the current revision.
     pub(crate) fn collider_of(&self, id: BodyId, sub_shape: SubShapeId) -> Option<u64> {
-        let owner = self.bodies.owner_of(id)?;
-        match &self.bodies.get(id)?.compound {
-            Some(revision) => revision.collider_of(sub_shape),
-            None => Some(owner),
-        }
+        self.attribute(id, sub_shape)
+            .map(|attribution| attribution.collider)
     }
 
     /// The current compound revision of the live body `id`; `None` for a leaf body.

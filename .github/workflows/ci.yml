@@ -107,7 +107,9 @@ jobs:
             law4_requests_round_trip_or_are_rejected law4_reports_are_validated_strictly \
             law4_equality_ignores_metadata_and_sees_one_physics_field \
             law4_missing_child_output_is_gate_broken law4_jobs_select_their_job_system_choice \
-            law_4_matrix_covers_every_row_once; do
+            law_4_matrix_covers_every_row_once \
+            determinism::queries::tests::law4_query_digests_round_trip_and_are_strict \
+            determinism::queries::tests::law4_query_divergence_names_the_query_field; do
             bash ci/exact-test.sh "$name" --test law_determinism || exit 1
           done
 
@@ -138,6 +140,58 @@ jobs:
             contacts_overflow::law7_undecided_contact_resolves_late \
             contacts_overflow::law7_undecided_then_removed_is_no_issue; do
             bash ci/exact-test.sh "engine::tests::$name" --lib || exit 1
+          done
+
+      - name: Law 7 queries (engine)
+        run: |
+          for name in law7_pending_removal_bodies_are_invisible \
+            law7_excluded_owners_and_layers_apply_to_every_operation \
+            law7_multi_hits_are_sorted_by_body_and_sub_shape \
+            law7_equal_fraction_ray_ties_go_to_the_lowest_body_then_sub_shape \
+            law7_children_of_one_compound_are_separate_colliders \
+            law7_rebuilt_revision_names_the_new_children \
+            law7_heightfield_hits_are_deduplicated_per_body \
+            law7_heightfield_child_and_convex_child_stay_distinct \
+            law7_reductions_ignore_input_order \
+            law7_equal_fraction_crossings_of_one_collider_keep_the_lowest_sub_shape \
+            law7_overlap_reduction_groups_interleaved_colliders \
+            law7_multi_hit_output_follows_sub_shape_not_child_order; do
+            bash ci/exact-test.sh "engine::tests::queries::$name" --lib || exit 1
+          done
+          bash ci/exact-test.sh spatial_query::tests::an_uncooked_hull_query_shape_is_cooked_once --lib
+
+      - name: Law 7 queries (App)
+        run: |
+          for name in law7_query_fixed_update_sees_the_previous_step_and_sync_from_the_new_one \
+            law7_query_after_prepare_sees_created_and_removed_bodies \
+            law7_query_after_sync_to_physics_sees_a_teleport \
+            law7_query_paused_frame_hides_a_despawned_body \
+            law7_query_filters_apply_to_every_entrypoint \
+            law7_query_hits_name_static_kinematic_and_dynamic_bodies \
+            law7_query_ray_hits_are_in_body_order_and_cast_ray_is_the_nearest \
+            law7_query_equal_distance_ties_go_to_the_lowest_body \
+            law7_query_invalid_max_distance_is_rejected_everywhere \
+            law7_query_native_errors_are_typed \
+            law7_query_interpolated_body_is_hit_at_its_physics_pose \
+            law7_query_near_hit_distance_is_finite_for_any_max_distance \
+            law7_query_sensors_are_hit_and_skipped_by_layer \
+            law7_query_exclusion_of_another_generation_excludes_nothing; do
+            bash ci/exact-test.sh "$name" --test law_queries || exit 1
+          done
+          for name in law7_query_despawned_compound_child_is_skipped_until_the_rebuild \
+            law7_query_living_leaver_is_named_until_the_rebuild \
+            law7_query_detached_child_names_its_new_body \
+            law7_query_pending_revision_shows_the_old_geometry \
+            law7_query_children_tie_goes_to_the_lowest_sub_shape \
+            law7_query_overlap_is_the_deepest_contact_per_collider \
+            law7_query_rays_inside_convex_leaves_have_zero_normal \
+            law7_query_hits_lie_on_scaled_mirrored_and_hull_surfaces \
+            law7_query_rotated_offset_hull_query_shape_is_placed_at_its_pose \
+            law7_query_failed_hull_query_shape_gives_the_cook_error \
+            law7_query_uncooked_hull_query_shape_matches_a_cooked_one \
+            law7_query_collider_of_rejects_a_sub_shape_of_no_child \
+            law7_query_collider_of_rejects_a_sub_shape_invalidated_by_a_rebuild; do
+            bash ci/exact-test.sh "$name" --test law_queries_shapes || exit 1
           done
 
       - name: Law 7 events (App)
@@ -577,6 +631,7 @@ jobs:
           for name in systems::compound_scan_tests::membership_is_required_by_collider_so_members_stay_in_their_spawn_archetype \
             systems::compound_scan_tests::members_of_a_fixed_root_are_watched_only_without_a_pose \
             systems::compound_scan_tests::a_detached_collider_loses_membership_and_watching \
+            systems::compound_scan_tests::a_leaver_loses_membership_and_watching \
             systems::compound_scan_tests::island_members_are_watched_from_the_commit_unless_the_destination_is_fixed; do
             bash ci/exact-test.sh "$name" --lib || exit 1
           done
@@ -686,6 +741,9 @@ jobs:
 
       - name: Example compounds
         run: cargo run --locked --example compounds
+
+      - name: Example spatial_queries
+        run: cargo run --locked --example spatial_queries
 
       - name: Clippy (double-precision)
         run: cargo clippy --locked --all-targets --features double-precision -- -D warnings

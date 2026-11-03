@@ -14,5 +14,6 @@ mod joint_solver;
 mod joints;
 mod ordering;
 mod properties;
+mod queries;
 mod removal;
 mod support;

@@ -13,6 +13,7 @@ mod kinematic_and_teleport;
 mod live_properties;
 mod moving_compounds;
 mod parallel_spawners;
+mod queries;
 
 use std::num::NonZeroU32;
 
@@ -41,6 +42,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::Compounds => compounds::install(app, request),
         Scene::MovingCompounds => moving_compounds::install(app),
         Scene::Hulls => hulls::install(app, request),
+        Scene::Queries => queries::install(app),
     }
 }
 
@@ -59,6 +61,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::Compounds => compounds::expected(step),
         Scene::MovingCompounds => moving_compounds::expected(step),
         Scene::Hulls => hulls::expected(step),
+        Scene::Queries => queries::expected(step),
     };
     labels.sort_unstable();
     labels
@@ -104,6 +107,7 @@ pub fn compound_latency(scene: Scene) -> Option<NonZeroU32> {
         Scene::Compounds => Some(compounds::latency()),
         Scene::MovingCompounds => Some(moving_compounds::latency()),
         Scene::Hulls => Some(hulls::latency()),
+        Scene::Queries => Some(queries::latency()),
         _ => None,
     }
 }
@@ -131,7 +135,14 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::Compounds => compounds::witnesses(rows),
         Scene::MovingCompounds => moving_compounds::witnesses(rows),
         Scene::Hulls => hulls::witnesses(rows),
+        Scene::Queries => queries::witnesses(rows),
     }
+}
+
+/// The public number count of a hit of query probe `probe`, `None` for a probe the query scene
+/// does not run.
+pub fn query_probe_arity(probe: u8) -> Option<usize> {
+    queries::PROBES.get(usize::from(probe)).copied()
 }
 
 /// The report of the row with `jobs` and `chunk`, without interpolation.

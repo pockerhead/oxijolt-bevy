@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use super::{
     BodyDigest, Diag, EventDigest, JointDigest, Metadata, PROTOCOL, Precision, Probe, Report,
-    Request, TickDigest, events, joints,
+    Request, TickDigest, events, joints, queries,
 };
 
 impl Report {
@@ -19,11 +19,12 @@ impl Report {
         for tick in &self.ticks {
             let _ = writeln!(
                 out,
-                "tick {} {} {} {}",
+                "tick {} {} {} {} {}",
                 tick.step,
                 tick.bodies.len(),
                 tick.events.len(),
-                tick.joints.len()
+                tick.joints.len(),
+                tick.queries.len()
             );
             for b in &tick.bodies {
                 let _ = write!(out, "body {:08x}", b.raw);
@@ -44,6 +45,9 @@ impl Report {
             }
             for joint in &tick.joints {
                 joints::encode(&mut out, joint);
+            }
+            for query in &tick.queries {
+                queries::encode(&mut out, query);
             }
         }
         let meta = &self.meta;
@@ -159,16 +163,18 @@ impl Report {
         let mut ticks = Vec::new();
         for expected in 1..=n {
             let (at, header) = next("a tick record")?;
-            let (step, count, events, joint_count) = match header[..] {
-                ["tick", step, count, events, joints] => (
+            let (step, count, events, joint_count, query_count) = match header[..] {
+                ["tick", step, count, events, joints, queries] => (
                     decimal(step),
                     decimal(count),
                     decimal(events),
                     decimal(joints),
+                    decimal(queries),
                 ),
                 _ => return Err(format!("line {at}: expected tick {expected}: {header:?}")),
             };
-            let (step, count, events, joint_count) = (step?, count?, events?, joint_count?);
+            let (step, count, events, joint_count, query_count) =
+                (step?, count?, events?, joint_count?, query_count?);
             if step != expected {
                 return Err(format!("line {at}: tick {step}, expected {expected}"));
             }
@@ -199,11 +205,25 @@ impl Report {
                 }
                 joint_digests.push(joint);
             }
+            let mut query_digests = Vec::new();
+            for _ in 0..query_count {
+                let (at, f) = next("a query record")?;
+                let (mut query, hits) =
+                    queries::parse_header(&f).map_err(|err| format!("line {at}: {err}"))?;
+                for _ in 0..hits {
+                    let (at, f) = next("a query hit record")?;
+                    let hit = queries::parse_hit(&f, query.probe)
+                        .map_err(|err| format!("line {at}: {err}"))?;
+                    query.hits.push(hit);
+                }
+                query_digests.push(query);
+            }
             ticks.push(TickDigest {
                 step,
                 bodies,
                 events: digests,
                 joints: joint_digests,
+                queries: query_digests,
             });
         }
 

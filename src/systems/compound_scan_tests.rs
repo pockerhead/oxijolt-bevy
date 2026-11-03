@@ -177,6 +177,37 @@ fn a_detached_collider_loses_membership_and_watching() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_leaver_loses_membership_and_watching() -> TestResult {
+    for how in ["childof", "collider"] {
+        let mut app = app()?;
+        let (root, children) = scene(&mut app, false)?;
+        let leaver = children[1];
+        let scanned = |app: &App| {
+            app.world()
+                .resource::<JoltDiagnostics>()
+                .compound_children_scanned()
+        };
+        if !watched(&app, leaver) || member_of(&app, leaver) != Some(root) || scanned(&app) != 3 {
+            return Err(format!("GATE broken: {how}: the leaver is no watched member").into());
+        }
+        match how {
+            "childof" => {
+                app.world_mut().entity_mut(leaver).remove::<ChildOf>();
+            }
+            _ => {
+                app.world_mut().entity_mut(leaver).remove::<Collider>();
+            }
+        }
+        ticks(&mut app, 6);
+        assert!(app.world().get_entity(leaver).is_ok(), "{how}: spawned");
+        assert_eq!(member_of(&app, leaver), None, "{how}");
+        assert!(!watched(&app, leaver), "{how}: still watched");
+        assert_eq!(scanned(&app), 2, "{how}: the leaver is still counted");
+    }
+    Ok(())
+}
+
 /// Ticks until `destination` has a body, then returns: the state right after the commit, before
 /// any later `Prepare` could re-derive it.
 fn until_committed(app: &mut App, destination: Entity) -> TestResult {

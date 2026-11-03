@@ -855,6 +855,36 @@ normal at `toi == 0`.
   rows through the `Sensor` and `Restitution` components (`tests/law_events_layers.rs`), next to the layer and
   group rows; the engine cases stay as the in-step transient twins.
 
+**Note (M11).** What M11 settled for the queries contract, against oxijolt `0e6d94b` (`QueryFilter::body_filter`,
+#17; `PhysicsWorld::cast_ray_all`, #18):
+- `SpatialQuery` (a read-only `SystemParam`) wraps `cast_ray_all`, `cast_shape` and `collide_shape`. Every
+  native call gets one `QueryFilter`: the caller's object layers, and a body predicate that keeps only bodies
+  whose slot is live (not pending creation or removal) and whose owner the caller did not exclude. The
+  predicate reads only the plugin's body table, never the world.
+- "Deepest hit per collider" is per collider: the body plus, for a compound, its top-level child (a
+  heightfield or mesh crossed several times is one collider). For overlaps the representative is the deepest
+  contact (ties by sub-shape id, then by the bits of points and normal). Rays have no depth: the
+  representative is the nearest crossing, so the first hit is always an element of all hits. The output is
+  sorted by `(body, sub_shape)` raw ids of the representatives, as stated above; for every public `Collider`
+  kind that is child order.
+- `cast_ray` is derived from all hits: it is the first surviving element of the fraction-sorted
+  `cast_ray_all` result (fraction, then body, then sub-shape), never oxijolt's closest-hit `cast_ray`, whose
+  choice among exact ties follows Jolt's traversal. A long ray through many bodies therefore costs as much as
+  all hits ([docs/bench/spatial-queries.md](../bench/spatial-queries.md)).
+- Hits name the body's owner and the collider entity, decoded through the body's current compound revision
+  (a pending revision is not visible). A child that was despawned while it is still in the geometry is
+  excluded: rays and overlaps skip it; a shape cast reports only the closest hit, so a closest hit on such a
+  child is the typed `SpatialQueryError::DespawnedChildHit(parent)`, and a tie at the closest fraction is not
+  canonical. Both hold until pockerhead/oxijolt#20 (an all-hits shape cast) is adopted. A child that left
+  its parent but still exists is named until the rebuild lands.
+- A ray hit at fraction 0 (origin inside a convex, or exactly on a triangle) has a zero normal and a zero
+  distance.
+- Queries read physics poses: in `Update` under `PhysicsInterpolation` they hit the native pose, not the
+  eased `Transform`. A hull query shape is resolved on the calling thread (`ShapeRef::resolve`, cooked once
+  if empty), never branched on its cooked state, which is thread timing.
+- Heightfields are not a public `Collider` kind; the heightfield dedupe is proven at engine level
+  (`src/engine/tests/queries.rs`, a body and a compound child built from `Shape::new_height_field`).
+
 ### D12. Layers and the mask question
 
 **Context.** Jolt's layer table is fixed at world creation. Avian users expect membership and filter masks.
@@ -980,7 +1010,8 @@ not wrap.
   (the last one, from `e054be4`, brought pockerhead/oxijolt#19; the one before, from `f57b66c`, brought
   pockerhead/oxijolt#12-#18; section 6). The commit carries version
   1.5.0 and the same vendored Jolt and joltc sources as the 1.5.0 release; of the API added after 1.5.0 the
-  plugin uses only #12, #15, #16 and #19, for detach from moving parents (D6). Its build inputs (`native/`,
+  plugin uses #12, #15, #16 and #19 for detach from moving parents (D6), and #17 and #18 for spatial queries
+  (D11); #13 and #14 are not wrapped. Its build inputs (`native/`,
   `build.rs`) differ from those of the 1.5.0 release archives, so `prebuilt` finds no matching archive and
   oxijolt-sys builds from source with one warning; the build needs CMake and a C++ toolchain, locally and on
   CI. With 1.6.0 the
@@ -1101,10 +1132,10 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 1 | Ordering, `src/engine/tests/ordering.rs` (in-crate) | same pending set in permuted arrival orders gives the same ids; `Stable` before `Spawn`; duplicate `StableId` diagnostic; index reuse | sort by arrival order |
 | 2 | Removal closure, `src/engine/tests/removal.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids | drop the reverse-reference step; remove bodies before constraints |
 | 3 | No orphans, `tests/law_no_orphans.rs` | seeded spawn/despawn/remove/re-add sequences of bodies, joints, couplings, compound children, hierarchy despawn, joint and body in the same frame in both orders, creation failure, `Time<Virtual>` paused despawn, zero-tick updates, `PhysicsPaused`; D5 clauses (1)-(4) after every update, via read-only diagnostics | skip the removal hook; skip the coupling closure |
-| 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, detach from dynamic and kinematic parents incl. the fallback, live property changes (M7) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
+| 4 | Determinism, `tests/law_determinism.rs` (since M11 also a per-tick query digest, `tests/determinism/queries.rs`) | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, detach from dynamic and kinematic parents incl. the fallback, live property changes (M7), spatial queries before `Prepare` and after `SyncFromPhysics` over despawns, a dead compound child and a detach (M11) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
-| 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients) | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
+| 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients); the queries part (M11) is `tests/law_queries.rs`, `tests/law_queries_shapes.rs` and the engine cases in `src/engine/tests/queries.rs` | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
 | 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing; a detach batch publishes once, one outcome per command, no rollback; from a moving parent, momentum conserved in the stated domain and the predicted change outside it, mass shares, per-motion-type velocity policy | remove the revision guard; commit the parent rebuild before body creation succeeds; drop the dynamic remainder's velocity correction |
 | 9 | Interpolation, `tests/law_interpolation.rs` and `tests/law_interpolation_pauses.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses (frozen from a zero-tick frame on; a rejected timestep freezes, resets on an accepted pose, recovers) | remove the restore; skip the history shift on unchanged ticks |
 | 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; non-fixed kinds rejected; rows at substeps 1 and 2; evaluated set from the pre-step snapshot (bodies woken by a collision inside the step skipped, stale and fresh cases evaluated the next step; plugin wakes before the step evaluated at once); standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
@@ -1145,7 +1176,7 @@ feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
 Status checked on 2026-11-02 against the oxijolt 1.5.0 source (docs.rs source view), oxijolt main at the
 earlier pin `f57b66c` and `gh issue view`, again on 2026-11-03 for #12-#18 against the commit `e054be4`, and for
 #19 against the pinned commit `0e6d94b` (D14). #4, #6, #7, #8 and #9 shipped in 1.5.0; their GitHub issues were
-still open on 2026-11-01. #5 and #10-#19 are open on GitHub on 2026-11-03. Work for #5, #10 and #11 is on main at
+still open on 2026-11-01. #5 and #10-#19 are open on GitHub on 2026-11-03; #20 was filed on 2026-11-03 and is open. Work for #5, #10 and #11 is on main at
 `f57b66c` (the cited files are the same at `e054be4`), work for #12-#18 is on main at `e054be4` and work for #19
 at `0e6d94b`; none of it is in a release. The decisions above state 1.5.0 capability; nothing here relies on work that is not on the pinned commit. Shipped means available in oxijolt, not yet
 wrapped by the plugin: each one is wrapped by the milestone of the decision it affects.
@@ -1165,9 +1196,10 @@ wrapped by the plugin: each one is wrapped by the milestone of the decision it a
 | [pockerhead/oxijolt#14](https://github.com/pockerhead/oxijolt/issues/14) | set_shape: wake only around changed sub-shapes, not the whole old+new bounds | D6 rebuild of a live compound | open; on main at `e054be4`, not released: `BodyMut::set_shape_waking_in` (`body/structure.rs` line 282 [src][oj-e-structure]); `set_shape` keeps the whole-bounds wake. Not wrapped: every rebuild of a compound still wakes every body within the speculative contact distance of the body's whole bounds (measured in [docs/bench/compound-scale.md](../bench/compound-scale.md): all sleepers on a growing heap); the plugin adds no workaround |
 | [pockerhead/oxijolt#15](https://github.com/pockerhead/oxijolt/issues/15) | Public Shape::mass_properties (mass and inertia of a shape before a body exists) | D6 detach from a moving parent (mass shares) | open; on main at `e054be4`, not released: `Shape::mass_properties` and `MassProperties` (`shape/mass.rs` lines 18 and 47 [src][oj-e-mass]). Used by D6 (*Moving parents*): the shape masses of the whole, the remainder and each piece give the `Mass` shares |
 | [pockerhead/oxijolt#16](https://github.com/pockerhead/oxijolt/issues/16) | Non-mutating BodyMut::check_shape: validate a shape for set_shape without applying it | D6 detach prechecks | open; on main at `e054be4`, not released: `BodyMut::check_shape` (`body/structure.rs` line 257 [src][oj-e-structure]). Used by D6 (*Moving parents*): the final remainder, and in the fallback each output's remainder, is checked before any creation; the static path and the plugin's constraint check stay its own |
-| [pockerhead/oxijolt#17](https://github.com/pockerhead/oxijolt/issues/17) | QueryFilter: exclude a set of bodies (body predicate) | D11 queries | open; on main at `e054be4`, not released: `QueryFilter::body_filter`, a `Fn(BodyId) -> bool + Sync` closure that must not query the same world (`filter.rs` line 133 [src][oj-e-filter]); the plugin builds no filter with it yet (M11) |
-| [pockerhead/oxijolt#18](https://github.com/pockerhead/oxijolt/issues/18) | All-hits ray cast (cast_ray_all) | D11 queries | open; on main at `e054be4`, not released: `PhysicsWorld::cast_ray_all`, sorted by fraction, body id and sub-shape id (`query/mod.rs` line 189 [src][oj-e-query]); `cast_ray` keeps its closest-hit collector; not wrapped (M11) |
+| [pockerhead/oxijolt#17](https://github.com/pockerhead/oxijolt/issues/17) | QueryFilter: exclude a set of bodies (body predicate) | D11 queries | open; on main at `e054be4`, not released: `QueryFilter::body_filter`, a `Fn(BodyId) -> bool + Sync` closure that must not query the same world (`filter.rs` line 133 [src][oj-e-filter]); wrapped (M11): every `SpatialQuery` call filters live, not excluded bodies with it |
+| [pockerhead/oxijolt#18](https://github.com/pockerhead/oxijolt/issues/18) | All-hits ray cast (cast_ray_all) | D11 queries | open; on main at `e054be4`, not released: `PhysicsWorld::cast_ray_all`, sorted by fraction, body id and sub-shape id (`query/mod.rs` line 189 [src][oj-e-query]); `cast_ray` keeps its closest-hit collector; wrapped (M11): `SpatialQuery::cast_ray` and `ray_hits` are derived from it |
 | [pockerhead/oxijolt#19](https://github.com/pockerhead/oxijolt/issues/19) | Non-mutating PhysicsWorld::check_body, and document what keeps a check_shape verdict valid | D6 detach from a moving parent | open; on main at `0e6d94b`, not released: `PhysicsWorld::check_body` runs the checks of `create_body` without creating anything and never returns `TooManyBodies` (`body/access.rs` line 97 [src][oj-n-access]); the rustdoc of `BodyMut::check_shape` lists what its verdict depends on (motion type, sensor, pending forces, holders, presence), not other bodies. Used by D6 (*Moving parents*): every output's settings are checked first; the breach rule rests on these two documented rules |
+| [pockerhead/oxijolt#20](https://github.com/pockerhead/oxijolt/issues/20) | All-hits shape cast (cast_shape_all), sorted like cast_ray_all | D11 queries (shape casts) | open; not on the pinned commit. Until it ships and is adopted, `SpatialQuery::cast_shape` reports only the closest hit: a closest hit on a despawned compound child is `SpatialQueryError::DespawnedChildHit`, and a tie at the closest fraction is not canonical (D11, Note (M11)) |
 
 ## 7. Milestones
 
@@ -1215,7 +1247,9 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
   amended for islands, the create-then-commit order, deterministic readiness, detach from moving parents
   (#12, #15, #16, #19) and `UsedByConstraint` refusals; D2's `Prepare` order amended.)
 - **M11 Spatial queries** (M7, M10): the queries contract in D11. AC: results independent of worker count;
-  heightfield dedupe.
+  heightfield dedupe. (Done: `SpatialQuery` with ray, all-rays, shape cast and overlap, layer and entity
+  filters, D11 Note (M11); law 7 query rows, a law 4 query digest, heightfield dedupe at engine level; the
+  shape-cast limitation until pockerhead/oxijolt#20.)
 - **M12 Interpolation** (M3): D7. AC: law 9. (Done: D7 amended for kinematic targets, the accepted-pose
   reset on every tick, pending input, the frozen fraction, restore after removal and the monotonic lerp; law 4
   rows with interpolation on.)

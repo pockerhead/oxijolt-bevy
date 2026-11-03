@@ -1,8 +1,8 @@
 //! Law 4: determinism. One binary gives bit-identical per-tick physics digests (raw `BodyId`,
 //! native pose and velocity bits, active flag), the canonical event stream (every raw batch,
 //! `CollisionEnd` and `CollisionStart`, in message order) and every live labelled joint (raw id,
-//! kind, native enabled flag, impulse readout bits) for Jolt's thread pool with 1 and 4
-//! workers,
+//! kind, native enabled flag, impulse readout bits) and, in the query scene, every
+//! `SpatialQuery` probe result for Jolt's thread pool with 1 and 4 workers,
 //! without worker threads, and on Bevy's compute pool with 1 and 4 threads, and for 1 and 7 fixed
 //! ticks per update, on every corpus scene, at 1 and at 2 collision steps per physics step (each
 //! substeps group compared within itself). Two more rows per group, `(pool1, 1)` and `(pool4, 7)`,
@@ -325,6 +325,9 @@ fn power(
             if headers.is_empty() {
                 return Err(format!("{name}: no raw batch at tick {}", tick.step));
             }
+            if scene != Scene::Queries && !tick.queries.is_empty() {
+                return Err(format!("{name}: query records at tick {}", tick.step));
+            }
             if let Some(header) = headers.iter().find(|h| h.words[4..7] != [0, 0, 0]) {
                 return Err(format!(
                     "{name}: soft-body or rejected-settings records at tick {}: {:?}",
@@ -471,12 +474,14 @@ fn sample_report() -> Report {
                     sample_joint(1, determinism::joints::FIXED, true, 10),
                     sample_joint(2, determinism::joints::GEAR, false, 20),
                 ],
+                queries: Vec::new(),
             },
             TickDigest {
                 step: 2,
                 bodies: vec![sample_body(0x0080_0001, 3)],
                 events: vec![batch, end, start, broken, sample_broken(4, 750.0, 2)],
                 joints: vec![sample_joint(2, determinism::joints::GEAR, true, 30)],
+                queries: Vec::new(),
             },
         ],
         meta: Metadata {
@@ -609,8 +614,8 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 6\n", "law5 6\n")),
-        ("wrong protocol", replace("law4 6\n", "law4 5\n")),
+        ("wrong magic", replace("law4 7\n", "law5 7\n")),
+        ("wrong protocol", replace("law4 7\n", "law4 6\n")),
         (
             "bad request substeps",
             replace("single,7,12,0,2,1", "single,7,12,0,3,1"),

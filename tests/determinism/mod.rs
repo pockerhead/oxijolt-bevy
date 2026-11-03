@@ -8,11 +8,13 @@
 mod codec;
 pub mod events;
 pub mod joints;
+pub mod queries;
 pub mod record;
 pub mod scenes;
 
 pub use events::EventDigest;
 pub use joints::JointDigest;
+pub use queries::QueryDigest;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,7 +30,7 @@ pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
 pub const OUT_ENV: &str = "OXIJOLT_BEVY_LAW4_OUT";
 
 /// The report format version.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 /// The ignored test that runs one request in a child process.
 pub const CHILD_TEST: &str = "law4_child";
@@ -51,11 +53,12 @@ pub enum Scene {
     Compounds,
     MovingCompounds,
     Hulls,
+    Queries,
 }
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 12] = [
+    pub const ALL: [Scene; 13] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
@@ -68,6 +71,7 @@ impl Scene {
         Scene::Compounds,
         Scene::MovingCompounds,
         Scene::Hulls,
+        Scene::Queries,
     ];
 
     pub fn name(self) -> &'static str {
@@ -84,6 +88,7 @@ impl Scene {
             Scene::Compounds => "compounds",
             Scene::MovingCompounds => "moving_compounds",
             Scene::Hulls => "hulls",
+            Scene::Queries => "queries",
         }
     }
 
@@ -290,15 +295,17 @@ pub struct BodyDigest {
 
 /// Every live scene body after one tick, sorted by raw id, the tick's canonical event stream (its
 /// raw batches, then its `CollisionEnd`s, then its `CollisionStart`s, then its `JointBroken`s, each
-/// in message order) and
-/// every live labelled joint, sorted by raw id. With [`BodyDigest`], [`EventDigest`] and
-/// [`JointDigest`] the only equality data: no `Entity`, no `user_data`, no frame.
+/// in message order),
+/// every live labelled joint, sorted by raw id, and the query scene's `SpatialQuery` results in
+/// probe order. With [`BodyDigest`], [`EventDigest`], [`JointDigest`] and [`QueryDigest`] the only
+/// equality data: no `Entity`, no `user_data`, no frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TickDigest {
     pub step: u64,
     pub bodies: Vec<BodyDigest>,
     pub events: Vec<EventDigest>,
     pub joints: Vec<JointDigest>,
+    pub queries: Vec<QueryDigest>,
 }
 
 /// Diagnostics the plugin reported during a child run; every one is zero in a valid run, except the
@@ -461,7 +468,7 @@ impl Report {
 }
 
 /// The first physics difference between two reports: tick, then body population or raw id and
-/// field, then the joints, then the event stream. Metadata never takes part.
+/// field, then the joints, then the event stream, then the queries. Metadata never takes part.
 pub fn first_divergence(reference: &Report, other: &Report) -> Option<String> {
     if reference.ticks.len() != other.ticks.len() {
         return Some(format!(
@@ -517,6 +524,9 @@ pub fn first_divergence(reference: &Report, other: &Report) -> Option<String> {
                     x.tag, x.words, y.tag, y.words
                 ));
             }
+        }
+        if let Some(divergence) = queries::divergence(step, &a.queries, &b.queries) {
+            return Some(divergence);
         }
     }
     None

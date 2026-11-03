@@ -195,6 +195,7 @@ mod properties;
 mod property_sync;
 mod resource;
 mod schedule;
+mod spatial_query;
 mod systems;
 
 /// Breakable fixed joints and their messages.
@@ -254,6 +255,10 @@ pub use properties::{
 pub use resource::JoltWorld;
 /// The physics sets, the step counter and the pause switch.
 pub use schedule::{PhysicsPaused, PhysicsStep, PhysicsSystems};
+/// Ray casts, shape casts and overlaps over the committed physics state.
+pub use spatial_query::{
+    OverlapHit, RayHit, ShapeHit, SpatialQuery, SpatialQueryError, SpatialQueryFilter,
+};
 
 /// The oxijolt crate this plugin links, at exactly the version the plugin was built against, for
 /// features the plugin does not wrap.

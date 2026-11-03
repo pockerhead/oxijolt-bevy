@@ -16,7 +16,7 @@ use oxijolt_bevy::{
 
 use super::{
     BodyDigest, Diag, JointDigest, Metadata, Precision, Probe, Report, Request, TickDigest, events,
-    joints, scenes,
+    joints, queries, scenes,
 };
 use crate::support;
 
@@ -295,6 +295,7 @@ fn record(
     mut recording: ResMut<Recording>,
     interpolated: Query<(Entity, &Transform), With<PhysicsInterpolation>>,
     mut poses: ResMut<TickPoses>,
+    samples: Option<ResMut<queries::QuerySamples>>,
 ) {
     poses.0 = interpolated
         .iter()
@@ -340,11 +341,17 @@ fn record(
         recording.meta.entities.push((label, bits));
     }
     let events = record_events(&mut messages, &bodies, step, &mut recording);
+    // The query scene's observations of this tick, in probe order, labelled from every sighting
+    // so far (departed entities keep their labels).
+    let queries = samples.map_or_else(Vec::new, |mut samples| {
+        queries::digest(std::mem::take(&mut samples.0), &recording.meta)
+    });
     recording.ticks.push(TickDigest {
         step,
         bodies: digests,
         events,
         joints: joint_digests,
+        queries,
     });
     recording.meta.frames.push((step, frames.0));
     recording.meta.labels.push((step, labels));
