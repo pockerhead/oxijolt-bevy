@@ -7,14 +7,15 @@
 //!
 //! Probes: the first hit of a ray from the +X end of the wall line, every hit of a ray along that
 //! line, an overlap of a slab over the wall, a layer-filtered ray through the stack (moving layer
-//! only), an exclusion-filtered first hit on the stack (its top box excluded) and a sphere cast
-//! onto open ground (one target over its whole sweep: no seam, edge or competing body).
+//! only), an exclusion-filtered first hit on the stack (its top box excluded), a sphere cast onto
+//! open ground (one target over its whole sweep: no seam, edge or competing body) and a sphere
+//! cast onto two coincident static boxes, an exact tie that goes to the lower body.
 
 use std::num::NonZeroU32;
 
 use bevy::ecs::schedule::ApplyDeferred;
 use bevy::prelude::*;
-use oxijolt::{ObjectLayer, QueryFilter, RVec3, RayCast};
+use oxijolt::{ObjectLayer, QueryFilter, RVec3, RayCast, ShapeCast};
 use oxijolt_bevy::{
     Collider, DetachCollider, JoltWorld, PhysicsStep, PhysicsSystems, RigidBody, SpatialQuery,
     SpatialQueryFilter,
@@ -40,10 +41,14 @@ const SCALED_LEAF: u32 = 810;
 const HULL_LEAF: u32 = 811;
 const STACK: [u32; 3] = [820, 821, 822];
 const DOOMED_BODY: u32 = 830;
+/// Two coincident static boxes, spawned in this order.
+const TIED: [u32; 2] = [840, 841];
 
 const BODY_DESPAWN_TICK: u64 = 40;
 const CHILD_DESPAWN_TICK: u64 = 50;
 const DETACH_TICK: u64 = 60;
+/// The tick whose pre-`Prepare` probes also record the native hits of the tied cast.
+const TIE_WITNESS_TICK: u64 = 10;
 
 /// The wall line: y = 1, z = 5.
 const LINE_Y: f32 = 1.0;
@@ -52,19 +57,25 @@ const LINE_Z: f32 = 5.0;
 const DOOMED_X: f32 = 12.0;
 /// The stack's column.
 const STACK_X: f32 = -6.0;
+/// Where the tied boxes stand, and the start of the tied cast above them.
+const TIED_AT: Vec3 = Vec3::new(20.0, 0.5, 10.0);
+const TIED_CAST_FROM: Vec3 = Vec3::new(20.0, 4.0, 10.0);
+const TIED_RADIUS: f32 = 0.3;
 
 /// Probe ids, in the order each phase runs them, and their hit kinds.
-pub const PROBES: [usize; 6] = [
+pub const PROBES: [usize; 7] = [
     RAY_NUMBERS,
     RAY_NUMBERS,
     OVERLAP_NUMBERS,
     RAY_NUMBERS,
     RAY_NUMBERS,
     SHAPE_NUMBERS,
+    SHAPE_NUMBERS,
 ];
 const ALL_RAYS: u8 = 1;
 const OVERLAP: u8 = 2;
 const SPHERE_CAST: u8 = 5;
+const TIED_CAST: u8 = 6;
 
 /// Ticks from a command to its committed build (as in `compounds`).
 const fn committed(tick: u64) -> u64 {
@@ -134,6 +145,14 @@ pub fn install(app: &mut App) {
         Transform::from_xyz(DOOMED_X, LINE_Y, LINE_Z),
         Label(DOOMED_BODY),
     ));
+    for label in TIED {
+        world.spawn((
+            RigidBody::Static,
+            cube(0.5),
+            Transform::from_translation(TIED_AT),
+            Label(label),
+        ));
+    }
     for (i, label) in STACK.into_iter().enumerate() {
         world.spawn((
             RigidBody::Dynamic,
@@ -198,6 +217,11 @@ fn observe(
     let slab = Collider::cuboid(Vec3::new(4.0, 0.4, 0.4)).expect("valid slab");
     let sphere = Collider::sphere(0.3).expect("valid sphere");
     let above_stack = Vec3::new(STACK_X, 5.0, 0.0);
+    let tied_sphere = Collider::sphere(TIED_RADIUS).expect("valid sphere");
+    let shape = |result: Result<Option<oxijolt_bevy::ShapeHit>, _>| match result {
+        Ok(hit) => Observed::Hits(hit.iter().map(ObservedHit::shape).collect()),
+        Err(error) => Observed::Error(error),
+    };
     let observed = [
         first(query.cast_ray(line(20.0), Dir3::NEG_X, 40.0, all)),
         rays(query.ray_hits(line(-20.0), Dir3::X, 40.0, all)),
@@ -207,17 +231,22 @@ fn observe(
         },
         rays(query.ray_hits(above_stack, Dir3::NEG_Y, 10.0, all.with_layers(&moving))),
         first(query.cast_ray(above_stack, Dir3::NEG_Y, 10.0, all.excluding(&top))),
-        match query.cast_shape(
+        shape(query.cast_shape(
             &sphere,
             Vec3::new(20.0, 3.0, -10.0),
             Quat::IDENTITY,
             Dir3::NEG_Y,
             10.0,
             all,
-        ) {
-            Ok(hit) => Observed::Hits(hit.iter().map(ObservedHit::shape).collect()),
-            Err(error) => Observed::Error(error),
-        },
+        )),
+        shape(query.cast_shape(
+            &tied_sphere,
+            TIED_CAST_FROM,
+            Quat::IDENTITY,
+            Dir3::NEG_Y,
+            10.0,
+            all,
+        )),
     ];
     for (probe, observed) in (0u8..).zip(observed) {
         samples.0.push((phase, probe, observed));
@@ -225,7 +254,9 @@ fn observe(
 }
 
 /// The pre-`Prepare` probes, after the script's commands; at the body despawn tick also the native
-/// hits (no filter) on the doomed body's spot, as `(step, 0, "remnant", [hits])`.
+/// hits (no filter) on the doomed body's spot, as `(step, 0, "remnant", [hits])`, and at the tie
+/// witness tick the raw body ids of the native hits (no filter) of the tied cast that share its
+/// first fraction, as `(step, 0, "tied", [raw ids])`.
 fn probe_pre(
     query: SpatialQuery,
     labelled: Query<(Entity, &Label)>,
@@ -247,6 +278,26 @@ fn probe_pre(
             .expect("GATE broken: the witness ray is valid");
         recording.probe(tick, 0, "remnant", vec![hits.len() as u64]);
     }
+    if tick == TIE_WITNESS_TICK {
+        let sphere = oxijolt::Shape::new_sphere(TIED_RADIUS)
+            .expect("GATE broken: the witness sphere is valid");
+        let cast = ShapeCast::new(
+            &sphere,
+            // TIED_CAST_FROM, 10 m down.
+            RVec3::new(20.0, 4.0, 10.0),
+            oxijolt::Quat::IDENTITY,
+            oxijolt::Vec3::new(0.0, -10.0, 0.0),
+        );
+        let hits = world
+            .cast_shape_all(&cast, &QueryFilter::new())
+            .expect("GATE broken: the witness cast is valid");
+        let tied = hits
+            .iter()
+            .filter(|hit| hit.fraction.to_bits() == hits[0].fraction.to_bits())
+            .map(|hit| u64::from(hit.body.to_raw()))
+            .collect();
+        recording.probe(tick, 0, "tied", tied);
+    }
 }
 
 fn probe_post(
@@ -260,6 +311,7 @@ fn probe_post(
 pub fn expected(step: u64) -> Vec<u32> {
     let mut labels = vec![GROUND, SCALED_LEAF];
     labels.extend(STACK);
+    labels.extend(TIED);
     if step >= committed(1) {
         labels.extend([WALL, HULL_LEAF]);
     }
@@ -286,7 +338,9 @@ fn complete() -> Vec<(u8, u8)> {
 /// hull and scaled children were named; the dead child was named before its despawn and never
 /// after; the detached child was named as its own body; the sphere cast hit the ground on every
 /// probe once the ground is committed (all but the first tick's pre-`Prepare` probe, which sees
-/// nothing); and the two phases differ on some tick.
+/// nothing); the tied cast named the first tied box on every probe once it is committed, and at
+/// the tie witness tick that box's body was the lowest of at least two native hits tied at the
+/// first fraction; and the two phases differ on some tick.
 pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
     for (request, report) in rows {
         let name = request.encode();
@@ -294,6 +348,7 @@ pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
         let mut phases_differ = false;
         let mut colliders = std::collections::BTreeSet::new();
         let mut detached_own = false;
+        let mut tied_body = None;
         for tick in &report.ticks {
             let probes: Vec<(u8, u8)> = tick.queries.iter().map(|q| (q.phase, q.probe)).collect();
             if probes != complete() {
@@ -317,6 +372,19 @@ pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
                         tick.step, query.phase, query.hits
                     ));
                 }
+                let on_first_tied = matches!(
+                    &query.hits[..],
+                    [hit] if hit.entity == TIED[0] && hit.collider == TIED[0]
+                );
+                if query.probe == TIED_CAST && on_first_tied != ground_committed {
+                    return Err(format!(
+                        "{name}: the tied cast at {} phase {} saw {:?}",
+                        tick.step, query.phase, query.hits
+                    ));
+                }
+                if query.probe == TIED_CAST && tick.step == TIE_WITNESS_TICK && query.phase == PRE {
+                    tied_body = query.hits.first().map(|hit| u64::from(hit.body));
+                }
                 for hit in &query.hits {
                     colliders.insert(hit.collider);
                     if hit.collider == DOOMED_CHILD && tick.step >= CHILD_DESPAWN_TICK {
@@ -335,6 +403,12 @@ pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
         let remnant = report.meta.probe(BODY_DESPAWN_TICK, 0, "remnant")?;
         if remnant != [1] {
             return Err(format!("{name}: native remnant hits {remnant:?}"));
+        }
+        let tied = report.meta.probe(TIE_WITNESS_TICK, 0, "tied")?;
+        if tied.len() < 2 || tied_body != tied.iter().min().copied() {
+            return Err(format!(
+                "{name}: the tied cast named body {tied_body:?}, native tied bodies {tied:?}"
+            ));
         }
         for label in [
             HULL_CHILD,

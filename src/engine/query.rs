@@ -122,15 +122,20 @@ impl Engine {
             .collect())
     }
 
-    /// The closest hit of `cast` on live, not excluded bodies. A closest hit that leads to no
-    /// child of the body's current revision gives `Ok(None)`.
-    pub(crate) fn shape_cast(
+    /// Every hit of `cast` on live, not excluded bodies, in oxijolt's order: Jolt's closest-hit
+    /// key (the fraction, or minus the penetration depth at fraction `0.0`, so start overlaps come
+    /// deepest first), then body raw id, then sub-shape raw id, then the query shape's leaf.
+    pub(crate) fn shape_cast_all(
         &self,
         cast: &ShapeCast<'_>,
         scope: &QueryScope<'_>,
-    ) -> Result<Option<Attributed<ShapeCastHit>>, QueryError> {
-        let hit = self.with_query_filter(scope, |filter| self.world.cast_shape(cast, filter))?;
-        Ok(hit.and_then(|hit| Some((hit, self.attribute_hit(hit.body, hit.sub_shape_id)?))))
+    ) -> Result<Vec<Attributed<ShapeCastHit>>, QueryError> {
+        let hits =
+            self.with_query_filter(scope, |filter| self.world.cast_shape_all(cast, filter))?;
+        Ok(hits
+            .into_iter()
+            .filter_map(|hit| Some((hit, self.attribute_hit(hit.body, hit.sub_shape_id)?)))
+            .collect())
     }
 
     /// Every overlap of `query` with live, not excluded bodies, in Jolt's (unspecified) order.

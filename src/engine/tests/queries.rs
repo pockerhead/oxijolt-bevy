@@ -141,10 +141,7 @@ fn law7_pending_removal_bodies_are_invisible() -> TestResult {
     let overlap = CollideShape::new(&slab, at(2.0, 0.0, 0.0), Quat::IDENTITY);
 
     assert_eq!(owners(&engine.ray_all(&ray, &ALL)?), [3]);
-    let hit = engine
-        .shape_cast(&cast, &ALL)?
-        .ok_or("the cast hit nothing")?;
-    assert_eq!(hit.1.owner, 3);
+    assert_eq!(owners(&engine.shape_cast_all(&cast, &ALL)?), [3]);
     assert_eq!(owners(&engine.overlap(&overlap, &ALL)?), [3]);
 
     // Witness: the pending bodies are still native and in front of the target.
@@ -189,10 +186,11 @@ fn law7_excluded_owners_and_layers_apply_to_every_operation() -> TestResult {
         [2, 3],
         "ray, excluded"
     );
-    let hit = engine
-        .shape_cast(&cast, &excluding)?
-        .ok_or("cast, excluded")?;
-    assert_eq!(hit.1.owner, 2, "cast, excluded");
+    assert_eq!(
+        owners(&engine.shape_cast_all(&cast, &excluding)?),
+        [2, 3],
+        "cast, excluded"
+    );
     assert_eq!(
         sorted(owners(&engine.overlap(&overlap, &excluding)?)),
         [2, 3]
@@ -203,10 +201,7 @@ fn law7_excluded_owners_and_layers_apply_to_every_operation() -> TestResult {
         excluded_owners: &[2, 1],
     };
     assert_eq!(owners(&engine.ray_all(&ray, &two_excluded)?), [3]);
-    let hit = engine
-        .shape_cast(&cast, &two_excluded)?
-        .ok_or("cast, two excluded")?;
-    assert_eq!(hit.1.owner, 3);
+    assert_eq!(owners(&engine.shape_cast_all(&cast, &two_excluded)?), [3]);
     assert_eq!(owners(&engine.overlap(&overlap, &two_excluded)?), [3]);
 
     let moving_only = [ObjectLayer::MOVING];
@@ -215,8 +210,11 @@ fn law7_excluded_owners_and_layers_apply_to_every_operation() -> TestResult {
         excluded_owners: &[],
     };
     assert_eq!(owners(&engine.ray_all(&ray, &layered)?), [2], "ray, layer");
-    let hit = engine.shape_cast(&cast, &layered)?.ok_or("cast, layer")?;
-    assert_eq!(hit.1.owner, 2, "cast, layer");
+    assert_eq!(
+        owners(&engine.shape_cast_all(&cast, &layered)?),
+        [2],
+        "cast, layer"
+    );
     assert_eq!(
         owners(&engine.overlap(&overlap, &layered)?),
         [2],
@@ -228,7 +226,7 @@ fn law7_excluded_owners_and_layers_apply_to_every_operation() -> TestResult {
         excluded_owners: &[],
     };
     assert!(engine.ray_all(&ray, &nothing)?.is_empty());
-    assert!(engine.shape_cast(&cast, &nothing)?.is_none());
+    assert!(engine.shape_cast_all(&cast, &nothing)?.is_empty());
     assert!(engine.overlap(&overlap, &nothing)?.is_empty());
 
     let unknown_layer = [ObjectLayer::new(99)];
@@ -238,7 +236,7 @@ fn law7_excluded_owners_and_layers_apply_to_every_operation() -> TestResult {
     };
     let refused = Err(QueryError::UnknownObjectLayer(ObjectLayer::new(99)));
     assert_eq!(engine.ray_all(&ray, &unknown).map(|_| ()), refused);
-    assert_eq!(engine.shape_cast(&cast, &unknown).map(|_| ()), refused);
+    assert_eq!(engine.shape_cast_all(&cast, &unknown).map(|_| ()), refused);
     assert_eq!(engine.overlap(&overlap, &unknown).map(|_| ()), refused);
     Ok(())
 }

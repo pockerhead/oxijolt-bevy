@@ -614,8 +614,8 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 7\n", "law5 7\n")),
-        ("wrong protocol", replace("law4 7\n", "law4 6\n")),
+        ("wrong magic", replace("law4 8\n", "law5 8\n")),
+        ("wrong protocol", replace("law4 8\n", "law4 7\n")),
         (
             "bad request substeps",
             replace("single,7,12,0,2,1", "single,7,12,0,3,1"),

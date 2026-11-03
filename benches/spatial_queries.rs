@@ -10,6 +10,8 @@
 //!   centre, terrain layer only and that box excluded (hits the ground).
 //! - `long_cast_ray` and `long_ray_hits`: a 100 m horizontal ray along a row of 50 boxes (some
 //!   pending removal), first hit and all hits.
+//! - `long_sphere_cast`: a 100 m `cast_shape` of the 0.2 m sphere along the same row (first hit,
+//!   derived from every hit of the cast).
 //! - `overlap_sphere`: `overlaps` of a 1.4 m sphere at a box's centre (the box, its neighbours and
 //!   the ground).
 //! - `miss_cast_ray`: a 100 m horizontal `cast_ray` over the scene that hits nothing.
@@ -17,7 +19,8 @@
 //! - `dense_overlap`: `overlaps` of a box covering one wall (its 75 children).
 //! - `native_long_ray_all` and `native_long_cast_ray`: oxijolt's `cast_ray_all` and `cast_ray` for
 //!   the long ray through the `JoltWorld` hatch, with an empty `QueryFilter` (no live-body filter,
-//!   no attribution, no reduction), for comparison.
+//!   no attribution, no reduction), for comparison; `native_long_sphere_cast`: oxijolt's
+//!   closest-hit `cast_shape` for the long sphere cast, the same way.
 //!
 //! Each row cycles through 64 probe inputs. Before timing, every input is run once and its
 //! outcome checked (hit entity, hit counts); the outcome is not inspected inside the timed loop.
@@ -39,7 +42,7 @@ use std::time::{Duration, Instant};
 use bevy::ecs::system::{RunSystemOnce, SystemState};
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use oxijolt::{ObjectLayer, QueryFilter, RVec3, RayCast, Real};
+use oxijolt::{ObjectLayer, QueryFilter, RVec3, RayCast, Real, Shape, ShapeCast};
 use oxijolt_bevy::{
     Collider, JoltEntities, JoltPlugin, JoltSettings, JoltWorld, RigidBody, SpatialQuery,
     SpatialQueryFilter,
@@ -47,17 +50,19 @@ use oxijolt_bevy::{
 
 type Error = Box<dyn std::error::Error>;
 
-const ROWS: [Row; 10] = [
+const ROWS: [Row; 12] = [
     Row::GroundRay,
     Row::GroundSphereCast,
     Row::LongCastRay,
     Row::LongRayHits,
+    Row::LongSphereCast,
     Row::OverlapSphere,
     Row::MissCastRay,
     Row::DenseRayHits,
     Row::DenseOverlap,
     Row::NativeLongRayAll,
     Row::NativeLongCastRay,
+    Row::NativeLongSphereCast,
 ];
 const BATCH: usize = 100;
 const BATCHES: usize = 1000;
@@ -83,12 +88,14 @@ enum Row {
     GroundSphereCast,
     LongCastRay,
     LongRayHits,
+    LongSphereCast,
     OverlapSphere,
     MissCastRay,
     DenseRayHits,
     DenseOverlap,
     NativeLongRayAll,
     NativeLongCastRay,
+    NativeLongSphereCast,
 }
 
 impl Row {
@@ -98,12 +105,14 @@ impl Row {
             Self::GroundSphereCast => "ground_sphere_cast_short",
             Self::LongCastRay => "long_cast_ray",
             Self::LongRayHits => "long_ray_hits",
+            Self::LongSphereCast => "long_sphere_cast",
             Self::OverlapSphere => "overlap_sphere",
             Self::MissCastRay => "miss_cast_ray",
             Self::DenseRayHits => "dense_ray_hits",
             Self::DenseOverlap => "dense_overlap",
             Self::NativeLongRayAll => "native_long_ray_all",
             Self::NativeLongCastRay => "native_long_cast_ray",
+            Self::NativeLongSphereCast => "native_long_sphere_cast",
         }
     }
 }
@@ -159,6 +168,8 @@ struct Scene {
     pending: Vec<usize>,
     native_bodies: u32,
     sphere: Collider,
+    /// The native shape of `sphere`, for the native sphere-cast row.
+    native_sphere: Shape,
     big_sphere: Collider,
     wall_box: Collider,
 }
@@ -306,6 +317,7 @@ fn build(app: &mut App) -> Result<Scene, Error> {
         pending,
         native_bodies,
         sphere: Collider::sphere(0.2)?,
+        native_sphere: Shape::new_sphere(0.2)?,
         big_sphere: Collider::sphere(1.4)?,
         wall_box: Collider::cuboid(Vec3::new(1.2, 3.7, 0.2))?,
     })
@@ -355,6 +367,18 @@ fn run(
                 .ray_hits(origin, Dir3::X, 100.0, SpatialQueryFilter::new())?
                 .len()
         }
+        Row::LongSphereCast => {
+            let origin = scene.long_ray_origin(k);
+            let hit = query.cast_shape(
+                &scene.sphere,
+                origin,
+                Quat::IDENTITY,
+                Dir3::X,
+                100.0,
+                SpatialQueryFilter::new(),
+            )?;
+            usize::from(hit.is_some())
+        }
         Row::OverlapSphere => {
             let index = scene.probe_box(k);
             let at = box_position(index % GRID_X, index / GRID_X);
@@ -400,6 +424,16 @@ fn run(
                 .cast_ray(&native_long_ray(scene, k), &QueryFilter::new())?
                 .is_some(),
         ),
+        Row::NativeLongSphereCast => {
+            let origin = scene.long_ray_origin(k);
+            let cast = ShapeCast::new(
+                &scene.native_sphere,
+                RVec3::new(origin.x as Real, origin.y as Real, origin.z as Real),
+                oxijolt::Quat::IDENTITY,
+                oxijolt::Vec3::new(100.0, 0.0, 0.0),
+            );
+            usize::from(world.cast_shape(&cast, &QueryFilter::new())?.is_some())
+        }
     })
 }
 
@@ -456,11 +490,27 @@ fn check(row: Row, scene: &Scene, query: &SpatialQuery, world: &JoltWorld) -> Re
                     .map(|index| scene.boxes[index]);
                 hit.map(|hit| hit.entity) == first
             }
+            Row::LongSphereCast => {
+                let origin = scene.long_ray_origin(k);
+                let hit = query.cast_shape(
+                    &scene.sphere,
+                    origin,
+                    Quat::IDENTITY,
+                    Dir3::X,
+                    100.0,
+                    SpatialQueryFilter::new(),
+                )?;
+                let first = (0..GRID_X)
+                    .map(|i| row_z * GRID_X + i)
+                    .find(|&index| scene.live_box(index))
+                    .map(|index| scene.boxes[index]);
+                hit.map(|hit| hit.entity) == first
+            }
             Row::LongRayHits | Row::NativeLongRayAll => {
                 let native = matches!(row, Row::NativeLongRayAll);
                 hits == if native { GRID_X } else { live_in_row }
             }
-            Row::NativeLongCastRay => hits == 1,
+            Row::NativeLongCastRay | Row::NativeLongSphereCast => hits == 1,
             Row::OverlapSphere => (4..=6).contains(&hits),
             Row::MissCastRay => hits == 0,
             Row::DenseRayHits => hits == WALL_ROWS + 1,

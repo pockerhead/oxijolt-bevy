@@ -1,6 +1,6 @@
 //! Law 7, queries on compound, hull and scaled geometry (App): hits name the compound child
-//! through the committed geometry (a despawned child is skipped, or fails a shape cast with
-//! `DespawnedChildHit`, until the rebuild lands; a living leaver is named until then; a detached
+//! through the committed geometry (a despawned child is skipped by every query, which reaches the
+//! child behind it, until the rebuild lands; a living leaver is named until then; a detached
 //! child names its own body; a pending revision is not visible), children of one compound stay
 //! distinct colliders with exact ties going to the lowest sub-shape, overlaps keep the deepest
 //! contact per collider, rays starting inside convex leaves report a zero normal, hits lie on the
@@ -19,7 +19,8 @@ use oxijolt_bevy::{Collider, DetachCollider, JoltWorld, RigidBody, SpatialQueryE
 
 use compounds_support::{collider_of, cube, rebuilds, spawn_compound, tick, until_body};
 use queries_support::{
-    Filter, assert_close, assert_near, cast_ray, cast_shape, native_ray_all, overlaps, ray_hits,
+    Filter, assert_close, assert_near, cast_ray, cast_shape, native_ray_all,
+    native_sphere_cast_all, overlaps, ray_hits,
 };
 
 /// The origin of the probe rays and sphere casts: from x = -5 along +X over 20 m.
@@ -146,8 +147,8 @@ fn law7_query_despawned_compound_child_is_skipped_until_the_rebuild() {
         );
         assert_eq!(
             sphere_cast(app, 0.0),
-            Err(SpatialQueryError::DespawnedChildHit(parent)),
-            "the closest cast hit is the dead child"
+            Ok(Some((parent, rear))),
+            "cast_shape skips the dead child and reaches the rear"
         );
         // Witness: the native geometry still holds the dead child.
         let id = support::body_of(app, parent).expect("the parent is live");
@@ -155,6 +156,12 @@ fn law7_query_despawned_compound_child_is_skipped_until_the_rebuild() {
         assert!(
             native.len() == 2 && native.iter().all(|(body, _)| *body == id),
             "GATE broken: native hits {native:?}"
+        );
+        // Witness: the native cast hits the dead child first, then the rear.
+        let cast = native_sphere_cast_all(app, 0.25, ORIGIN, Vec3::X * 20.0);
+        assert!(
+            cast.len() == 2 && cast.iter().all(|&(body, _, _)| body == id) && cast[0].2 < cast[1].2,
+            "GATE broken: native cast hits {cast:?}"
         );
     });
     assert!(windows >= 1, "GATE broken: no window before the rebuild");
@@ -294,6 +301,113 @@ fn law7_query_children_tie_goes_to_the_lowest_sub_shape() {
         );
         // Witness: the tie is exact.
         assert_eq!(hits[0].distance.to_bits(), hits[1].distance.to_bits());
+    }
+}
+
+#[test]
+fn law7_query_shape_cast_children_tie_goes_to_the_lowest_sub_shape() {
+    let short = cube(0.5);
+    let tall = Collider::cuboid(Vec3::new(0.5, 1.0, 0.5)).expect("valid box");
+    for tall_first in [false, true] {
+        let mut app = app();
+        let at = Transform::from_xyz(2.0, 0.0, 0.0);
+        let colliders = if tall_first {
+            vec![(tall.clone(), at), (short.clone(), at)]
+        } else {
+            vec![(short.clone(), at), (tall.clone(), at)]
+        };
+        let (parent, _) =
+            spawn_compound(&mut app, RigidBody::Static, Transform::IDENTITY, colliders);
+        let id = until_body(&mut app, parent, LATENCY + 4);
+        let hit = cast_shape(
+            &mut app,
+            &sphere(),
+            ORIGIN,
+            Quat::IDENTITY,
+            Dir3::X,
+            20.0,
+            &Filter::all(),
+        )
+        .expect("valid cast")
+        .expect("a hit");
+        let names = ray_hits(&mut app, ORIGIN, Dir3::X, 20.0, &Filter::all()).expect("valid ray");
+        let lowest = names
+            .iter()
+            .min_by_key(|hit| hit.sub_shape.to_raw())
+            .expect("two ray hits");
+        assert_eq!(
+            (hit.entity, hit.collider, hit.sub_shape),
+            (parent, lowest.collider, lowest.sub_shape),
+            "tall first {tall_first}: the lowest sub-shape wins the cast tie"
+        );
+        assert_close(hit.distance, 6.25, 1e-3, "the front face");
+        // Witness: two children of one body tie exactly at the front.
+        let native = native_sphere_cast_all(&app, 0.25, ORIGIN, Vec3::X * 20.0);
+        assert!(
+            native.len() == 2
+                && native.iter().all(|&(body, _, _)| body == id)
+                && native[0].2.to_bits() == native[1].2.to_bits()
+                && native[0].1 != native[1].1,
+            "GATE broken: native cast hits {native:?}"
+        );
+    }
+}
+
+#[test]
+fn law7_query_shape_cast_start_overlaps_go_deepest_first() {
+    // Two static boxes in front of a sphere at the origin, both overlapping it at the start: the
+    // shallow one (depth 0.1) and the deep one (depth 0.2). Either spawn order: the deep one wins,
+    // whatever the body order.
+    let radius = 0.25;
+    for deep_first in [false, true] {
+        let mut app = app();
+        let spawn = |app: &mut App, x: f32| {
+            app.world_mut()
+                .spawn((
+                    RigidBody::Static,
+                    cube(0.5),
+                    Transform::from_xyz(x, 0.0, 0.0),
+                ))
+                .id()
+        };
+        let (deep, shallow) = if deep_first {
+            let deep = spawn(&mut app, 0.55);
+            (deep, spawn(&mut app, 0.65))
+        } else {
+            let shallow = spawn(&mut app, 0.65);
+            (spawn(&mut app, 0.55), shallow)
+        };
+        let deep_id = until_body(&mut app, deep, LATENCY + 4);
+        let shallow_id = until_body(&mut app, shallow, LATENCY + 4);
+        let hit = cast_shape(
+            &mut app,
+            &Collider::sphere(radius).expect("valid sphere"),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Dir3::X,
+            5.0,
+            &Filter::all(),
+        )
+        .expect("valid cast")
+        .expect("a hit");
+        assert_eq!(
+            (hit.entity, hit.body),
+            (deep, deep_id),
+            "deep first {deep_first}: the deepest start overlap wins"
+        );
+        assert_eq!(hit.distance, 0.0, "a start overlap is at distance 0");
+        assert_close(hit.penetration_depth, 0.2, 1e-3, "the deep box's depth");
+        // Witness: both boxes are native start overlaps, and the body order alone would pick the
+        // shallow one in one of the two spawn orders.
+        let native = native_sphere_cast_all(&app, radius, Vec3::ZERO, Vec3::X * 5.0);
+        let mut bodies: Vec<_> = native.iter().map(|&(body, _, _)| body).collect();
+        bodies.sort_by_key(|id| id.to_raw());
+        let mut expected = vec![deep_id, shallow_id];
+        expected.sort_by_key(|id| id.to_raw());
+        assert!(
+            native.iter().all(|&(_, _, fraction)| fraction == 0.0) && bodies == expected,
+            "GATE broken: native cast hits {native:?}"
+        );
     }
 }
 

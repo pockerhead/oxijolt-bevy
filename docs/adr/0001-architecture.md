@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
-- **Targets:** Bevy 0.20.1, oxijolt main @ 0e6d94b (version 1.5.0+jolt-5.6.0, git dependency until 1.6.0),
+- **Targets:** Bevy 0.20.1, oxijolt main @ f17f220 (version 1.5.0+jolt-5.6.0, git dependency until 1.6.0),
   rustc 1.97.1
 
 How sources are cited. Bevy links point at tag `v0.20.1` on GitHub with line anchors. oxijolt and
@@ -10,7 +10,7 @@ oxijolt-sys links point at the docs.rs source view of version 1.5.0, with the li
 reference links at the end of this document list every file). Two links stay on 1.4.0, because text cited
 through them changed in 1.5.0: `body/access.rs` and one of the two `constraint/coupling.rs` links. The vendored
 Jolt 5.6.0 sources are cited through the oxijolt-sys 1.5.0 source view. The plugin builds against oxijolt
-main at `0e6d94b513f74065715c87d078a44e251c2443ca` (D14). Files that changed between v1.5.0 and the earlier
+main at `f17f2205979d2eac72da63fabeac2a48d625a628` (D14). Files that changed between v1.5.0 and the earlier
 pin `f57b66c` keep their 1.5.0 links where the cited lines did not move; four links whose cited lines moved
 (`world.rs`, `world/settings.rs`, `listener/mod.rs`, `job_system.rs`) point at `f57b66c` on GitHub instead,
 with the cited text unchanged; these four files are the same at `e054be4`. The files `e054be4` changes against
@@ -20,8 +20,13 @@ with the cited text unchanged; these four files are the same at `e054be4`. The f
 use may change shape, pockerhead/oxijolt#13) is marked where it is cited and in section 6. Against `e054be4`,
 `0e6d94b` adds `PhysicsWorld::check_body` to `body/access.rs` and extends the rustdoc of
 `BodyMut::check_shape` in `body/structure.rs` (pockerhead/oxijolt#19); the `oj-e-*` links stay on `e054be4`,
-whose cited text `0e6d94b` keeps. Vendored Jolt sources and oxijolt-sys are the same in all four. Nothing here
-relies on an oxijolt change that is not on the pinned commit.
+whose cited text `0e6d94b` keeps. Against `0e6d94b`, `f8c6053` adds `PhysicsWorld::cast_shape_all` to
+`query/cast.rs` and gives ray and shape casts one hit collector in `query/mod.rs` (pockerhead/oxijolt#20);
+`cast_shape` and `cast_ray` return what they returned before, and the cited text of `query/mod.rs` is kept (its
+link stays on `e054be4`). Against `f8c6053`, `f17f220` computes the `distance` of ray and shape-cast hits with
+the sweep length in `f64` (`hit_distance` in `query/mod.rs`, pockerhead/oxijolt#21). Vendored Jolt sources and
+oxijolt-sys are the same in all six. Nothing here relies on
+an oxijolt change that is not on the pinned commit.
 
 ## 1. Context
 
@@ -857,7 +862,8 @@ normal at `toi == 0`.
 
 **Note (M11).** What M11 settled for the queries contract, against oxijolt `0e6d94b` (`QueryFilter::body_filter`,
 #17; `PhysicsWorld::cast_ray_all`, #18):
-- `SpatialQuery` (a read-only `SystemParam`) wraps `cast_ray_all`, `cast_shape` and `collide_shape`. Every
+- `SpatialQuery` (a read-only `SystemParam`) wraps `cast_ray_all`, `cast_shape_all` (since the `f17f220` pin,
+  #20; before it `cast_shape`) and `collide_shape`. Every
   native call gets one `QueryFilter`: the caller's object layers, and a body predicate that keeps only bodies
   whose slot is live (not pending creation or removal) and whose owner the caller did not exclude. The
   predicate reads only the plugin's body table, never the world.
@@ -871,14 +877,26 @@ normal at `toi == 0`.
   `cast_ray_all` result (fraction, then body, then sub-shape), never oxijolt's closest-hit `cast_ray`, whose
   choice among exact ties follows Jolt's traversal. A long ray through many bodies therefore costs as much as
   all hits ([docs/bench/spatial-queries.md](../bench/spatial-queries.md)).
+- `cast_shape` is derived from all hits the same way (since the `f17f220` pin, pockerhead/oxijolt#20): it is
+  the first surviving element of `cast_shape_all`, sorted by Jolt's closest-hit key (the fraction, or at
+  fraction 0 minus the penetration depth, so start overlaps come deepest first), then body, then sub-shape,
+  then the query shape's leaf. Exact ties therefore go to the lowest body, then sub-shape, then query leaf, as
+  ray ties go to the lowest body, then sub-shape; oxijolt's closest-hit `cast_shape` is never called. No
+  public all-hits shape cast is added: no consumer needs one yet, `overlaps` answers what a shape touches at a
+  pose, and a per-collider representative of a sweep (fraction against start-overlap depth) is a contract of
+  its own; it can be added later without changing `cast_shape`.
 - Hits name the body's owner and the collider entity, decoded through the body's current compound revision
   (a pending revision is not visible). A child that was despawned while it is still in the geometry is
-  excluded: rays and overlaps skip it; a shape cast reports only the closest hit, so a closest hit on such a
-  child is the typed `SpatialQueryError::DespawnedChildHit(parent)`, and a tie at the closest fraction is not
-  canonical. Both hold until pockerhead/oxijolt#20 (an all-hits shape cast) is adopted. A child that left
+  excluded: every query skips it, and the first-hit queries reach the hit behind it. (Until the `f17f220` pin
+  a shape cast knew only the closest hit, so a closest hit on such a child was the typed
+  `SpatialQueryError::DespawnedChildHit(parent)`; that variant is removed, no case needs it.) A child that left
   its parent but still exists is named until the rebuild lands.
 - A ray hit at fraction 0 (origin inside a convex, or exactly on a triangle) has a zero normal and a zero
-  distance.
+  distance. Hit distances are oxijolt's, which take the sweep length in `f64` (pockerhead/oxijolt#21, since the
+  `f17f220` pin; before it the plugin computed the ray distance in `f64` itself), so a near hit of a ray of any
+  finite `max_distance` has a finite distance. Not worked around: from about 1.8e19 m, where the squared
+  length of the ray overflows `f32`, Jolt's ray test against spheres misses them (its capsule and cylinder
+  tests use the same squared length); boxes are still hit.
 - Queries read physics poses: in `Update` under `PhysicsInterpolation` they hit the native pose, not the
   eased `Transform`. A hull query shape is resolved on the calling thread (`ShapeRef::resolve`, cooked once
   if empty), never branched on its cooked state, which is thread timing.
@@ -1004,14 +1022,14 @@ not wrap.
   (create or adopt native objects under plugin ownership) and contact hooks (one plugin-owned listener slot,
   oxijolt `listener/mod.rs` line 641 [src][oj-listener]) are later milestones.
 - **oxijolt dependency (amended in M10).** `oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev =
-  "0e6d94b513f74065715c87d078a44e251c2443ca", default-features = false, features = ["glam033"] }`, a git
+  "f17f2205979d2eac72da63fabeac2a48d625a628", default-features = false, features = ["glam033"] }`, a git
   dependency on oxijolt main pinned to one commit (owner decision, 2026-11-02): oxijolt 1.6.0 is held back until
   the plugin and the game ship, and the plugin follows main meanwhile. The rev moves only by a deliberate bump
-  (the last one, from `e054be4`, brought pockerhead/oxijolt#19; the one before, from `f57b66c`, brought
-  pockerhead/oxijolt#12-#18; section 6). The commit carries version
-  1.5.0 and the same vendored Jolt and joltc sources as the 1.5.0 release; of the API added after 1.5.0 the
-  plugin uses #12, #15, #16 and #19 for detach from moving parents (D6), and #17 and #18 for spatial queries
-  (D11); #13 and #14 are not wrapped. Its build inputs (`native/`,
+  (the last one, from `0e6d94b`, brought pockerhead/oxijolt#20 and #21; the one before, from `e054be4`, brought
+  pockerhead/oxijolt#19; before that, from `f57b66c`, pockerhead/oxijolt#12-#18; section 6). The commit carries
+  version 1.5.0 and the same vendored Jolt and joltc sources as the 1.5.0 release; of the API added after 1.5.0
+  the plugin uses #12, #15, #16 and #19 for detach from moving parents (D6), and #17, #18, #20 and #21 for
+  spatial queries (D11); #13 and #14 are not wrapped. Its build inputs (`native/`,
   `build.rs`) differ from those of the 1.5.0 release archives, so `prebuilt` finds no matching archive and
   oxijolt-sys builds from source with one warning; the build needs CMake and a C++ toolchain, locally and on
   CI. With 1.6.0 the
@@ -1174,14 +1192,15 @@ feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
 ## 6. Upstream dependencies
 
 Status checked on 2026-11-02 against the oxijolt 1.5.0 source (docs.rs source view), oxijolt main at the
-earlier pin `f57b66c` and `gh issue view`, again on 2026-11-03 for #12-#18 against the commit `e054be4`, and for
-#19 against the pinned commit `0e6d94b` (D14). #4, #6, #7, #8 and #9 shipped in 1.5.0; their GitHub issues were
-still open on 2026-11-01. #5 and #10-#19 are open on GitHub on 2026-11-03; #20 was filed on 2026-11-03 and is open. Work for #5, #10 and #11 is on main at
-`f57b66c` (the cited files are the same at `e054be4`), work for #12-#18 is on main at `e054be4` and work for #19
-at `0e6d94b`; none of it is in a release. The decisions above state 1.5.0 capability; nothing here relies on work that is not on the pinned commit. Shipped means available in oxijolt, not yet
+earlier pin `f57b66c` and `gh issue view`, again on 2026-11-03 for #12-#18 against the commit `e054be4`, for
+#19 against the commit `0e6d94b`, and for #20 and #21 against the pinned commit `f17f220` (D14). #4, #6, #7, #8
+and #9 shipped in 1.5.0; their GitHub issues were still open on 2026-11-01. #5 and #10-#21 are open on GitHub on
+2026-11-03. Work for #5, #10 and #11 is on main at `f57b66c` (the cited files are the same at `e054be4`), work
+for #12-#18 is on main at `e054be4`, work for #19 at `0e6d94b`, work for #20 at `f8c6053` and work for #21 at `f17f220`; none of it is in a
+release. The decisions above state 1.5.0 capability; nothing here relies on work that is not on the pinned commit. Shipped means available in oxijolt, not yet
 wrapped by the plugin: each one is wrapped by the milestone of the decision it affects.
 
-| Issue | Title (as filed) | Affects | Status in 1.5.0 and on main (`f57b66c`, `e054be4`, `0e6d94b`), or until it ships |
+| Issue | Title (as filed) | Affects | Status in 1.5.0 and on main (`f57b66c`, `e054be4`, `0e6d94b`, `f8c6053`, `f17f220`), or until it ships |
 |---|---|---|---|
 | [pockerhead/oxijolt#4](https://github.com/pockerhead/oxijolt/issues/4) | Add a glam033 feature for Bevy 0.20 | D14 conversion | shipped: feature `glam033` (`Cargo.toml` line 60 [src][oj-cargo], `glam_interop/conversions.rs` lines 24-67 [src][oj-glam]); `convert` uses it |
 | [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | open; no wasm target in 1.5.0 (oxijolt-sys `build/targets.rs` lines 78-82 [src][sys-targets]); wasm32 builds are merged on main at `f57b66c`, not released; D16 unchanged |
@@ -1199,7 +1218,8 @@ wrapped by the plugin: each one is wrapped by the milestone of the decision it a
 | [pockerhead/oxijolt#17](https://github.com/pockerhead/oxijolt/issues/17) | QueryFilter: exclude a set of bodies (body predicate) | D11 queries | open; on main at `e054be4`, not released: `QueryFilter::body_filter`, a `Fn(BodyId) -> bool + Sync` closure that must not query the same world (`filter.rs` line 133 [src][oj-e-filter]); wrapped (M11): every `SpatialQuery` call filters live, not excluded bodies with it |
 | [pockerhead/oxijolt#18](https://github.com/pockerhead/oxijolt/issues/18) | All-hits ray cast (cast_ray_all) | D11 queries | open; on main at `e054be4`, not released: `PhysicsWorld::cast_ray_all`, sorted by fraction, body id and sub-shape id (`query/mod.rs` line 189 [src][oj-e-query]); `cast_ray` keeps its closest-hit collector; wrapped (M11): `SpatialQuery::cast_ray` and `ray_hits` are derived from it |
 | [pockerhead/oxijolt#19](https://github.com/pockerhead/oxijolt/issues/19) | Non-mutating PhysicsWorld::check_body, and document what keeps a check_shape verdict valid | D6 detach from a moving parent | open; on main at `0e6d94b`, not released: `PhysicsWorld::check_body` runs the checks of `create_body` without creating anything and never returns `TooManyBodies` (`body/access.rs` line 97 [src][oj-n-access]); the rustdoc of `BodyMut::check_shape` lists what its verdict depends on (motion type, sensor, pending forces, holders, presence), not other bodies. Used by D6 (*Moving parents*): every output's settings are checked first; the breach rule rests on these two documented rules |
-| [pockerhead/oxijolt#20](https://github.com/pockerhead/oxijolt/issues/20) | All-hits shape cast (cast_shape_all), sorted like cast_ray_all | D11 queries (shape casts) | open; not on the pinned commit. Until it ships and is adopted, `SpatialQuery::cast_shape` reports only the closest hit: a closest hit on a despawned compound child is `SpatialQueryError::DespawnedChildHit`, and a tie at the closest fraction is not canonical (D11, Note (M11)) |
+| [pockerhead/oxijolt#20](https://github.com/pockerhead/oxijolt/issues/20) | All-hits shape cast (cast_shape_all), sorted like cast_ray_all | D11 queries (shape casts) | open; on main at `f8c6053`, not released: `PhysicsWorld::cast_shape_all`, sorted by Jolt's closest-hit key (fraction, deepest first at fraction 0), body id, sub-shape id and the query shape's leaf (`query/cast.rs` line 217 [src][oj-f-cast]); `cast_shape` keeps its closest-hit collector; wrapped: `SpatialQuery::cast_shape` is derived from it, so a despawned compound child is skipped and exact ties go to the lowest body (D11, Note (M11)); no public all-hits shape cast |
+| [pockerhead/oxijolt#21](https://github.com/pockerhead/oxijolt/issues/21) | RayCastHit::distance overflows to inf for very long sweeps (f32 length) | D11 queries (hit distance) | open; on main at `f17f220`, not released: the `distance` of `RayCastHit` and `ShapeCastHit` takes the sweep length in `f64` (`query/mod.rs` line 103 [src][oj-g-query]); wrapped: `RayHit::distance` and `ShapeHit::distance` are oxijolt's, the plugin's own `f64` distance is removed (D11, Note (M11)) |
 
 ## 7. Milestones
 
@@ -1248,8 +1268,9 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
   (#12, #15, #16, #19) and `UsedByConstraint` refusals; D2's `Prepare` order amended.)
 - **M11 Spatial queries** (M7, M10): the queries contract in D11. AC: results independent of worker count;
   heightfield dedupe. (Done: `SpatialQuery` with ray, all-rays, shape cast and overlap, layer and entity
-  filters, D11 Note (M11); law 7 query rows, a law 4 query digest, heightfield dedupe at engine level; the
-  shape-cast limitation until pockerhead/oxijolt#20.)
+  filters, D11 Note (M11); law 7 query rows, a law 4 query digest, heightfield dedupe at engine level;
+  `cast_shape` derived from all hits and hit distances from oxijolt since the `f17f220` pin,
+  pockerhead/oxijolt#20 and #21.)
 - **M12 Interpolation** (M3): D7. AC: law 9. (Done: D7 amended for kinematic targets, the accepted-pose
   reset on every tick, pending input, the frozen fraction, restore after removal and the monotonic lerp; law 4
   rows with interpolation on.)
@@ -1267,7 +1288,9 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
 oxijolt 1.5.0+jolt-5.6.0 and oxijolt-sys 1.5.0+jolt-5.6.0 (docs.rs source view), except the two links
 marked 1.4.0, the `world.rs`, `world/settings.rs`, `listener/mod.rs` and `job_system.rs` links, which point
 at oxijolt main `f57b66c` on GitHub, the `oj-e-*` links of the section 6 rows #12-#18, which point at
-`e054be4` on GitHub, and the `oj-n-*` link of row #19, which points at the pinned commit `0e6d94b`:
+`e054be4` on GitHub, the `oj-n-*` link of row #19, which points at the earlier pin `0e6d94b`, and the
+`oj-f-*` link of row #20, which points at `f8c6053`, and the `oj-g-*` link of row #21, which points at the
+pinned commit `f17f220`:
 
 [oj-world]: https://github.com/pockerhead/oxijolt/blob/f57b66ca1ddd9e5795f8a9fc8693323d194fcbed/crates/oxijolt/src/world.rs
 [oj-cworld]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/world.rs
@@ -1307,6 +1330,8 @@ at oxijolt main `f57b66c` on GitHub, the `oj-e-*` links of the section 6 rows #1
 [oj-e-filter]: https://github.com/pockerhead/oxijolt/blob/e054be43077ef52922e51bddd7f47808baefa6ed/crates/oxijolt/src/filter.rs
 [oj-e-query]: https://github.com/pockerhead/oxijolt/blob/e054be43077ef52922e51bddd7f47808baefa6ed/crates/oxijolt/src/query/mod.rs
 [oj-n-access]: https://github.com/pockerhead/oxijolt/blob/0e6d94b513f74065715c87d078a44e251c2443ca/crates/oxijolt/src/body/access.rs
+[oj-f-cast]: https://github.com/pockerhead/oxijolt/blob/f8c605383c9b588b9dbba70f76c2441e93897814/crates/oxijolt/src/query/cast.rs
+[oj-g-query]: https://github.com/pockerhead/oxijolt/blob/f17f2205979d2eac72da63fabeac2a48d625a628/crates/oxijolt/src/query/mod.rs
 [sys-ps]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/vendor/JoltPhysics/Jolt/Physics/PhysicsSystem.cpp
 [sys-ccm]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/vendor/JoltPhysics/Jolt/Physics/Constraints/ContactConstraintManager.cpp
 [bm-cargo]: https://docs.rs/crate/bevy_math/0.20.1/source/Cargo.toml
@@ -1327,6 +1352,8 @@ at oxijolt main `f57b66c` on GitHub, the `oj-e-*` links of the section 6 rows #1
   [`shape.rs`][oj-e-shape], [`shape/mass.rs`][oj-e-mass], [`constraint/world.rs`][oj-e-cworld],
   [`filter.rs`][oj-e-filter], [`query/mod.rs`][oj-e-query]
 - At `0e6d94b`: [`body/access.rs`][oj-n-access]
+- At `f8c6053`: [`query/cast.rs`][oj-f-cast]
+- At `f17f220`: [`query/mod.rs`][oj-g-query]
 - oxijolt-sys: [vendored Jolt `BodyManager.cpp`][sys-bm], [`PhysicsSystem.cpp`][sys-ps],
   [`ContactConstraintManager.cpp`][sys-ccm], [`build/targets.rs`][sys-targets]
 - Other crates: [`bevy_math` 0.20.1 `Cargo.toml`][bm-cargo],

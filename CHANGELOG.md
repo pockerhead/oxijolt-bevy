@@ -56,6 +56,9 @@ All notable changes to this crate are documented here. The format follows
   `on_add` hook of `RigidBody` changed (it still assigns the spawn order); user hooks on these two types
   conflict with the plugin's as before. The `Debug` output of a hull `Collider` shows its point count and
   id, not its points.
+- `SpatialQueryError::DespawnedChildHit` is removed: `SpatialQuery::cast_shape` now skips a despawned compound
+  child whose rebuild has not landed and returns the hit behind it, as the other queries do (see Changed).
+  `SpatialQueryError` is `#[non_exhaustive]`.
 
 ### Added
 
@@ -200,8 +203,7 @@ All notable changes to this crate are documented here. The format follows
   `Collider` overlaps); hit types `RayHit`, `ShapeHit` and `OverlapHit` name the body's entity and the
   collider entity (the compound child, or the body's entity for a leaf), with world-space points and normals
   in meters. `SpatialQueryFilter` selects object layers (`with_layers`) and skips the bodies of given entities
-  (`excluding`). Errors are `SpatialQueryError` (`InvalidMaxDistance`, `Collider`, `DespawnedChildHit`,
-  `Native`).
+  (`excluding`). Errors are `SpatialQueryError` (`InvalidMaxDistance`, `Collider`, `Native`).
 - Queries see the committed native state of live bodies only: a despawned body or one that lost its
   `RigidBody` is hidden at once, a body waiting for creation is not there yet, compound children are decoded
   through the committed geometry, and under `PhysicsInterpolation` queries hit the physics pose, not the eased
@@ -209,17 +211,24 @@ All notable changes to this crate are documented here. The format follows
   overlaps), sorted by body id, then sub-shape id, not by distance. `cast_ray` is the nearest of all hits
   (ties to the lowest body, then sub-shape). A ray starting inside a convex shape hits at distance 0 with a
   zero normal.
-- Limitation until pockerhead/oxijolt#20: `cast_shape` knows only the closest hit, so a closest hit on a
-  despawned compound child whose rebuild has not landed is `SpatialQueryError::DespawnedChildHit(parent)`,
-  and which of several obstacles hit at exactly the same distance is returned is not canonical.
-- Law 4's corpus gains the scene `queries` and a per-tick query digest (report protocol 7; reports of
-  protocol 6 are rejected).
+- Law 4's corpus gains the scene `queries` and a per-tick query digest (report protocol 8; reports of
+  other protocols are rejected). The scene probes an exact shape-cast tie on two coincident boxes.
 - Example `spatial_queries` (a ground probe filtered by layer and excluding its own body, and a laser that
   names the compound child it hits) and benchmark `spatial_queries` (`benches/spatial_queries.rs`, results in
   `docs/bench/spatial-queries.md`): per-query cost on a scene of 2000 bodies and 20 compounds of 75 children.
 
 ### Changed
 
+- `SpatialQuery::cast_shape` is derived from every hit of the cast (oxijolt's `cast_shape_all`,
+  pockerhead/oxijolt#20), as `cast_ray` is from every hit of the ray: it returns the nearest hit on a live
+  collider (by distance, and among start overlaps the deepest), so a despawned compound child no longer hides
+  the hit behind it. Exact ties go to the lowest body, then the lowest sub-shape, then the lowest leaf of a
+  compound query shape, whatever the job system; before, the choice followed Jolt's traversal. A long cast
+  through many bodies costs as much as all of its hits (`docs/bench/spatial-queries.md`).
+- `RayHit::distance` is oxijolt's hit distance (pockerhead/oxijolt#21) instead of the plugin's own `f64`
+  computation; values are the same, still finite for a near hit at any accepted `max_distance`. Known and not
+  worked around: from about 1.8e19 m, where the squared length of the ray overflows `f32`, Jolt's ray test
+  misses spheres (and can miss capsules and cylinders); boxes are still hit.
 - `Prepare` finds compound edits from hooks and observers instead of scanning every compound child each tick:
   for 535k unchanged children under roots with `FixedChildPoses` it takes 0.10 ms (was 1.2 ms); without the
   marker 0.50 ms. Edits made while `Time<Virtual>` is paused, across updates without a fixed tick or under
@@ -247,9 +256,16 @@ All notable changes to this crate are documented here. The format follows
 - Body properties are live. The architecture decision had planned an `UnsupportedLiveChange` message for live
   changes until oxijolt shipped the setters; oxijolt 1.5 ships them, so that message does not exist.
 - The oxijolt dependency is a git dependency on oxijolt main pinned to commit
-  `0e6d94b513f74065715c87d078a44e251c2443ca` (version 1.5.0, same vendored Jolt and joltc as the 1.5.0
+  `f17f2205979d2eac72da63fabeac2a48d625a628` (version 1.5.0, same vendored Jolt and joltc as the 1.5.0
   release) instead of crates.io 1.5.0, until oxijolt 1.6.0. The crate cannot be published while the dependency
-  is git-only. The pin moved from `e054be4` to `0e6d94b`, which adds pockerhead/oxijolt#19: the re-exported
+  is git-only. The pin moved from `0e6d94b` to `f17f220`, which adds pockerhead/oxijolt#20 and #21: the re-exported
+  `oxijolt::PhysicsWorld` gains `cast_shape_all` (every hit of a shape cast, sorted by Jolt's closest-hit
+  measure, then body id, then sub-shape id, then the query shape's leaf), and the rustdoc of `cast_shape`
+  states that its choice among tied hits follows Jolt's traversal; `cast_shape` and `cast_ray` return the
+  hits they returned before, and the `distance` of `RayCastHit` and `ShapeCastHit` is computed with the sweep
+  length in `f64` (#21: a near hit of a ray longer than about 1.8e19 m reported `inf`); no public type or native
+  source changes. Before that the pin moved from
+  `e054be4` to `0e6d94b`, which adds pockerhead/oxijolt#19: the re-exported
   `oxijolt::PhysicsWorld` gains `check_body` (the checks of `create_body` without creating anything; it never
   reports a full world) and the rustdoc of `BodyMut::check_shape` states what its verdict depends on; no type
   or native source changes. Before that the pin moved from `f57b66c` to `e054be4`, which adds pockerhead/oxijolt#12-#18 (centre-of-mass
@@ -257,7 +273,8 @@ All notable changes to this crate are documented here. The format follows
   `Shape::mass_properties`, `BodyMut::check_shape`, `QueryFilter::body_filter`, `PhysicsWorld::cast_ray_all`).
   Detach from moving parents uses #12 (centre of mass), #15 (shape masses for the `Mass` shares), #16
   (`check_shape` on the remainder) and #19 (`check_body` on each output); `SpatialQuery` uses #17
-  (`body_filter` on every query) and #18 (`cast_ray_all` for both ray methods); the others (#13, #14) are not
+  (`body_filter` on every query), #18 (`cast_ray_all` for both ray methods), #20 (`cast_shape_all` for
+  `cast_shape`) and #21 (hit distances); the others (#13, #14) are not
   wrapped. The
   plugin still refuses a compound rebuild or detach of a parent that a constraint uses (`UsedByConstraint`,
   its own check before `set_shape`), and it never changes the mass of a static body. The read-only APIs are reachable through `JoltWorld`'s `&PhysicsWorld`. The

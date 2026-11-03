@@ -8,7 +8,7 @@
 
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
-use oxijolt::{BodyId, ObjectLayer, QueryFilter, RVec3, RayCast, Real};
+use oxijolt::{BodyId, ObjectLayer, QueryFilter, RVec3, RayCast, Real, Shape, ShapeCast};
 use oxijolt_bevy::{
     Collider, JoltWorld, OverlapHit, RayHit, ShapeHit, SpatialQuery, SpatialQueryError,
     SpatialQueryFilter,
@@ -143,6 +143,39 @@ pub fn native_ray_all(app: &App, origin: Vec3, direction: Vec3) -> Vec<(BodyId, 
         .expect("GATE broken: the witness ray is valid")
         .into_iter()
         .map(|hit| (hit.body, hit.sub_shape_id.to_raw()))
+        .collect()
+}
+
+/// Every native hit of a sphere of `radius` cast from `origin` by `direction` with no filter at
+/// all, `(body, sub-shape raw, fraction)` in oxijolt's order: the witness of what the geometry
+/// holds behind and beside the plugin's shape-cast hit.
+#[allow(
+    clippy::useless_conversion,
+    reason = "Real is f32 or f64 depending on the precision feature"
+)]
+pub fn native_sphere_cast_all(
+    app: &App,
+    radius: f32,
+    origin: Vec3,
+    direction: Vec3,
+) -> Vec<(BodyId, u32, f32)> {
+    let sphere = Shape::new_sphere(radius).expect("GATE broken: the witness sphere is valid");
+    let cast = ShapeCast::new(
+        &sphere,
+        RVec3::new(
+            Real::from(origin.x),
+            Real::from(origin.y),
+            Real::from(origin.z),
+        ),
+        oxijolt::Quat::IDENTITY,
+        oxijolt::Vec3::new(direction.x, direction.y, direction.z),
+    );
+    app.world()
+        .resource::<JoltWorld>()
+        .cast_shape_all(&cast, &QueryFilter::new())
+        .expect("GATE broken: the witness cast is valid")
+        .into_iter()
+        .map(|hit| (hit.body, hit.sub_shape_id.to_raw(), hit.fraction))
         .collect()
 }
 

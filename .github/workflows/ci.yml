@@ -170,6 +170,7 @@ jobs:
             law7_query_hits_name_static_kinematic_and_dynamic_bodies \
             law7_query_ray_hits_are_in_body_order_and_cast_ray_is_the_nearest \
             law7_query_equal_distance_ties_go_to_the_lowest_body \
+            law7_query_shape_cast_ties_go_to_the_lowest_body_for_every_job_system \
             law7_query_invalid_max_distance_is_rejected_everywhere \
             law7_query_native_errors_are_typed \
             law7_query_interpolated_body_is_hit_at_its_physics_pose \
@@ -183,6 +184,8 @@ jobs:
             law7_query_detached_child_names_its_new_body \
             law7_query_pending_revision_shows_the_old_geometry \
             law7_query_children_tie_goes_to_the_lowest_sub_shape \
+            law7_query_shape_cast_children_tie_goes_to_the_lowest_sub_shape \
+            law7_query_shape_cast_start_overlaps_go_deepest_first \
             law7_query_overlap_is_the_deepest_contact_per_collider \
             law7_query_rays_inside_convex_leaves_have_zero_normal \
             law7_query_hits_lie_on_scaled_mirrored_and_hull_surfaces \

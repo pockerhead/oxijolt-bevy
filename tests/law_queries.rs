@@ -3,9 +3,10 @@
 //! after `SyncToPhysics` its teleports, after `SyncFromPhysics` the new poses, in `Update` the
 //! physics pose of an interpolated body), hides dead and pending bodies at once, applies layer and
 //! exclusion filters on every entry point, names static, kinematic and dynamic bodies, orders
-//! multi-hit results by body and breaks exact ray ties by body, types every input error, and keeps
-//! a near ray hit's distance finite for every accepted `max_distance`. Sensors are hit and skipped
-//! by layer; excluding an entity of another generation excludes nothing.
+//! multi-hit results by body and breaks exact ray and shape-cast ties by body (for every job
+//! system), types every input error, and keeps a near ray hit's distance finite for every accepted
+//! `max_distance`. Sensors are hit and skipped by layer; excluding an entity of another generation
+//! excludes nothing.
 //!
 //! Witnesses that read the code under test or the native world run after each verdict.
 
@@ -18,12 +19,14 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use oxijolt::{BodyId, ObjectLayer, QueryError, WorldSettings};
 use oxijolt_bevy::{
-    Collider, CollisionLayer, JoltSettings, JoltWorld, LinearVelocity, PhysicsInterpolation,
-    PhysicsSystems, RigidBody, Sensor, SpatialQuery, SpatialQueryError, SpatialQueryFilter,
+    Collider, CollisionLayer, JobSystemChoice, JoltSettings, JoltWorld, LinearVelocity,
+    PhysicsInterpolation, PhysicsSystems, RigidBody, Sensor, SpatialQuery, SpatialQueryError,
+    SpatialQueryFilter,
 };
 
 use queries_support::{
-    Filter, assert_close, cast_ray, cast_shape, native_position, native_ray_all, overlaps, ray_hits,
+    Filter, assert_close, cast_ray, cast_shape, native_position, native_ray_all,
+    native_sphere_cast_all, overlaps, ray_hits,
 };
 
 /// The origin of every probe ray: from x = -5 along +X over 20 m.
@@ -586,6 +589,65 @@ fn law7_query_equal_distance_ties_go_to_the_lowest_body() {
         );
         // Witness: the tie is exact.
         assert_eq!(hits[0].distance.to_bits(), hits[1].distance.to_bits());
+    }
+}
+
+#[test]
+fn law7_query_shape_cast_ties_go_to_the_lowest_body_for_every_job_system() {
+    let jobs = [
+        JobSystemChoice::JoltPool { workers: 1 },
+        JobSystemChoice::JoltPool { workers: 4 },
+        JobSystemChoice::SingleThreaded,
+        JobSystemChoice::BevyCompute,
+    ];
+    for jobs in jobs {
+        let mut app = support::app(zero_gravity().with_jobs(jobs));
+        // A temporary body takes index 0; `late`, created after it is gone, reuses that index with
+        // a higher sequence, so index order and raw order disagree.
+        let temporary = spawn_box(&mut app, RigidBody::Static, Vec3::new(0.0, 50.0, 0.0));
+        tick(&mut app);
+        let at = Vec3::new(2.0, 0.0, 0.0);
+        let first = spawn_box(&mut app, RigidBody::Static, at);
+        let second = spawn_box(&mut app, RigidBody::Static, at);
+        tick(&mut app);
+        app.world_mut().entity_mut(temporary).despawn();
+        tick(&mut app);
+        let late = spawn_box(&mut app, RigidBody::Static, at);
+        tick(&mut app);
+        let ids = [first, second, late].map(|entity| body(&mut app, entity));
+        assert!(
+            ids[0].to_raw() < ids[1].to_raw()
+                && ids[1].to_raw() < ids[2].to_raw()
+                && ids[2].index() < ids[0].index(),
+            "GATE broken: {jobs:?}: body ids {ids:?}"
+        );
+        let sphere = Collider::sphere(0.25).expect("valid sphere");
+        let hit = cast_shape(
+            &mut app,
+            &sphere,
+            ORIGIN,
+            Quat::IDENTITY,
+            Dir3::X,
+            20.0,
+            &Filter::all(),
+        )
+        .expect("valid cast")
+        .expect("a hit");
+        assert_eq!(
+            (hit.entity, hit.body),
+            (first, ids[0]),
+            "{jobs:?}: the lowest body wins the tie"
+        );
+        assert_close(hit.distance, 6.25, 1e-3, "the front face");
+        // Witness: the three coincident boxes tie exactly at the front.
+        let native = native_sphere_cast_all(&app, 0.25, ORIGIN, Vec3::X * 20.0);
+        let mut tied: Vec<BodyId> = native
+            .iter()
+            .filter(|&&(_, _, fraction)| fraction.to_bits() == native[0].2.to_bits())
+            .map(|&(body, _, _)| body)
+            .collect();
+        tied.sort_by_key(|id| id.to_raw());
+        assert_eq!(tied, ids, "GATE broken: {jobs:?}: native hits {native:?}");
     }
 }
 

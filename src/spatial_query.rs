@@ -41,10 +41,9 @@ use crate::resource::JoltWorld;
 /// Every hit names the entity that owns the body and the collider entity it hit: the compound
 /// child for a compound body, the body's own entity for a leaf body. Colliders are decoded against
 /// the body's current geometry. A child that was despawned but is still part of the geometry
-/// (until the rebuild lands) is skipped by [`ray_hits`](Self::ray_hits),
-/// [`overlaps`](Self::overlaps) and [`cast_ray`](Self::cast_ray), and makes
-/// [`cast_shape`](Self::cast_shape) fail with [`SpatialQueryError::DespawnedChildHit`]. A child that
-/// left its parent but still exists is named until the rebuild lands.
+/// (until the rebuild lands) is skipped by every query: [`cast_ray`](Self::cast_ray) and
+/// [`cast_shape`](Self::cast_shape) reach the hit behind it. A child that left its parent but still
+/// exists is named until the rebuild lands.
 ///
 /// Bodies with [`Sensor`](crate::Sensor) are hit like solid ones; a laser or a ground probe that
 /// must pass through sensors puts them on a layer of their own and filters it out with
@@ -60,8 +59,7 @@ use crate::resource::JoltWorld;
 /// # Errors
 ///
 /// Every method returns [`SpatialQueryError`]: an invalid `max_distance`, a hull query shape that
-/// cannot be cooked, a hit on a despawned child (shape casts), or oxijolt's own rejection of the
-/// inputs (a position that is not finite or beyond `oxijolt::limits::MAX_POSITION`, a rotation that
+/// cannot be cooked, or oxijolt's own rejection of the inputs (a position that is not finite or beyond `oxijolt::limits::MAX_POSITION`, a rotation that
 /// is not a unit quaternion, an object layer the world does not have).
 ///
 /// ```
@@ -236,11 +234,6 @@ pub enum SpatialQueryError {
     /// The query shape is a convex hull that cannot be cooked; the same error
     /// [`Collider::cook`] gives.
     Collider(ColliderError),
-    /// The closest hit of a shape cast is a compound child that was despawned while it is still
-    /// part of its parent's geometry; the payload is the parent entity. Shape casts report only the
-    /// closest hit, so the hit behind it is not known (until pockerhead/oxijolt#20). Retry after
-    /// the rebuild lands, or exclude the parent.
-    DespawnedChildHit(Entity),
     /// oxijolt refused the query: an origin or position that is not finite or out of range, a
     /// rotation that is not a unit quaternion, a direction span out of range, or an unknown object
     /// layer.
@@ -254,10 +247,6 @@ impl fmt::Display for SpatialQueryError {
                 write!(f, "max distance {value} must be finite and above zero")
             }
             Self::Collider(error) => write!(f, "the query shape cannot be cooked: {error}"),
-            Self::DespawnedChildHit(parent) => write!(
-                f,
-                "the closest hit is a despawned child of {parent} whose rebuild has not landed"
-            ),
             Self::Native(error) => write!(f, "oxijolt refused the query: {error}"),
         }
     }
@@ -268,7 +257,7 @@ impl Error for SpatialQueryError {
         match self {
             Self::Collider(error) => Some(error),
             Self::Native(error) => Some(error),
-            Self::InvalidMaxDistance(_) | Self::DespawnedChildHit(_) => None,
+            Self::InvalidMaxDistance(_) => None,
         }
     }
 }
@@ -283,8 +272,8 @@ impl From<QueryError> for SpatialQueryError {
 enum Named {
     /// A live owner and an existing collider.
     Live { entity: Entity, collider: Entity },
-    /// A compound child that was despawned; the payload is the owner.
-    DespawnedChild(Entity),
+    /// A compound child that was despawned.
+    DespawnedChild,
 }
 
 impl SpatialQuery<'_> {
@@ -295,6 +284,11 @@ impl SpatialQuery<'_> {
     /// the ray, so it is always an element of [`ray_hits`](Self::ray_hits) (not necessarily the
     /// first one, which is in body order). A ray that starts inside a convex shape hits it at
     /// distance `0.0` with a zero normal. Triangle back faces are hit.
+    ///
+    /// Every finite `max_distance` above zero is accepted, and the distance of a hit stays finite.
+    /// From about `1.8e19` m, where the squared length of the ray overflows `f32`, Jolt's own ray
+    /// test against spheres misses them; its capsule and cylinder tests use the same squared
+    /// length and can miss too. Boxes are still hit.
     ///
     /// # Errors
     ///
@@ -313,7 +307,7 @@ impl SpatialQuery<'_> {
             .into_iter()
             .find_map(|(hit, attribution)| match self.name(&attribution)? {
                 Named::Live { entity, collider } => Some(ray_hit(&ray, &hit, entity, collider)),
-                Named::DespawnedChild(_) => None,
+                Named::DespawnedChild => None,
             }))
     }
 
@@ -323,6 +317,7 @@ impl SpatialQuery<'_> {
     ///
     /// A convex shape is hit once where the ray enters it (at `0.0` with a zero normal when the
     /// ray starts inside it); a triangle shape crossed several times keeps its nearest crossing.
+    /// A very long ray can miss spheres, as for [`cast_ray`](Self::cast_ray).
     ///
     /// # Errors
     ///
@@ -340,7 +335,7 @@ impl SpatialQuery<'_> {
             .into_iter()
             .filter_map(|(hit, attribution)| match self.name(&attribution)? {
                 Named::Live { entity, collider } => Some(ray_hit(&ray, &hit, entity, collider)),
-                Named::DespawnedChild(_) => None,
+                Named::DespawnedChild => None,
             })
             .collect())
     }
@@ -349,19 +344,21 @@ impl SpatialQuery<'_> {
     /// moving along `direction` over at most `max_distance` meters (finite, above zero), or
     /// `None`.
     ///
-    /// Only the closest hit is known: when several obstacles are hit at the same distance, the
-    /// one returned follows Jolt's traversal and is not canonical. Of obstacles the shape overlaps
-    /// at the start the deepest is returned (distance `0.0`); a shape that starts inside a convex
-    /// obstacle and moves out of it does not hit it, and triangle back faces are ignored. A convex
-    /// hull query shape that is not cooked yet is cooked on the calling thread the first time;
-    /// call [`Collider::cook`] on a loading thread to keep that out of the frame.
+    /// The hit is taken from every hit of the cast: the nearest one, by distance and, among
+    /// obstacles the shape overlaps at the start (distance `0.0`), the deepest first. Exact ties go
+    /// to the lowest body, then the lowest sub-shape ([`BodyId::to_raw`], [`SubShapeId::to_raw`]),
+    /// then the lowest leaf of a compound query shape, so the hit depends neither on worker count
+    /// nor on Jolt's traversal; a long cast through many bodies costs as much as all of its hits.
+    /// A shape that starts inside a convex obstacle and moves out of it does not hit it, and
+    /// triangle back faces are ignored. A convex hull query shape that is not cooked yet is cooked
+    /// on the calling thread the first time; call [`Collider::cook`] on a loading thread to keep
+    /// that out of the frame.
     ///
     /// # Errors
     ///
     /// [`SpatialQueryError::InvalidMaxDistance`], [`SpatialQueryError::Collider`] for a hull that
-    /// cannot be cooked, [`SpatialQueryError::DespawnedChildHit`] when the closest hit is a
-    /// despawned compound child (until pockerhead/oxijolt#20), or [`SpatialQueryError::Native`]
-    /// for a position, rotation or span out of range and for an unknown layer.
+    /// cannot be cooked, or [`SpatialQueryError::Native`] for a position, rotation or span out of
+    /// range and for an unknown layer.
     pub fn cast_shape(
         &self,
         shape: &Collider,
@@ -382,27 +379,22 @@ impl SpatialQuery<'_> {
             quat_to_jolt(rotation),
             vec3_to_jolt(direction * max_distance),
         );
-        let Some((hit, attribution)) =
-            with_scope(filter, |scope| self.engine().shape_cast(&cast, scope))?
-        else {
-            return Ok(None);
-        };
-        match self.name(&attribution) {
-            Some(Named::Live { entity, collider }) => Ok(Some(ShapeHit {
-                entity,
-                collider,
-                body: hit.body,
-                sub_shape: hit.sub_shape_id,
-                distance: hit.distance,
-                point: translation_from_jolt(hit.point),
-                normal: vec3_from_jolt(hit.normal),
-                penetration_depth: hit.penetration_depth,
-            })),
-            Some(Named::DespawnedChild(parent)) => {
-                Err(SpatialQueryError::DespawnedChildHit(parent))
-            }
-            None => Ok(None),
-        }
+        let hits = with_scope(filter, |scope| self.engine().shape_cast_all(&cast, scope))?;
+        Ok(hits
+            .into_iter()
+            .find_map(|(hit, attribution)| match self.name(&attribution)? {
+                Named::Live { entity, collider } => Some(ShapeHit {
+                    entity,
+                    collider,
+                    body: hit.body,
+                    sub_shape: hit.sub_shape_id,
+                    distance: hit.distance,
+                    point: translation_from_jolt(hit.point),
+                    normal: vec3_from_jolt(hit.normal),
+                    penetration_depth: hit.penetration_depth,
+                }),
+                Named::DespawnedChild => None,
+            }))
     }
 
     /// Every collider that `shape`, with its origin at `position` and `rotation`, overlaps, one
@@ -446,7 +438,7 @@ impl SpatialQuery<'_> {
                     normal: vec3_from_jolt(hit.normal),
                     penetration_depth: hit.penetration_depth,
                 }),
-                Named::DespawnedChild(_) => None,
+                Named::DespawnedChild => None,
             })
             .collect())
     }
@@ -468,7 +460,7 @@ impl SpatialQuery<'_> {
             Some(collider) if self.entities.contains_spawned(collider) => {
                 Some(Named::Live { entity, collider })
             }
-            _ => Some(Named::DespawnedChild(entity)),
+            _ => Some(Named::DespawnedChild),
         }
     }
 }
@@ -502,23 +494,13 @@ fn ray(origin: Vec3, direction: Dir3, max_distance: f32) -> Result<RayCast, Spat
     ))
 }
 
-/// `fraction` of the length of `span`, meters. The length is taken in `f64`, where the square of
-/// any finite `f32` component fits: oxijolt's own `f32` length overflows to infinity for spans
-/// from about `1.8e19` m, and a ray accepts every finite `max_distance` (a shape cast's span is
-/// bounded by oxijolt, so its distance stays finite).
-fn span_distance(span: oxijolt::Vec3, fraction: f32) -> f32 {
-    let [x, y, z] = [span.x, span.y, span.z].map(f64::from);
-    let length = (x * x + y * y + z * z).sqrt();
-    ((f64::from(fraction) * length) as f32).min(f32::MAX)
-}
-
 fn ray_hit(ray: &RayCast, hit: &oxijolt::RayCastHit, entity: Entity, collider: Entity) -> RayHit {
     RayHit {
         entity,
         collider,
         body: hit.body,
         sub_shape: hit.sub_shape_id,
-        distance: span_distance(ray.direction(), hit.fraction),
+        distance: hit.distance,
         point: translation_from_jolt(ray.point_at(hit.fraction)),
         normal: vec3_from_jolt(hit.normal),
     }

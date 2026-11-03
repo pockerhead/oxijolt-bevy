@@ -16,7 +16,7 @@ cross-platform-deterministic = ["oxijolt/cross-platform-deterministic"]
 debug-renderer = ["oxijolt/debug-renderer"]
 
 [dependencies]
-oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev = "0e6d94b513f74065715c87d078a44e251c2443ca", default-features = false, features = ["glam033"] }
+oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev = "f17f2205979d2eac72da63fabeac2a48d625a628", default-features = false, features = ["glam033"] }
 bevy = { version = "0.20.1", default-features = false, features = ["std", "bevy_log"] }
 
 [dev-dependencies]

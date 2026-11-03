@@ -30,7 +30,7 @@ pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
 pub const OUT_ENV: &str = "OXIJOLT_BEVY_LAW4_OUT";
 
 /// The report format version.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 
 /// The ignored test that runs one request in a child process.
 pub const CHILD_TEST: &str = "law4_child";

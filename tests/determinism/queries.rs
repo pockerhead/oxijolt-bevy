@@ -25,9 +25,8 @@ pub const OVERLAP_NUMBERS: usize = 10;
 pub const HITS: u8 = 0;
 pub const INVALID_MAX_DISTANCE: u8 = 1;
 pub const COLLIDER: u8 = 2;
-pub const DESPAWNED_CHILD_HIT: u8 = 3;
-pub const NATIVE: u8 = 4;
-pub const OTHER_ERROR: u8 = 5;
+pub const NATIVE: u8 = 3;
+pub const OTHER_ERROR: u8 = 4;
 
 /// One hit of a probe: raw body and sub-shape ids, the entity and collider labels and the bits of
 /// every public number of the hit type, in declaration order.
@@ -40,14 +39,12 @@ pub struct QueryHitDigest {
     pub numbers: Vec<u32>,
 }
 
-/// What one probe returned at one phase of one tick. `label` is the parent label of a
-/// `DespawnedChildHit`, 0 otherwise.
+/// What one probe returned at one phase of one tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryDigest {
     pub phase: u8,
     pub probe: u8,
     pub outcome: u8,
-    pub label: u32,
     pub hits: Vec<QueryHitDigest>,
 }
 
@@ -142,7 +139,6 @@ pub fn digest(samples: Vec<(u8, u8, Observed)>, meta: &Metadata) -> Vec<QueryDig
                 phase,
                 probe,
                 outcome: HITS,
-                label: 0,
                 hits: hits
                     .into_iter()
                     .map(|hit| QueryHitDigest {
@@ -155,20 +151,16 @@ pub fn digest(samples: Vec<(u8, u8, Observed)>, meta: &Metadata) -> Vec<QueryDig
                     .collect(),
             },
             Observed::Error(error) => {
-                let (outcome, label) = match error {
-                    SpatialQueryError::InvalidMaxDistance(_) => (INVALID_MAX_DISTANCE, 0),
-                    SpatialQueryError::Collider(_) => (COLLIDER, 0),
-                    SpatialQueryError::DespawnedChildHit(parent) => {
-                        (DESPAWNED_CHILD_HIT, label(meta, parent))
-                    }
-                    SpatialQueryError::Native(_) => (NATIVE, 0),
-                    _ => (OTHER_ERROR, 0),
+                let outcome = match error {
+                    SpatialQueryError::InvalidMaxDistance(_) => INVALID_MAX_DISTANCE,
+                    SpatialQueryError::Collider(_) => COLLIDER,
+                    SpatialQueryError::Native(_) => NATIVE,
+                    _ => OTHER_ERROR,
                 };
                 QueryDigest {
                     phase,
                     probe,
                     outcome,
-                    label,
                     hits: Vec::new(),
                 }
             }
@@ -181,16 +173,15 @@ pub fn arity(probe: u8) -> Option<usize> {
     super::scenes::query_probe_arity(probe)
 }
 
-/// Appends the records of `query`: `query <phase> <probe> <outcome> <label> <hits>`, then one
+/// Appends the records of `query`: `query <phase> <probe> <outcome> <hits>`, then one
 /// `qhit <body> <sub_shape> <entity> <collider> <n> <bits>...` per hit.
 pub fn encode(out: &mut String, query: &QueryDigest) {
     let _ = writeln!(
         out,
-        "query {} {} {} {} {}",
+        "query {} {} {} {}",
         query.phase,
         query.probe,
         query.outcome,
-        query.label,
         query.hits.len()
     );
     for hit in &query.hits {
@@ -220,7 +211,7 @@ fn label_field(s: &str) -> Result<u32, String> {
 
 /// Parses a `query` header strictly; returns the digest without hits and the hit count.
 pub fn parse_header(f: &[&str]) -> Result<(QueryDigest, u64), String> {
-    let ["query", phase, probe, outcome, label, hits] = f[..] else {
+    let ["query", phase, probe, outcome, hits] = f[..] else {
         return Err(format!("bad query record {f:?}"));
     };
     let phase = small(phase, "phase")?;
@@ -235,19 +226,14 @@ pub fn parse_header(f: &[&str]) -> Result<(QueryDigest, u64), String> {
     if outcome > OTHER_ERROR {
         return Err(format!("unknown query outcome {outcome}"));
     }
-    let label = label_field(label)?;
     let hits = decimal(hits)?;
     if outcome != HITS && hits != 0 {
         return Err(format!("an error outcome {outcome} with {hits} hits"));
-    }
-    if (outcome == DESPAWNED_CHILD_HIT) != (label != 0) {
-        return Err(format!("outcome {outcome} with label {label}"));
     }
     let digest = QueryDigest {
         phase,
         probe,
         outcome,
-        label,
         hits: Vec::new(),
     };
     Ok((digest, hits))
@@ -299,11 +285,8 @@ pub fn divergence(step: u64, a: &[QueryDigest], b: &[QueryDigest]) -> Option<Str
         );
         let field = if (x.phase, x.probe) != (y.phase, y.probe) {
             format!("probe {}/{} vs {}/{}", x.phase, x.probe, y.phase, y.probe)
-        } else if (x.outcome, x.label) != (y.outcome, y.label) {
-            format!(
-                "outcome {}:{} vs {}:{}",
-                x.outcome, x.label, y.outcome, y.label
-            )
+        } else if x.outcome != y.outcome {
+            format!("outcome {} vs {}", x.outcome, y.outcome)
         } else if x.hits.len() != y.hits.len() {
             format!("hit count {} vs {}", x.hits.len(), y.hits.len())
         } else if let Some((j, (p, q))) = x
@@ -379,14 +362,12 @@ mod tests {
                             phase: PRE,
                             probe: 1,
                             outcome: HITS,
-                            label: 0,
                             hits: vec![hit(1, 0), hit(1, 1)],
                         },
                         QueryDigest {
                             phase: POST,
                             probe: 2,
                             outcome: HITS,
-                            label: 0,
                             hits: vec![hit(2, 2)],
                         },
                     ],
@@ -397,15 +378,13 @@ mod tests {
                         QueryDigest {
                             phase: PRE,
                             probe: 5,
-                            outcome: DESPAWNED_CHILD_HIT,
-                            label: 100,
+                            outcome: NATIVE,
                             hits: Vec::new(),
                         },
                         QueryDigest {
                             phase: POST,
                             probe: 0,
                             outcome: HITS,
-                            label: 0,
                             hits: Vec::new(),
                         },
                     ],
@@ -445,39 +424,19 @@ mod tests {
             ),
             (
                 "hit count too high",
-                replace("query 0 1 0 0 2", "query 0 1 0 0 3"),
+                replace("query 0 1 0 2", "query 0 1 0 3"),
             ),
             (
                 "hit count too low",
-                replace("query 0 1 0 0 2", "query 0 1 0 0 1"),
+                replace("query 0 1 0 2", "query 0 1 0 1"),
             ),
-            (
-                "unknown phase",
-                replace("query 0 1 0 0 2", "query 2 1 0 0 2"),
-            ),
-            (
-                "unknown probe",
-                replace("query 0 1 0 0 2", "query 0 9 0 0 2"),
-            ),
-            (
-                "unknown outcome",
-                replace("query 0 5 3 100 0", "query 0 5 6 100 0"),
-            ),
-            (
-                "error with hits",
-                replace("query 0 1 0 0 2", "query 0 1 4 0 2"),
-            ),
-            (
-                "despawned child without label",
-                replace("query 0 5 3 100 0", "query 0 5 3 0 0"),
-            ),
-            (
-                "label without despawned child",
-                replace("query 1 0 0 0 0", "query 1 0 0 7 0"),
-            ),
+            ("unknown phase", replace("query 0 1 0 2", "query 2 1 0 2")),
+            ("unknown probe", replace("query 0 1 0 2", "query 0 9 0 2")),
+            ("unknown outcome", replace("query 0 5 3 0", "query 0 5 5 0")),
+            ("error with hits", replace("query 0 1 0 2", "query 0 1 3 2")),
             (
                 "short query header",
-                replace("query 1 0 0 0 0", "query 1 0 0 0"),
+                replace("query 1 0 0 0", "query 1 0 0"),
             ),
             (
                 "wrong hit arity",
@@ -495,7 +454,7 @@ mod tests {
                 "truncated hit",
                 replace(" 3f800006\nqhit 00800001", "\nqhit 00800001"),
             ),
-            ("hit without header", replace("query 1 2 0 0 1\n", "")),
+            ("hit without header", replace("query 1 2 0 1\n", "")),
         ];
         for (name, mutated) in cases {
             assert!(Report::decode(&mutated).is_err(), "{name}: accepted");
