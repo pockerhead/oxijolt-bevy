@@ -324,6 +324,7 @@ jobs:
             live_joint_edit_does_not_rebuild \
             stale_and_foreign_joint_ids_map_to_none \
             refused_mass_on_a_jointed_body_applies_after_joint_removal \
+            refused_mass_on_a_jointed_kinematic_body_is_reported_once \
             seeded_joint_sequences_leave_no_orphans; do
             bash ci/exact-test.sh "$name" --test law_joints || exit 1
           done

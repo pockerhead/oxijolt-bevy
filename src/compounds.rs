@@ -250,7 +250,7 @@ pub enum DetachError {
     },
     /// The parent is not [`RigidBody::Static`] (the payload is its motion type), when the command
     /// is applied or at any later `Prepare` before the detach runs. Detaching from a moving body
-    /// needs its centre of mass, which oxijolt does not expose yet (pockerhead/oxijolt#12).
+    /// needs its centre of mass, which the plugin does not use yet (pockerhead/oxijolt#12).
     MovingParent(RigidBody),
     /// The parent stopped being a compound body while the detach waited: it was despawned, a
     /// `Prepare` ran while it had no `RigidBody` (adding one back later does not restore the

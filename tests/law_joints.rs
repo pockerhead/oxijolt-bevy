@@ -519,6 +519,54 @@ fn refused_mass_on_a_jointed_body_applies_after_joint_removal() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn refused_mass_on_a_jointed_kinematic_body_is_reported_once() -> TestResult {
+    let mut app = law_app();
+    collect::<BodyInputRejected>(&mut app);
+    // A dynamic block hanging under a kinematic carrier.
+    let carrier = body(&mut app, RigidBody::Kinematic, Vec3::Y);
+    let block = body(&mut app, RigidBody::Dynamic, Vec3::ZERO);
+    let joint = app
+        .world_mut()
+        .spawn(FixedJoint::new(carrier, block, weld_settings(Vec3::ZERO)))
+        .id();
+    step(&mut app, 1, 1);
+    let id = body_of(&mut app, carrier).ok_or("no body")?;
+    let native = joint_of(&mut app, joint).ok_or("no joint")?;
+
+    app.world_mut().entity_mut(carrier).insert(Mass(5.0));
+    for _ in 0..4 {
+        step(&mut app, 1, 1);
+    }
+    let rejected: Vec<_> = collected::<BodyInputRejected>(&app)
+        .iter()
+        .map(|message| (message.entity, message.body, message.error))
+        .collect();
+    assert_eq!(
+        rejected,
+        [(
+            carrier,
+            id,
+            BodyInputError::Mass(BodyError::UsedByConstraint(id))
+        )],
+        "refused once"
+    );
+    assert!(is_native(&app, native), "the joint stays");
+    assert_eq!(body_of(&mut app, carrier), Some(id), "same body");
+
+    app.world_mut().despawn(joint);
+    step(&mut app, 1, 1);
+    app.world_mut().entity_mut(carrier).insert(Mass(6.0));
+    step(&mut app, 1, 1);
+    assert_eq!(
+        collected::<BodyInputRejected>(&app).len(),
+        1,
+        "accepted without the joint"
+    );
+    assert_eq!(body_of(&mut app, carrier), Some(id), "same body");
+    Ok(())
+}
+
 /// xorshift64, so the sequences are reproducible without a dependency.
 struct Rng(u64);
 

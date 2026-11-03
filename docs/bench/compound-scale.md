@@ -190,6 +190,40 @@ off-thread one, `grow_16k_natural` has both in every repetition.
   everything on the heap. A wake limited to the bounds of the changed sub-shapes is warranted; it is filed
   upstream as pockerhead/oxijolt#14. The plugin adds no workaround.
 
+## Growth and wake at oxijolt `e054be4`
+
+The tables above were measured at rev `f57b66c` and stay as they are. At `e054be4` a successful `set_shape`
+also reads the old and the new shape's centre of mass and tells the world's constraints (none hold a compound
+root, the plugin refuses that before the call) how far it moved (oxijolt `body/structure.rs`: `set_shape` at
+235, the notification at 326), and its wake is refactored into `wake_around` -> `wake_bodies_near` -> `near_box`
+(`body/structure.rs` 392, `body/access.rs` 278-316), still the whole old and new bounds. That runs inside the
+commit `Prepare`, so the growth rows were run again.
+
+- Rows: `grow_1k`, `grow_4k`, `grow_16k`, `grow_16k_natural` only, five repetitions, repetition-major and each
+  row in a fresh child process as the parent does (`OXIJOLT_BEVY_BENCH=<row>` on the executable built by
+  `cargo +1.98.1 bench --locked --bench compound_scale --no-run`; the parent has no row filter). The child's own
+  checks (one rebuild, same `BodyId` and body count, the ray hit) passed in every repetition. Run alone.
+- Source: commit `f1d1efb` (oxijolt pinned at `e054be4`). Same machine, toolchain and profile as above.
+- `f57b66c, recorded` is the growth table above; `f57b66c, last run` is the last full run of this bench before
+  the pin moved (its raw report in `target/bench/compound_scale-release.txt`), which shows the run-to-run spread.
+
+| row | request Prepare | build off-thread | build inline | commit Prepare: f57b66c recorded / last run / e054be4 | commit update: f57b66c recorded / last run / e054be4 | rebuilds | late |
+|---|---|---|---|---|---|---|---|
+| grow_1k | 0.183 | 0.223 | - | 0.087 / 0.104 / 0.091 | 0.537 / 0.596 / 0.548 | 1 | 0 |
+| grow_4k | 0.708 | 0.801 | - | 0.281 / 0.315 / 0.321 | 0.762 / 0.846 / 0.866 | 1 | 0 |
+| grow_16k | 3.011 | 3.154 | - | 0.719 / 0.844 / 0.819 | 1.307 / 1.393 / 1.384 | 1 | 0 |
+| grow_16k_natural | 2.962 | 3.866 | 3.420 | 4.350 / 4.516 / 4.447 | 4.894 / 5.101 / 4.917 | 1 | 1 |
+
+Wake at `e054be4`, every repetition agrees: near 25/25, far 25/25, remote 0/50 right after the commit
+`Prepare`, and 25 / 25 / 0 after its `Step`, at every size and in `grow_16k_natural`: the same counts as at
+`f57b66c`.
+
+- The commit `Prepare` at `e054be4` lies within the spread of the two `f57b66c` runs or just above it (grow_4k
+  0.321 against 0.281-0.315 ms, single repetitions 0.29-0.43 ms at `e054be4` and 0.26-0.45 ms in the last
+  `f57b66c` run). The added centre-of-mass reads and the empty constraint lookup cost nothing measurable here.
+- The wake rule is unchanged: one rebuild still wakes every sleeper on the heap; the region-limited wake of #14
+  (`set_shape_waking_in`) is on main but the plugin does not use it yet.
+
 ## Limits
 
 One machine, five repetitions per run, cubes on grids only; six runs for the storage comparison, two of them on

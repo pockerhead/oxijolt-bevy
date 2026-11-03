@@ -82,8 +82,9 @@ All notable changes to this crate are documented here. The format follows
 - `DetachCollider` (one child becomes its own body) and `DetachIsland` (several children of one parent become
   one new compound body), entity commands for static compounds: the new body is created at the child's world
   pose with zero velocities, before the step, and the parent loses the children; a refusal or failure changes
-  nothing and is reported as `DetachFailed` (`DetachError`). Detach from a moving body is refused until oxijolt
-  exposes the centre of mass (pockerhead/oxijolt#12). A waiting detach is checked again at every `Prepare`
+  nothing and is reported as `DetachFailed` (`DetachError`). Detach from a moving body is refused: it needs
+  the body's centre of mass, which oxijolt exposes from `e054be4` (pockerhead/oxijolt#12) and the plugin does
+  not use yet. A waiting detach is checked again at every `Prepare`
   (target, parent motion type, child scale, island destination); `DetachError::ParentGone` refuses the
   detaches of a parent that stops being a compound body while they wait, and
   `DetachError::ParentNotCreated` those of a parent whose body creation is refused or whose geometry cannot
@@ -141,9 +142,17 @@ All notable changes to this crate are documented here. The format follows
 - Body properties are live. The architecture decision had planned an `UnsupportedLiveChange` message for live
   changes until oxijolt shipped the setters; oxijolt 1.5 ships them, so that message does not exist.
 - The oxijolt dependency is a git dependency on oxijolt main pinned to commit
-  `f57b66ca1ddd9e5795f8a9fc8693323d194fcbed` (version 1.5.0, same vendored Jolt and joltc as the 1.5.0
+  `e054be43077ef52922e51bddd7f47808baefa6ed` (version 1.5.0, same vendored Jolt and joltc as the 1.5.0
   release) instead of crates.io 1.5.0, until oxijolt 1.6.0. The crate cannot be published while the dependency
-  is git-only. The `prebuilt` feature finds no matching release archive for this commit, so oxijolt-sys builds
+  is git-only. The pin moved from `f57b66c` to `e054be4`, which adds pockerhead/oxijolt#12-#18 (centre-of-mass
+  getters, `set_shape` on a static body that constraints use, `set_shape_waking_in`,
+  `Shape::mass_properties`, `BodyMut::check_shape`, `QueryFilter::body_filter`, `PhysicsWorld::cast_ray_all`).
+  The plugin uses none of them yet and behaves as before: it still refuses a compound rebuild or detach of a
+  parent that a constraint uses (`UsedByConstraint`, its own check before `set_shape`), and it never changes
+  the mass of a static body. The read-only APIs are reachable through `JoltWorld`'s `&PhysicsWorld`. The
+  re-exported `oxijolt::QueryFilter` gains a `&dyn Fn(BodyId) -> bool + Sync` field, so it is no longer
+  `UnwindSafe` / `RefUnwindSafe`, and its `Debug` output changed. The `prebuilt` feature finds no matching
+  release archive for this commit, so oxijolt-sys builds
   Jolt from source (one build warning; needs CMake and a C++ toolchain). Measured on a Windows MSVC host
   (16 parallel jobs): a debug `cargo build` after `cargo clean -p oxijolt-sys`
   takes about 29 s, and 27 s with `double-precision`.

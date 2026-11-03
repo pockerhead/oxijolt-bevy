@@ -135,7 +135,8 @@ impl Engine {
     /// # Errors
     ///
     /// The native [`BodyError`], changing nothing: [`BodyError::NotFound`] for a body without a
-    /// record, [`BodyError::UsedByConstraint`] for a body under a constraint,
+    /// record, [`BodyError::UsedByConstraint`] for a kinematic or dynamic body under a constraint
+    /// (oxijolt accepts a static one; the plugin calls this only for moving bodies),
     /// [`BodyError::InvalidValue`] for a mass out of range or a body with forces or torques added
     /// since the last step.
     pub(crate) fn set_mass(
