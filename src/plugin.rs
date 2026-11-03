@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 use std::sync::{Mutex, PoisonError};
 
-use bevy::app::{App, First, FixedPostUpdate, Plugin};
+use bevy::app::{App, First, FixedPostUpdate, Plugin, RunFixedMainLoop, RunFixedMainLoopSystems};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::{message_update_system, signal_message_update_system};
 use bevy::ecs::schedule::IntoScheduleConfigs;
@@ -23,6 +23,9 @@ use crate::diagnostics::{
 use crate::engine::Engine;
 use crate::error::JoltInitError;
 use crate::events::{CollisionEnd, CollisionStart, StepEvents};
+use crate::interpolation::{
+    InterpolationClock, ease_interpolated, reconcile_interpolation, restore_interpolated,
+};
 use crate::jobs::JobSystemChoice;
 use crate::joint_diagnostics::{
     JointCreationFailed, JointLiveChangeUnsupported, JointOrphaned, JointRemovalFailed,
@@ -284,7 +287,9 @@ impl JoltSettings {
 /// ```
 ///
 /// The plugin needs Bevy's `TimePlugin` (part of `MinimalPlugins` and `DefaultPlugins`): it steps on
-/// the fixed clock, in the [`PhysicsSystems`] sets of `FixedPostUpdate`. Add it before spawning
+/// the fixed clock, in the [`PhysicsSystems`] sets of `FixedPostUpdate`. For entities with
+/// [`PhysicsInterpolation`](crate::PhysicsInterpolation) it also runs one system in
+/// `RunFixedMainLoopSystems::BeforeFixedMainLoop` and one in `AfterFixedMainLoop`. Add it before spawning
 /// entities with [`RigidBody`](crate::RigidBody) or [`Collider`](crate::Collider).
 ///
 /// Add one `JoltPlugin` per `App`. Bevy treats plugins as unique by type ([`Plugin::is_unique`]), so
@@ -360,6 +365,7 @@ impl Plugin for JoltPlugin {
             .init_resource::<PhysicsPaused>()
             .init_resource::<JoltDiagnostics>()
             .init_resource::<TickPlan>()
+            .init_resource::<InterpolationClock>()
             .add_message::<BodyCreationFailed>()
             .add_message::<BodyRemovalFailed>()
             .add_message::<BodyInputRejected>()
@@ -407,6 +413,10 @@ impl Plugin for JoltPlugin {
                     sync_from_physics
                         .in_set(PhysicsSystems::SyncFromPhysics)
                         .run_if(step_executed),
+                    // Every tick: a paused tick can still create a body or accept a pose.
+                    reconcile_interpolation
+                        .in_set(PhysicsSystems::SyncFromPhysics)
+                        .after(sync_from_physics),
                     publish_events
                         .in_set(PhysicsSystems::Events)
                         .run_if(step_executed),
@@ -422,6 +432,13 @@ impl Plugin for JoltPlugin {
             .add_systems(
                 First,
                 reset_frame_counters.ambiguous_with(message_update_system),
+            )
+            .add_systems(
+                RunFixedMainLoop,
+                (
+                    restore_interpolated.in_set(RunFixedMainLoopSystems::BeforeFixedMainLoop),
+                    ease_interpolated.in_set(RunFixedMainLoopSystems::AfterFixedMainLoop),
+                ),
             )
             .add_observer(member_input_removed::<ChildOf>)
             .add_observer(member_input_removed::<Transform>)

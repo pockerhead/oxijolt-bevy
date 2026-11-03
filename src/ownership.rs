@@ -78,6 +78,9 @@ pub(crate) struct BodySync {
     pub(crate) missing: Missing,
     /// The property values Jolt holds and the refused property requests.
     pub(crate) properties: PropertyCache,
+    /// Incremented each time `SyncToPhysics` accepts a pose; interpolation resets its history when
+    /// it changes.
+    pub(crate) pose_generation: u64,
 }
 
 impl BodySync {
@@ -93,6 +96,7 @@ impl BodySync {
             rejected: Rejections::default(),
             missing: Missing::default(),
             properties: PropertyCache::created(&signature.properties),
+            pose_generation: 0,
         }
     }
 }

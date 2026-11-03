@@ -5,7 +5,9 @@
 //! workers,
 //! without worker threads, and on Bevy's compute pool with 1 and 4 threads, and for 1 and 7 fixed
 //! ticks per update, on every corpus scene, at 1 and at 2 collision steps per physics step (each
-//! substeps group compared within itself). Until oxijolt can read back a world's job system
+//! substeps group compared within itself). Two more rows per group, `(pool1, 1)` and `(pool4, 7)`,
+//! give every body `PhysicsInterpolation` at a render fraction of 0.5 and must equal the same
+//! reference: interpolation never changes physics. Until oxijolt can read back a world's job system
 //! (pockerhead/oxijolt#10), `law4_jobs_select_their_job_system_choice` checks that each row asks
 //! for its job system.
 //!
@@ -44,33 +46,37 @@ fn law4_child() {
 /// Collision steps per physics step of the two groups.
 const SUBSTEPS: [u32; 2] = [1, 2];
 
-/// Rows per substeps group: ten compared rows and one control, each with its own offset.
-const GROUP_OFFSETS: u32 = 77;
+/// Rows per substeps group: twelve compared rows and one control, each with its own offset.
+const GROUP_OFFSETS: u32 = 91;
 
-/// The compared rows of a scene at `substeps`: `(pool1, 1)` first, as the reference.
+/// The compared rows of a scene at `substeps`: `(pool1, 1)` without interpolation first, as the
+/// reference; the last two rows run with `PhysicsInterpolation` on every body.
 fn compared_rows(scene: Scene, substeps: u32) -> Vec<Request> {
     let configs = [
-        (Jobs::Pool1, 1),
-        (Jobs::Pool1, 7),
-        (Jobs::Pool4, 1),
-        (Jobs::Pool4, 7),
-        (Jobs::Single, 1),
-        (Jobs::Single, 7),
-        (Jobs::Bevy1, 1),
-        (Jobs::Bevy1, 7),
-        (Jobs::Bevy4, 1),
-        (Jobs::Bevy4, 7),
+        (Jobs::Pool1, 1, false),
+        (Jobs::Pool1, 7, false),
+        (Jobs::Pool4, 1, false),
+        (Jobs::Pool4, 7, false),
+        (Jobs::Single, 1, false),
+        (Jobs::Single, 7, false),
+        (Jobs::Bevy1, 1, false),
+        (Jobs::Bevy1, 7, false),
+        (Jobs::Bevy4, 1, false),
+        (Jobs::Bevy4, 7, false),
+        (Jobs::Pool1, 1, true),
+        (Jobs::Pool4, 7, true),
     ];
     configs
         .into_iter()
         .zip(0u32..)
-        .map(|((jobs, chunk), row)| Request {
+        .map(|((jobs, chunk, interpolate), row)| Request {
             scene,
             jobs,
             chunk,
             offset: 1 + 7 * row + GROUP_OFFSETS * (substeps - 1),
             perturb: false,
             substeps,
+            interpolate,
         })
         .collect()
 }
@@ -82,11 +88,90 @@ fn control_row(scene: Scene, substeps: u32) -> Option<Request> {
         scene,
         jobs: Jobs::Pool4,
         chunk: 7,
-        // the first offset after the ten compared rows of the group
-        offset: 71 + GROUP_OFFSETS * (substeps - 1),
+        // the first offset after the twelve compared rows of the group
+        offset: 85 + GROUP_OFFSETS * (substeps - 1),
         perturb: true,
         substeps,
+        interpolate: false,
     })
+}
+
+#[test]
+fn law_4_matrix_covers_every_row_once() {
+    let mut offsets = Vec::new();
+    for scene in Scene::ALL {
+        for substeps in SUBSTEPS {
+            let rows = compared_rows(scene, substeps);
+            assert_eq!(rows.len(), 12, "{}", scene.name());
+            let reference = rows[0];
+            assert!(
+                reference.jobs == Jobs::Pool1 && reference.chunk == 1 && !reference.interpolate,
+                "{}: reference {}",
+                scene.name(),
+                reference.encode()
+            );
+            let mut configs: Vec<_> = rows
+                .iter()
+                .map(|r| (r.jobs.name(), r.chunk, r.interpolate))
+                .collect();
+            configs.sort_unstable();
+            configs.dedup();
+            assert_eq!(configs.len(), 12, "{}: a row repeats", scene.name());
+            let expected: Vec<_> = Jobs::ALL
+                .into_iter()
+                .flat_map(|jobs| [1, 7].map(|chunk| (jobs, chunk)))
+                .collect();
+            for (jobs, chunk) in expected {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.jobs == jobs && r.chunk == chunk && !r.interpolate),
+                    "{}: no off row {} chunk {chunk}",
+                    scene.name(),
+                    jobs.name()
+                );
+            }
+            let on: Vec<_> = rows
+                .iter()
+                .filter(|r| r.interpolate)
+                .map(|r| (r.jobs, r.chunk))
+                .collect();
+            assert_eq!(on, [(Jobs::Pool1, 1), (Jobs::Pool4, 7)], "{}", scene.name());
+            for row in &rows {
+                assert!(
+                    row.substeps == substeps && row.scene == scene && !row.perturb,
+                    "{}",
+                    row.encode()
+                );
+            }
+            let control = control_row(scene, substeps);
+            assert_eq!(
+                control.is_some(),
+                scene == Scene::BoxStack,
+                "{}",
+                scene.name()
+            );
+            if let Some(control) = control {
+                assert!(control.perturb && !control.interpolate && control.substeps == substeps);
+            }
+            offsets.extend(
+                rows.iter()
+                    .chain(&control)
+                    .map(|r| (scene.name(), r.offset)),
+            );
+        }
+    }
+    assert_eq!(
+        offsets.len(),
+        Scene::ALL.len() * SUBSTEPS.len() * 12 + SUBSTEPS.len()
+    );
+    let mut unique = offsets.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        offsets.len(),
+        "an offset repeats within a scene"
+    );
 }
 
 #[test]
@@ -184,6 +269,17 @@ fn power(
         if report.ticks.len() as u64 != scene.ticks() {
             return Err(format!("{name}: {} ticks", report.ticks.len()));
         }
+        let (interpolated, eased) = (report.meta.interpolated, report.meta.eased_frames);
+        let had_power = if request.interpolate {
+            interpolated > 0 && eased > 0
+        } else {
+            interpolated == 0 && eased == 0
+        };
+        if !had_power {
+            return Err(format!(
+                "{name}: {interpolated} interpolated entities, {eased} eased frames"
+            ));
+        }
         for (step, labels) in &report.meta.labels {
             let seen: Vec<u32> = labels.iter().map(|&(label, _)| label).collect();
             let expected = scenes::expected_labels(scene, *step);
@@ -260,6 +356,7 @@ fn sample_request() -> Request {
         offset: 12,
         perturb: false,
         substeps: 2,
+        interpolate: true,
     }
 }
 
@@ -420,6 +517,8 @@ fn sample_report() -> Report {
                 joint_broken: 9,
             },
             pool_threads: 2,
+            interpolated: 3,
+            eased_frames: 11,
         },
     }
 }
@@ -431,44 +530,52 @@ fn law4_requests_round_trip_or_are_rejected() {
             for chunk in [1, 7] {
                 for perturb in [false, true] {
                     for substeps in SUBSTEPS {
-                        let request = Request {
-                            scene,
-                            jobs,
-                            chunk,
-                            offset: 43,
-                            perturb,
-                            substeps,
-                        };
-                        assert_eq!(Request::parse(&request.encode()), Ok(request));
+                        for interpolate in [false, true] {
+                            let request = Request {
+                                scene,
+                                jobs,
+                                chunk,
+                                offset: 43,
+                                perturb,
+                                substeps,
+                                interpolate,
+                            };
+                            assert_eq!(Request::parse(&request.encode()), Ok(request));
+                        }
                     }
                 }
             }
         }
     }
     assert_eq!(
-        Request::parse("box_stack,pool1,1,0,0,1").map(|r| r.substeps),
-        Ok(1),
+        Request::parse("box_stack,pool1,1,0,0,1,0").map(|r| (r.substeps, r.interpolate)),
+        Ok((1, false)),
         "GATE broken: the base of the rejection cases does not parse"
     );
     for bad in [
         "",
-        "box_stack,pool1,1,0,0",
-        "box_stack,pool1,1,0,0,1,0",
-        "box_pile,pool1,1,0,0,1",
-        "box_stack,pool2,1,0,0,1",
-        "box_stack,bevy2,1,0,0,1",
-        "box_stack,bevy,1,0,0,1",
-        "box_stack,pool1,2,0,0,1",
-        "box_stack,pool1,14,0,0,1",
-        "box_stack,pool1,1,-1,0,1",
-        "box_stack,pool1,1,+1,0,1",
-        "box_stack,pool1,1,0,2,1",
-        "box_stack,pool1,1,0,true,1",
-        " box_stack,pool1,1,0,0,1",
-        "box_stack,pool1,1,0,0,0",
-        "box_stack,pool1,1,0,0,3",
-        "box_stack,pool1,1,0,0,",
-        "box_stack,pool1,1,0,0,02",
+        "box_stack,pool1,1,0,0,1",
+        "box_stack,pool1,1,0,0,1,0,0",
+        "box_pile,pool1,1,0,0,1,0",
+        "box_stack,pool2,1,0,0,1,0",
+        "box_stack,bevy2,1,0,0,1,0",
+        "box_stack,bevy,1,0,0,1,0",
+        "box_stack,pool1,2,0,0,1,0",
+        "box_stack,pool1,14,0,0,1,0",
+        "box_stack,pool1,1,-1,0,1,0",
+        "box_stack,pool1,1,+1,0,1,0",
+        "box_stack,pool1,1,0,2,1,0",
+        "box_stack,pool1,1,0,true,1,0",
+        " box_stack,pool1,1,0,0,1,0",
+        "box_stack,pool1,1,0,0,0,0",
+        "box_stack,pool1,1,0,0,3,0",
+        "box_stack,pool1,1,0,0,,0",
+        "box_stack,pool1,1,0,0,02,0",
+        "box_stack,pool1,1,0,0,1,2",
+        "box_stack,pool1,1,0,0,1,true",
+        "box_stack,pool1,1,0,0,1,",
+        "box_stack,pool1,1,0,0,1,01",
+        "box_stack,pool1,1,0,0,1,0 ",
     ] {
         assert!(Request::parse(bad).is_err(), "{bad:?} was accepted");
     }
@@ -502,15 +609,19 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 5\n", "law5 5\n")),
-        ("wrong protocol", replace("law4 5\n", "law4 4\n")),
+        ("wrong magic", replace("law4 6\n", "law5 6\n")),
+        ("wrong protocol", replace("law4 6\n", "law4 5\n")),
         (
             "bad request substeps",
-            replace("single,7,12,0,2", "single,7,12,0,3"),
+            replace("single,7,12,0,2,1", "single,7,12,0,3,1"),
         ),
         (
-            "request without substeps",
-            replace("single,7,12,0,2", "single,7,12,0"),
+            "request without interpolate",
+            replace("single,7,12,0,2,1", "single,7,12,0,2"),
+        ),
+        (
+            "bad request interpolate",
+            replace("single,7,12,0,2,1", "single,7,12,0,2,2"),
         ),
         ("bad request echo", replace("single,7,", "single,3,")),
         (
@@ -546,6 +657,25 @@ fn law4_reports_are_validated_strictly() {
             ),
         ),
         ("missing pool", replace("meta pool 2\n", "")),
+        (
+            "missing interpolation",
+            replace("meta interpolation 3 11\n", ""),
+        ),
+        (
+            "duplicate interpolation",
+            replace(
+                "meta interpolation 3 11\n",
+                "meta interpolation 3 11\nmeta interpolation 3 11\n",
+            ),
+        ),
+        (
+            "short interpolation",
+            replace("meta interpolation 3 11\n", "meta interpolation 3\n"),
+        ),
+        (
+            "interpolation not decimal",
+            replace("meta interpolation 3 11\n", "meta interpolation 3 x\n"),
+        ),
         ("probe count", replace("pose 2", "pose 3")),
         ("labels count", replace("labels 2 1", "labels 2 2")),
         ("missing end", replace("end 2\n", "")),

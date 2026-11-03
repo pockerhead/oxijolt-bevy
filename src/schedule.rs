@@ -18,7 +18,8 @@ use bevy::ecs::system::Res;
 ///   to [`JoltDiagnostics`](crate::JoltDiagnostics).
 /// - `SyncFromPhysics`: `Transform`, [`LinearVelocity`](crate::LinearVelocity) and
 ///   [`AngularVelocity`](crate::AngularVelocity) of every awake body and of every body the step put
-///   to sleep, in `BodyId` order.
+///   to sleep, in `BodyId` order. On every tick, stepping or not, it also updates the history of
+///   [`PhysicsInterpolation`](crate::PhysicsInterpolation).
 /// - `Events`: writes [`CollisionStart`](crate::CollisionStart), [`CollisionEnd`](crate::CollisionEnd)
 ///   and [`StepEvents`](crate::StepEvents); order after it to react within the tick.
 /// - `Breakables`: the break pass of [`BreakableJoint`](crate::BreakableJoint)s: evaluates the

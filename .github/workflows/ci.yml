@@ -106,7 +106,8 @@ jobs:
           for name in law_4_digests_are_equal_across_jobs_and_chunks \
             law4_requests_round_trip_or_are_rejected law4_reports_are_validated_strictly \
             law4_equality_ignores_metadata_and_sees_one_physics_field \
-            law4_missing_child_output_is_gate_broken law4_jobs_select_their_job_system_choice; do
+            law4_missing_child_output_is_gate_broken law4_jobs_select_their_job_system_choice \
+            law_4_matrix_covers_every_row_once; do
             bash ci/exact-test.sh "$name" --test law_determinism || exit 1
           done
 
@@ -555,6 +556,39 @@ jobs:
 
       - name: Law 3 no orphans with compounds
         run: bash ci/exact-test.sh seeded_compound_sequences_keep_the_no_orphans_law --test law_no_orphans_compounds
+
+      - name: Law 9 interpolation
+        run: |
+          for name in interpolation::tests::blend_equal_endpoints_are_verbatim \
+            interpolation::tests::blend_alpha_zero_is_prev \
+            interpolation::tests::blend_constant_axis_is_exact \
+            interpolation::tests::blend_rotation_takes_shortest_path; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+          for name in law_9_eased_values_never_reach_jolt \
+            law_9_zero_one_and_n_ticks_per_frame \
+            law_9_prolonged_sleep_has_no_stale_blend \
+            law_9_user_teleport_resets_history \
+            law_9_kinematic_target_keeps_history \
+            law_9_explicit_same_bits_teleport \
+            law_9_virtual_pause_freezes \
+            law_9_physics_paused_freezes \
+            law_9_paused_pose_writes_reset_history \
+            law_9_creation_and_recreation_reset_history \
+            law_9_recreated_body_starts_from_native_pose \
+            law_9_marker_removal \
+            law_9_compound_root_children_follow \
+            law_9_compound_member_marker_is_inert_until_detach \
+            law_9_scale_is_untouched; do
+            bash ci/exact-test.sh "$name" --test law_interpolation || exit 1
+          done
+          for name in law_9_physics_pause_freezes_before_the_first_paused_tick \
+            law_9_rejected_timestep_freezes_resets_and_recovers; do
+            bash ci/exact-test.sh "$name" --test law_interpolation_pauses || exit 1
+          done
+
+      - name: Example interpolation
+        run: cargo run --locked --example interpolation
 
       - name: Example compounds
         run: cargo run --locked --example compounds

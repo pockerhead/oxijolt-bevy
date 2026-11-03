@@ -148,6 +148,7 @@ pub(crate) fn sync_to_physics(
                 match engine.set_pose(id, position, quat_to_jolt(transform.rotation)) {
                     Ok(()) => {
                         (sync.translation, sync.rotation) = pose;
+                        sync.pose_generation = sync.pose_generation.wrapping_add(1);
                         sync.rejected.pose = None;
                         if teleport {
                             commands.entity(entity).try_remove::<Teleport>();

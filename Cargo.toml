@@ -43,5 +43,9 @@ harness = false
 name = "compound_scale"
 harness = false
 
+[[bench]]
+name = "interpolation"
+harness = false
+
 [lints.rust]
 missing_docs = "warn"

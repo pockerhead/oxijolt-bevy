@@ -484,6 +484,33 @@ flowing back into Jolt, and `Transform` stays the only pose component (D10).
 - Limitation: a user write of exactly the rendered bits cannot be told apart from no write; the explicit
   `Teleport` command covers that case.
 
+**Amended in M12.** The refinements found while implementing D7:
+1. A kinematic body's `Transform` write is a motion target (D10) and keeps the history; it resets only on
+   `Teleport` or an accepted pose write.
+2. The history resets when `SyncToPhysics` accepts a pose (also on a `PhysicsPaused` tick) or when the body is
+   created or recreated (a new `BodyId`, a detach destination included). This is detected on every fixed tick,
+   stepping or not, through a private accepted-pose generation counter in the body's sync cache, not at
+   restore time. On an executed tick without a reset every opted-in body shifts, sleepers and statics included.
+3. Ease skips an entity with a pending `Teleport` or with a `Transform` that differs from the accepted pose
+   (pending user input: a paused kinematic target, a write after `SyncFromPhysics`, a rejected pose). It skips
+   bodies whose blend equals `curr` (a collapsed sleeper gets no write and no `Changed<Transform>`).
+4. `PhysicsPaused` and a rejected timestep (ticks without a step) freeze the render fraction at its last
+   stepping value; a paused `Time<Virtual>` runs no tick and keeps its overstep. The fraction follows the
+   clock only while the last tick stepped and the next tick would step (pause flag, timestep and substeps
+   read after the fixed loop), so the freeze starts with the first frame that sees the pause, also a frame
+   without a tick, and ends with the first tick that steps.
+5. Restore, and the removal of the marker (an `on_remove` hook), put `curr` back over a `Transform` that still
+   holds the rendered bits without a pending `Teleport`, even when the body was removed in between (so a body
+   re-created from that `Transform` starts at the authoritative pose); a different `Transform` is never
+   touched. Removing the marker also drops the history, so a re-added marker starts fresh.
+6. No public ordering set: systems that write `Transform` inside `RunFixedMainLoopSystems` have no defined
+   order against the plugin. Detached bodies do not inherit the marker; the game marks detach destinations.
+7. Translation uses the monotonic lerp (glam `Vec3::lerp_monotonic`, a constant axis stays exact), rotation
+   the shortest-path `slerp`; equal endpoints are copied verbatim and fraction 0 gives `prev`.
+
+Law 4 has two rows per substeps group with the marker on every body at a render fraction of 0.5; they are
+bit-equal to the reference without it. The cost at 1000 and 10000 bodies is in `docs/bench/interpolation.md`.
+
 **Alternatives.**
 - `bevy_transform_interpolation` 0.6 (the survey's first pick). It resets only easing state in `FixedFirst`
   (`src/lib.rs` lines 547-568 [src][bti-lib]) and eases after `FixedMain` (lines 104-114 [src][bti-lib]). With
@@ -495,7 +522,7 @@ flowing back into Jolt, and `Transform` stays the only pose component (D10).
 **Consequences.** One extra system pair per frame for opted-in entities. The survey's interpolation choice is
 overturned for the reason above.
 
-**Gate.** Law 9 (`tests/law_interpolation.rs`).
+**Gate.** Law 9 (`tests/law_interpolation.rs`, the pause boundaries in `tests/law_interpolation_pauses.rs`).
 
 ### D8. Job system
 
@@ -954,7 +981,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
 | 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients) | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
 | 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing; a detach batch publishes once, one outcome per command, no rollback | remove the revision guard; commit the parent rebuild before body creation succeeds |
-| 9 | Interpolation, `tests/law_interpolation.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses | remove the restore; skip the history shift on unchanged ticks |
+| 9 | Interpolation, `tests/law_interpolation.rs` and `tests/law_interpolation_pauses.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses (frozen from a zero-tick frame on; a rejected timestep freezes, resets on an accepted pose, recovers) | remove the restore; skip the history shift on unchanged ticks |
 | 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; non-fixed kinds rejected; rows at substeps 1 and 2; evaluated set from the pre-step snapshot (bodies woken by a collision inside the step skipped, stale and fresh cases evaluated the next step; plugin wakes before the step evaluated at once); standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
 | 11 | Settle, `tests/law_settle.rs` | box stack, pyramid, fixed-joint tower, compound on a plane; whole-trajectory finite and peak bounds; final sleep by a stated tick; resting depth vs analytic half-extent; baselines named by cargo profile | disable sleeping in the implementation |
 | 12 | Engine is Bevy-free, `tests/gate_engine_bevy_free.rs` | non-empty `src/engine/**/*.rs`; no `bevy` path or alias | plant `use bevy_ecs`; an empty directory gives "GATE broken" |
@@ -1058,7 +1085,9 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
   `UsedByConstraint` refusals; D2's `Prepare` order amended.)
 - **M11 Spatial queries** (M7, M10): the queries contract in D11. AC: results independent of worker count;
   heightfield dedupe.
-- **M12 Interpolation** (M3): D7. AC: law 9.
+- **M12 Interpolation** (M3): D7. AC: law 9. (Done: D7 amended for kinematic targets, the accepted-pose
+  reset on every tick, pending input, the frozen fraction, restore after removal and the monotonic lerp; law 4
+  rows with interpolation on.)
 - **M13 Settle corpus** (M8, M10): AC: law 11 in debug and release.
 - **M14 Release docs and API** (M5-M13): an example per user-facing feature, rustdoc (units, errors) on every
   `pub` item, `CHANGELOG.md`, `cargo public-api` / `cargo-semver-checks` snapshot, feature matrix (default,

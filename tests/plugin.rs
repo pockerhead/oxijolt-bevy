@@ -91,7 +91,11 @@ fn plugin_alone_has_no_schedule_ambiguities() -> Result<(), JoltInitError> {
         .iter()
         .map(|(_, schedule)| schedule.label())
         .collect();
-    for plugin_schedule in [First.intern(), FixedPostUpdate.intern()] {
+    for plugin_schedule in [
+        First.intern(),
+        FixedPostUpdate.intern(),
+        RunFixedMainLoop.intern(),
+    ] {
         assert!(
             labels.contains(&plugin_schedule),
             "GATE broken: schedule {plugin_schedule:?} does not exist"

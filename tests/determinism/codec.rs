@@ -112,6 +112,11 @@ impl Report {
             d.joint_broken
         );
         let _ = writeln!(out, "meta pool {}", meta.pool_threads);
+        let _ = writeln!(
+            out,
+            "meta interpolation {} {}",
+            meta.interpolated, meta.eased_frames
+        );
         let _ = writeln!(out, "end {n}");
         out
     }
@@ -203,7 +208,7 @@ impl Report {
         }
 
         let mut meta = Metadata::default();
-        let (mut arrival, mut diag, mut pool) = (false, false, false);
+        let mut seen = Seen::default();
         loop {
             let (at, f) = next("the end trailer")?;
             if f[0] == "end" {
@@ -219,11 +224,10 @@ impl Report {
                     "line {at}: expected a meta record or the end: {f:?}"
                 ));
             }
-            parse_meta(&f[1..], &mut meta, &mut arrival, &mut diag, &mut pool)
-                .map_err(|err| format!("line {at}: {err}"))?;
+            parse_meta(&f[1..], &mut meta, &mut seen).map_err(|err| format!("line {at}: {err}"))?;
         }
-        if !(arrival && diag && pool) {
-            return Err("missing arrival, diag or pool record".to_owned());
+        if !(seen.arrival && seen.diag && seen.pool && seen.interpolation) {
+            return Err("missing arrival, diag, pool or interpolation record".to_owned());
         }
         match lines.next() {
             Some((_, "")) if lines.peek().is_none() => {}
@@ -280,13 +284,16 @@ fn parse_event(f: &[&str]) -> Result<EventDigest, String> {
     Ok(EventDigest { tag, words })
 }
 
-fn parse_meta(
-    f: &[&str],
-    meta: &mut Metadata,
-    arrival: &mut bool,
-    diag: &mut bool,
-    pool: &mut bool,
-) -> Result<(), String> {
+/// The meta records that occur exactly once, by whether they were read.
+#[derive(Default)]
+struct Seen {
+    arrival: bool,
+    diag: bool,
+    pool: bool,
+    interpolation: bool,
+}
+
+fn parse_meta(f: &[&str], meta: &mut Metadata, seen: &mut Seen) -> Result<(), String> {
     let counted = |from: usize| -> Result<&[&str], String> {
         let n = usize::try_from(decimal(f.get(from).copied().unwrap_or(""))?)
             .map_err(|err| err.to_string())?;
@@ -340,12 +347,12 @@ fn parse_meta(
                 bits,
             });
         }
-        "arrival" if f.len() >= 2 && !*arrival => {
+        "arrival" if f.len() >= 2 && !seen.arrival => {
             meta.arrival = counted(1)?
                 .iter()
                 .map(|l| label(l))
                 .collect::<Result<_, _>>()?;
-            *arrival = true;
+            seen.arrival = true;
         }
         "candidates" if f.len() >= 3 => {
             let labels = counted(2)?
@@ -354,7 +361,7 @@ fn parse_meta(
                 .collect::<Result<_, _>>()?;
             meta.candidates.push((decimal(f[1])?, labels));
         }
-        "diag" if f.len() == 11 && !*diag => {
+        "diag" if f.len() == 11 && !seen.diag => {
             meta.diag = Diag {
                 creation_failed: decimal(f[1])?,
                 input_rejected: decimal(f[2])?,
@@ -367,11 +374,16 @@ fn parse_meta(
                 breakable_rejected: decimal(f[9])?,
                 joint_broken: decimal(f[10])?,
             };
-            *diag = true;
+            seen.diag = true;
         }
-        "pool" if f.len() == 2 && !*pool => {
+        "pool" if f.len() == 2 && !seen.pool => {
             meta.pool_threads = usize::try_from(decimal(f[1])?).map_err(|err| err.to_string())?;
-            *pool = true;
+            seen.pool = true;
+        }
+        "interpolation" if f.len() == 3 && !seen.interpolation => {
+            meta.interpolated = decimal(f[1])?;
+            meta.eased_frames = decimal(f[2])?;
+            seen.interpolation = true;
         }
         _ => return Err(format!("unknown or malformed meta record {f:?}")),
     }

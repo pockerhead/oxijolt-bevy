@@ -28,7 +28,7 @@ pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
 pub const OUT_ENV: &str = "OXIJOLT_BEVY_LAW4_OUT";
 
 /// The report format version.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 /// The ignored test that runs one request in a child process.
 pub const CHILD_TEST: &str = "law4_child";
@@ -171,6 +171,8 @@ pub struct Request {
     pub perturb: bool,
     /// Collision steps per physics step: 1 or 2.
     pub substeps: u32,
+    /// Every body gets `PhysicsInterpolation`; physics must not see it.
+    pub interpolate: bool,
 }
 
 impl Request {
@@ -192,20 +194,21 @@ impl Request {
 
     pub fn encode(&self) -> String {
         format!(
-            "{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{}",
             self.scene.name(),
             self.jobs.name(),
             self.chunk,
             self.offset,
             u8::from(self.perturb),
-            self.substeps
+            self.substeps,
+            u8::from(self.interpolate)
         )
     }
 
     pub fn parse(text: &str) -> Result<Request, String> {
         let fields: Vec<&str> = text.split(',').collect();
-        let [scene, jobs, chunk, offset, perturb, substeps] = fields[..] else {
-            return Err(format!("request {text:?}: expected 6 fields"));
+        let [scene, jobs, chunk, offset, perturb, substeps, interpolate] = fields[..] else {
+            return Err(format!("request {text:?}: expected 7 fields"));
         };
         let scene = Scene::parse(scene).ok_or_else(|| format!("unknown scene {scene:?}"))?;
         let jobs = Jobs::parse(jobs).ok_or_else(|| format!("unknown jobs {jobs:?}"))?;
@@ -225,6 +228,11 @@ impl Request {
             "2" => 2,
             _ => return Err(format!("substeps {substeps:?} is not 1 or 2")),
         };
+        let interpolate = match interpolate {
+            "0" => false,
+            "1" => true,
+            _ => return Err(format!("interpolate {interpolate:?} is not 0 or 1")),
+        };
         Ok(Request {
             scene,
             jobs,
@@ -232,6 +240,7 @@ impl Request {
             offset,
             perturb,
             substeps,
+            interpolate,
         })
     }
 }
@@ -333,6 +342,10 @@ pub struct Metadata {
     pub diag: Diag,
     /// Threads of the child's `ComputeTaskPool`.
     pub pool_threads: usize,
+    /// Entities with `PhysicsInterpolation` at the end of the run.
+    pub interpolated: u64,
+    /// Updates after which some interpolated `Transform` differed from its native pose.
+    pub eased_frames: u64,
 }
 
 impl Metadata {

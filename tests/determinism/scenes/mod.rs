@@ -121,10 +121,10 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
     }
 }
 
-/// The report of the row with `jobs` and `chunk`.
+/// The report of the row with `jobs` and `chunk`, without interpolation.
 fn row(rows: &[(Request, Report)], jobs: Jobs, chunk: u32) -> Result<&Report, String> {
     rows.iter()
-        .find(|(request, _)| request.jobs == jobs && request.chunk == chunk)
+        .find(|(request, _)| request.jobs == jobs && request.chunk == chunk && !request.interpolate)
         .map(|(_, report)| report)
         .ok_or_else(|| format!("no row {} chunk {chunk}", jobs.name()))
 }

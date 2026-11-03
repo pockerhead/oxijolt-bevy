@@ -102,6 +102,15 @@ All notable changes to this crate are documented here. The format follows
   geometry build, on any thread), and one debug event of target `oxijolt_bevy::detach_profile` per `Prepare`
   that ran detach transactions (batches, outputs, created, and the nanoseconds of the creations, the parents'
   `set_shape`, the inline remainders and the broad-phase optimization).
+- `PhysicsInterpolation`, an opt-in marker that eases a body's rendered `Transform` (translation and
+  rotation; scale untouched) between its last two physics ticks by `Time<Fixed>::overstep_fraction()`, after
+  the fixed loop of every frame, and puts the authoritative pose back before the next one, so Jolt never sees
+  an eased value. A user `Transform` write is kept; an accepted pose write, a `Teleport` and the creation of
+  the body reset the history, a kinematic motion target keeps it; both pauses freeze the render. Works on
+  compound roots (their parts follow through transform propagation). Tracing spans
+  `oxijolt_bevy_interpolation_restore`, `_reconcile` and `_ease`.
+- Example `interpolation` and benchmark `interpolation` (`benches/interpolation.rs`, results in
+  `docs/bench/interpolation.md`): per-frame cost at 1000 and 10000 interpolated bodies.
 
 ### Changed
 

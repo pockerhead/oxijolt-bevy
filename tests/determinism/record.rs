@@ -2,7 +2,7 @@
 //! metadata, and runs the scene. The child records outcomes of the code under test; it panics only
 //! on harness faults.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::prelude::*;
 use bevy::tasks::ComputeTaskPool;
@@ -10,8 +10,8 @@ use oxijolt::BodyId;
 use oxijolt_bevy::{
     BodyCreationFailed, BodyInputRejected, BodyRemovalFailed, BreakableJointRejected, CollisionEnd,
     CollisionSide, CollisionStart, JointBroken, JointCreationFailed, JointImpulses, JointOrphaned,
-    JointRemovalFailed, JoltDiagnostics, JoltEntities, JoltWorld, PhysicsStep, PhysicsSystems,
-    StepEvents, UnsupportedBreakable,
+    JointRemovalFailed, JoltDiagnostics, JoltEntities, JoltWorld, PhysicsInterpolation,
+    PhysicsStep, PhysicsSystems, RigidBody, StepEvents, UnsupportedBreakable,
 };
 
 use super::{
@@ -49,6 +49,18 @@ impl Recording {
             bits,
         });
     }
+}
+
+/// The `Transform` pose bits of every interpolated entity as the recorder saw them after the last
+/// tick, when they equal the native pose.
+#[derive(Resource, Default)]
+struct TickPoses(BTreeMap<Entity, [u32; 7]>);
+
+/// A `Transform`'s translation and rotation bits.
+fn pose_bits(transform: &Transform) -> [u32; 7] {
+    let t = transform.translation.to_array().map(f32::to_bits);
+    let q = transform.rotation.to_array().map(f32::to_bits);
+    [t[0], t[1], t[2], q[0], q[1], q[2], q[3]]
 }
 
 /// The live body of the entity labelled `label`.
@@ -100,11 +112,16 @@ pub fn vec_bits(v: [f32; 3]) -> Vec<u64> {
     v.map(|c| u64::from(c.to_bits())).to_vec()
 }
 
-/// Builds the child app: bounded pools, the request's job configuration, filler entities, the
-/// recorder and the scene.
+/// Builds the child app: bounded pools, the request's job configuration, an overstep of half a
+/// timestep (every row; physics reads only the timestep, the render fraction is 0.5), filler
+/// entities, the recorder, `PhysicsInterpolation` on every body when the request asks for it,
+/// and the scene.
 pub fn build(request: &Request) -> App {
     let plugins = support::compute_pool_plugins(request.jobs.compute_override());
     let mut app = support::app_from(plugins, request.settings());
+    let mut fixed = app.world_mut().resource_mut::<Time<Fixed>>();
+    let half = fixed.timestep() / 2;
+    fixed.accumulate_overstep(half);
     let pool_threads = ComputeTaskPool::get().thread_num();
     assert_eq!(
         pool_threads,
@@ -127,17 +144,41 @@ pub fn build(request: &Request) -> App {
     recording.meta.pool_threads = pool_threads;
     app.insert_resource(recording)
         .init_resource::<Frames>()
+        .init_resource::<TickPoses>()
         .add_systems(First, count_frame)
+        .add_systems(Update, count_eased)
         .add_systems(
             FixedPostUpdate,
             record.after(PhysicsSystems::Breakables).after(ScenePost),
         );
+    if request.interpolate {
+        // test input only: covers initial, later and detach-created bodies
+        app.add_observer(|on: On<Add<RigidBody>>, mut commands: Commands| {
+            commands.entity(on.entity).try_insert(PhysicsInterpolation);
+        });
+    }
     scenes::install(&mut app, request);
     app
 }
 
 fn count_frame(mut frames: ResMut<Frames>) {
     frames.0 += 1;
+}
+
+/// Counts the updates after which an interpolated `Transform` differs from the pose the recorder
+/// saw after the last tick.
+fn count_eased(
+    transforms: Query<(Entity, &Transform), With<PhysicsInterpolation>>,
+    poses: Res<TickPoses>,
+    mut recording: ResMut<Recording>,
+) {
+    let eased = transforms.iter().any(|(entity, transform)| {
+        poses
+            .0
+            .get(&entity)
+            .is_some_and(|&pose| pose != pose_bits(transform))
+    });
+    recording.meta.eased_frames += u64::from(eased);
 }
 
 /// Messages the recorder reads every tick.
@@ -252,7 +293,13 @@ fn record(
     frames: Res<Frames>,
     mut messages: Messages,
     mut recording: ResMut<Recording>,
+    interpolated: Query<(Entity, &Transform), With<PhysicsInterpolation>>,
+    mut poses: ResMut<TickPoses>,
 ) {
+    poses.0 = interpolated
+        .iter()
+        .map(|(entity, transform)| (entity, pose_bits(transform)))
+        .collect();
     let step = step.get();
     let mut digests = Vec::new();
     let mut labels = Vec::new();
@@ -339,6 +386,11 @@ pub fn run(request: &Request) -> Report {
         .remove_resource::<Recording>()
         .expect("GATE broken: the recording is gone");
     recording.meta.diag = diag;
+    recording.meta.interpolated = app
+        .world_mut()
+        .query_filtered::<(), With<PhysicsInterpolation>>()
+        .iter(app.world())
+        .count() as u64;
     Report {
         request: *request,
         precision: Precision::current(),

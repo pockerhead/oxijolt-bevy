@@ -90,6 +90,14 @@
 //!   only that component gets no input and no readback, until it is inserted again. Absence is
 //!   seen at fixed ticks only: a removal undone before the next fixed tick is not observed.
 //!
+//! # Interpolation
+//!
+//! The fixed tick rate rarely matches the display rate, so a body's `Transform` moves in uneven
+//! jumps. [`PhysicsInterpolation`] opts an entity in to eased rendering: after the fixed loop of a
+//! frame its `Transform` holds the pose between its last two ticks, and before the next fixed loop
+//! the authoritative pose is put back, so Jolt never sees an eased value. Translation and rotation
+//! are eased, scale is untouched, and the render is one tick behind.
+//!
 //! # Joints
 //!
 //! Nine joint components connect two body entities: [`FixedJoint`], [`PointJoint`],
@@ -169,6 +177,7 @@ mod diagnostics;
 mod entities;
 mod error;
 mod events;
+mod interpolation;
 mod jobs;
 mod joint_diagnostics;
 mod joint_impulses;
@@ -210,6 +219,8 @@ pub use error::JoltInitError;
 pub use events::{
     CollisionEnd, CollisionEventsEnabled, CollisionSide, CollisionStart, ImpactEstimate, StepEvents,
 };
+/// Eased rendered poses between physics ticks.
+pub use interpolation::PhysicsInterpolation;
 /// The job system Jolt's jobs run on.
 pub use jobs::JobSystemChoice;
 /// Joint diagnostics: creation and removal failures, orphans and unsupported live edits.
