@@ -21,8 +21,8 @@ use bevy::log::tracing_subscriber::registry::LookupSpan;
 use bevy::prelude::*;
 use oxijolt::{BodyError, BodyId, FixedConstraintSettings, RVec3, Real, ShapeError, WorldSettings};
 use oxijolt_bevy::{
-    Collider, DetachCollider, DetachError, DetachFailed, DetachIsland, FixedJoint, Mass, RigidBody,
-    StableId,
+    Collider, ColliderError, DetachCollider, DetachError, DetachFailed, DetachIsland, FixedJoint,
+    Mass, RigidBody, StableId,
 };
 
 use compounds_support::{
@@ -175,11 +175,9 @@ fn law_8_one_invalid_command_fails_alone() {
     detach(&mut app, c[1]);
     detach(&mut app, c[2]);
     tick(&mut app);
-    // The batch build is in flight; a member of the batch that is not the front becomes scaled.
-    app.world_mut()
-        .get_mut::<Transform>(c[1])
-        .expect("a transform")
-        .scale = Vec3::splat(2.0);
+    // The batch build is in flight; a member of the batch that is not the front gets a
+    // `RigidBody`, which makes it no member (it stays a child: `NotRoot`, no body).
+    app.world_mut().entity_mut(c[1]).insert(RigidBody::Dynamic);
     let committed = commit_ticks(&mut app, &[c[0], c[2]], 4 * LATENCY);
     let failed = failures(&app);
     assert_eq!(
@@ -187,14 +185,7 @@ fn law_8_one_invalid_command_fails_alone() {
             .iter()
             .map(|f| (f.target, f.parent, f.error.clone()))
             .collect::<Vec<_>>(),
-        [(
-            c[1],
-            Some(root),
-            DetachError::ScaledCollider {
-                child: c[1],
-                scale: Vec3::splat(2.0)
-            }
-        )]
+        [(c[1], Some(root), DetachError::NotCompoundChild(c[1]))]
     );
     // The batch is built again without the refused command: one more latency.
     assert_eq!(committed, [Some(LATENCY + 1); 2], "{committed:?}");
@@ -658,7 +649,7 @@ fn law_8_a_replaced_root_collider_does_not_widen_the_certificate() {
         assert!(
             matches!(
                 f.error,
-                DetachError::Child { child, error: ShapeError::InvalidValue(_) } if child == f.target
+                DetachError::Child { child, error: ColliderError::Shape(ShapeError::InvalidValue(_)) } if child == f.target
             ),
             "refused by its pure build, not after a creation: {f:?}"
         );
@@ -728,7 +719,7 @@ fn law_8_a_massless_remainder_does_not_widen_the_certificate() {
     assert!(
         matches!(
             failed[1].error,
-            DetachError::Child { child, error: ShapeError::InvalidValue(_) } if child == c
+            DetachError::Child { child, error: ColliderError::Shape(ShapeError::InvalidValue(_)) } if child == c
         ),
         "refused by its pure build: {failed:?}"
     );

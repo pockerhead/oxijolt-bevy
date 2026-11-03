@@ -50,11 +50,12 @@ pub enum Scene {
     BreakableTower,
     Compounds,
     MovingCompounds,
+    Hulls,
 }
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 11] = [
+    pub const ALL: [Scene; 12] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
@@ -66,6 +67,7 @@ impl Scene {
         Scene::BreakableTower,
         Scene::Compounds,
         Scene::MovingCompounds,
+        Scene::Hulls,
     ];
 
     pub fn name(self) -> &'static str {
@@ -81,6 +83,7 @@ impl Scene {
             Scene::BreakableTower => "breakable_tower",
             Scene::Compounds => "compounds",
             Scene::MovingCompounds => "moving_compounds",
+            Scene::Hulls => "hulls",
         }
     }
 

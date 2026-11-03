@@ -14,11 +14,11 @@ use bevy::ecs::message::Message;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Command, EntityCommand};
 use bevy::ecs::world::{EntityWorldMut, World};
-use bevy::math::Vec3;
 use oxijolt::{AnyConstraintId, BodyError, ShapeError};
 
 use crate::components::RigidBody;
 use crate::compound_sync::fixed_child_poses_changed;
+use crate::hulls::ColliderError;
 
 /// Put on a compound root: its children's poses are fixed, so moving a child's `Transform` in
 /// place does not rebuild the compound, and `Prepare` does no work per child for this root while
@@ -50,8 +50,9 @@ pub struct FixedChildPoses;
 /// Detaches one compound child into its own body of motion type `motion`.
 ///
 /// Queue it on the child: `commands.entity(child).queue(DetachCollider { motion })`. The child
-/// must be a direct child collider of a compound body (static, kinematic or dynamic), with unit
-/// scale.
+/// must be a direct child collider of a compound body (static, kinematic or dynamic). A scaled
+/// child becomes a body with that `Transform.scale` and the scaled shape; such a body stays a
+/// leaf ([`CompoundError::ScaledRoot`]).
 ///
 /// The detach runs in the next executed [`PhysicsSystems::Prepare`](crate::PhysicsSystems::Prepare)
 /// whose prepared parent geometry is ready, before the step: the new body is created at the
@@ -300,15 +301,6 @@ pub enum DetachError {
     TargetGone(Entity),
     /// The child is already part of an earlier detach request that has not run yet.
     Overlap(Entity),
-    /// A [`DetachCollider`] child whose `Transform` scale is not exactly `Vec3::ONE`, when the
-    /// command is applied or at any later `Prepare` before the detach runs; bodies are unit-scale.
-    /// Detach it with [`DetachIsland`] instead, which keeps it a scaled compound child.
-    ScaledCollider {
-        /// The child.
-        child: Entity,
-        /// Its scale.
-        scale: Vec3,
-    },
     /// The parent stopped being a compound body while the detach waited: it was despawned, a
     /// `Prepare` ran while it had no `RigidBody` (adding one back later does not restore the
     /// request), or it lost its last child before its body was created. A `RigidBody` removed and
@@ -325,6 +317,10 @@ pub enum DetachError {
     /// its geometry, and refuses every detach (reported as
     /// [`CompoundRebuildFailed`] with [`CompoundError::NotRoot`]), until it loses the `ChildOf`.
     ParentNotRoot,
+    /// The parent's body was created with a `Transform.scale` other than exactly `Vec3::ONE`,
+    /// when the command is applied or at any later `Prepare` before the detach runs. Such a body
+    /// stays a leaf ([`CompoundError::ScaledRoot`]): its children are not in its shape.
+    ScaledRoot,
     /// Constraints use the parent body, so its shape cannot change. Every constraint that names
     /// the parent blocks it, enabled or [`JointDisabled`](crate::JointDisabled). Remove the joint
     /// entities and queue the command again, in the same update or later: the next `Prepare`
@@ -336,12 +332,14 @@ pub enum DetachError {
     /// creation order that does) is refused; it is decided when the batch is built, so it stays
     /// refused even if a creation failure later leaves a child.
     EmptyParent,
-    /// A child's shape could not be built into the new geometry (for example an invalid scale).
+    /// A child's shape could not be built into the new geometry (for example an invalid scale, or
+    /// a convex hull that cannot be built).
     Child {
         /// The child.
         child: Entity,
-        /// oxijolt's error.
-        error: ShapeError,
+        /// Why its shape could not be built; oxijolt's error is
+        /// [`ColliderError::Shape`](crate::ColliderError::Shape).
+        error: ColliderError,
     },
     /// oxijolt refused the new body, for example a dynamic body below
     /// [`limits::MIN_MASS`](oxijolt::limits::MIN_MASS).
@@ -379,16 +377,16 @@ impl fmt::Display for DetachError {
             ),
             Self::TargetGone(entity) => write!(f, "{entity} does not exist"),
             Self::Overlap(entity) => write!(f, "{entity} is already in a pending detach"),
-            Self::ScaledCollider { child, scale } => write!(
-                f,
-                "{child} has scale {scale}; a detached body must be unit-scale"
-            ),
             Self::UsedByConstraint(blockers) => {
                 write!(f, "{} constraint(s) use the parent body", blockers.len())
             }
             Self::ParentGone => write!(f, "the parent stopped being a compound body"),
             Self::ParentNotCreated => write!(f, "the parent has no body and cannot get one"),
             Self::ParentNotRoot => write!(f, "the parent has a ChildOf; bodies are roots only"),
+            Self::ScaledRoot => write!(
+                f,
+                "the parent's body was created scaled; a scaled body has no compound children"
+            ),
             Self::EmptyParent => write!(f, "the parent would keep no child"),
             Self::Child { child, error } => write!(f, "child {child}: {error}"),
             Self::Native(error) => write!(f, "oxijolt refused the new body: {error}"),
@@ -438,12 +436,13 @@ pub enum CompoundError {
     /// geometry.
     EmptyParent,
     /// A child's shape could not be built (for example a zero, non-finite or, for a sphere,
-    /// non-uniform scale); the whole geometry is refused.
+    /// non-uniform scale, or a convex hull that cannot be built); the whole geometry is refused.
     Child {
         /// The child.
         child: Entity,
-        /// oxijolt's error.
-        error: ShapeError,
+        /// Why its shape could not be built; oxijolt's error is
+        /// [`ColliderError::Shape`](crate::ColliderError::Shape).
+        error: ColliderError,
     },
     /// The child has no `Transform`, so its pose in the compound is unknown.
     MissingTransform(Entity),
@@ -464,6 +463,14 @@ pub enum CompoundError {
     /// [`JoltEntities::collider_of`](crate::JoltEntities::collider_of) can return an entity that no
     /// longer exists.
     NotRoot,
+    /// The body was created with a `Transform.scale` other than exactly `Vec3::ONE` (a scaled
+    /// leaf body, or a body detached from a scaled child) and gained children. A compound body
+    /// is unit-scale, so it stays a leaf: it keeps its scaled shape, its children are not in
+    /// it, and every detach of them is refused with [`DetachError::ScaledRoot`]. Reported once
+    /// while it has children; resetting its `Transform.scale` does not change the body. Remove
+    /// the children, or remove and insert `RigidBody` again to create a new body from the
+    /// current inputs.
+    ScaledRoot,
 }
 
 impl fmt::Display for CompoundError {
@@ -478,6 +485,10 @@ impl fmt::Display for CompoundError {
             }
             Self::Native(error) => write!(f, "oxijolt refused the new shape: {error}"),
             Self::NotRoot => write!(f, "the body has a ChildOf; bodies are roots only"),
+            Self::ScaledRoot => write!(
+                f,
+                "the body was created scaled; a compound body must be unit-scale"
+            ),
         }
     }
 }
@@ -485,7 +496,8 @@ impl fmt::Display for CompoundError {
 impl Error for CompoundError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Child { error, .. } | Self::Compound(error) => Some(error),
+            Self::Child { error, .. } => Some(error),
+            Self::Compound(error) => Some(error),
             Self::Native(error) => Some(error),
             _ => None,
         }

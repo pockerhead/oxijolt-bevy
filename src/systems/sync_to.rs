@@ -137,7 +137,7 @@ pub(crate) fn sync_to_physics(
             let scale = bits3(transform.scale);
             if scale != sync.scale {
                 sync.scale = scale;
-                if transform.scale != Vec3::ONE {
+                if scale != sync.created_scale {
                     report(BodyInputError::UnsupportedScale(transform.scale));
                 }
             }

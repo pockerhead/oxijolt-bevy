@@ -493,7 +493,7 @@ fn corpus(substeps: u32) {
         "ParentNotRoot",
         "TargetGone",
         "DestinationNotEmpty",
-        "ScaledCollider",
+        "Child",
         "Native",
     ] {
         assert!(

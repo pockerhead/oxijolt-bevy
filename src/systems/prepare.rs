@@ -15,7 +15,7 @@ use bevy::time::{Fixed, Time};
 use bevy::transform::components::Transform;
 use oxijolt::{BodySettings, Shape};
 
-use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
+use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, ShapeRef, StableId};
 use crate::compound_sync::CompoundRoot;
 use crate::convert::{quat_to_jolt, translation_to_jolt, vec3_to_jolt};
 use crate::diagnostics::{
@@ -23,9 +23,11 @@ use crate::diagnostics::{
 };
 use crate::engine::{
     BodyRequest, CompoundRevision, CreationError, CreationObject, Engine, NativeObject, OrderKey,
-    PrepareReport, RemovalError,
+    PrepareReport, RemovalError, SpawnSeq,
 };
-use crate::ownership::{BodyHandle, BodySync, CreationFailed, CreationSignature, SpawnOrder};
+use crate::ownership::{
+    BodyHandle, BodySync, ColliderGeneration, CreationFailed, CreationSignature, SpawnOrder,
+};
 use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsPaused, PhysicsStep, StepConfig, TickPlan};
@@ -33,6 +35,7 @@ use crate::systems::prepare_breakables::{BreakableEntities, StaleBreakables, syn
 use crate::systems::prepare_compounds::{
     CompoundQueries, apply_compound_outcomes, prepare_compounds,
 };
+use crate::systems::prepare_hulls::{Waiting, admit_and_reconcile, end_records, record_waiting};
 use crate::systems::prepare_joint_solver::{SolverJoints, StaleSolverJoints, sync_joint_solver};
 use crate::systems::prepare_joints::{
     JointCandidates, LiveJoints, apply_joint_outcomes, gather_joints, record_joint_diagnostics,
@@ -82,6 +85,7 @@ pub(crate) type Candidates = QueryState<
         Has<ChildOf>,
         Option<&'static CreationFailed>,
         PropertyQuery,
+        Option<&'static ColliderGeneration>,
     ),
     (Without<BodyHandle>, Without<CompoundRoot>),
 >;
@@ -141,6 +145,9 @@ pub(crate) fn prepare(
         .collect();
     let mut requests = mem::take(&mut compound.bodies);
     let mut rejections = mem::take(&mut compound.rejections);
+    let invalidated = admit_and_reconcile(world, physics_step);
+    let mut waiting = Vec::new();
+    let hulls = world.resource::<JoltWorld>().hulls();
     for (
         entity,
         motion,
@@ -153,6 +160,7 @@ pub(crate) fn prepare(
         has_parent,
         failed,
         properties,
+        generation,
     ) in candidates.iter(world)
     {
         let signature = creation_signature(
@@ -168,10 +176,38 @@ pub(crate) fn prepare(
         if failed.is_some_and(|failed| failed.0 == signature) {
             continue;
         }
+        let shape = match collider.shape_ref() {
+            ShapeRef::Ready(shape) => Arc::clone(shape),
+            ShapeRef::Hull(source) => {
+                let spawn = match precheck(order, has_parent, (transform, linear, angular)) {
+                    Ok((spawn, ..)) => spawn,
+                    Err(error) => {
+                        rejections.push((entity, signature, error));
+                        continue;
+                    }
+                };
+                if !hulls.is_ready(source.id()) {
+                    waiting.push(Waiting {
+                        entity,
+                        source: Arc::clone(source),
+                        generation: generation.map_or(0, |g| g.0),
+                        spawn,
+                    });
+                    continue;
+                }
+                match source.resolve() {
+                    Ok(shape) => shape,
+                    Err(error) => {
+                        rejections.push((entity, signature, BodyCreationError::Collider(error)));
+                        continue;
+                    }
+                }
+            }
+        };
         match attempt(
             entity,
             *motion,
-            (collider.shape(), None),
+            (&shape, None),
             (transform, linear, angular),
             order,
             stable,
@@ -185,6 +221,7 @@ pub(crate) fn prepare(
             Attempt::Rejected(error) => rejections.push((entity, signature, error)),
         }
     }
+    record_waiting(world, waiting, physics_step, latency);
 
     let mut joints = gather_joints(world, joint_candidates, &compound.incoming);
 
@@ -211,11 +248,13 @@ pub(crate) fn prepare(
     };
     log_detach_profile(&report);
 
+    let mut ended = Vec::new();
     for &(owner, id) in &report.created_bodies {
         let Some((entity, signature)) = owners.get(&owner) else {
             continue;
         };
         let entity = *entity;
+        ended.push(entity);
         match world.get_entity_mut(entity) {
             Ok(mut entity) => {
                 entity
@@ -238,7 +277,7 @@ pub(crate) fn prepare(
 
     let compound_messages = apply_compound_outcomes(world, compound, &report);
 
-    let mut creation_failed = Vec::new();
+    let mut creation_failed = invalidated;
     for failure in &report.creation_failures {
         if failure.object != CreationObject::Body {
             continue;
@@ -263,12 +302,14 @@ pub(crate) fn prepare(
         }
     }
     for (entity, signature, error) in rejections {
+        ended.push(entity);
         if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
             entity_mut.insert(CreationFailed(signature));
         }
         warn!("body of {entity} was not created: {error}");
         creation_failed.push(BodyCreationFailed { entity, error });
     }
+    end_records(world, ended);
 
     let failures: Vec<BodyRemovalFailure> = report
         .removal_failures
@@ -394,6 +435,37 @@ pub(crate) fn creation_signature(
     }
 }
 
+/// The checks of a candidate that need no shape: a spawn order, no parent, and the pose and
+/// velocity components, which it returns.
+fn precheck<'a>(
+    order: &SpawnOrder,
+    has_parent: bool,
+    (transform, linear, angular): Motion<'a>,
+) -> Result<
+    (
+        SpawnSeq,
+        &'a Transform,
+        &'a LinearVelocity,
+        &'a AngularVelocity,
+    ),
+    BodyCreationError,
+> {
+    let Some(seq) = order.0 else {
+        return Err(BodyCreationError::MissingSpawnOrder);
+    };
+    if has_parent {
+        return Err(BodyCreationError::NotRoot);
+    }
+    let (Some(transform), Some(linear), Some(angular)) = (transform, linear, angular) else {
+        return Err(BodyCreationError::MissingComponents {
+            transform: transform.is_none(),
+            linear_velocity: linear.is_none(),
+            angular_velocity: angular.is_none(),
+        });
+    };
+    Ok((seq, transform, linear, angular))
+}
+
 /// The creation request for one candidate, or why it cannot be created. `shape` is the body's
 /// shape with the compound revision it belongs to, if any.
 #[expect(
@@ -410,22 +482,31 @@ pub(crate) fn attempt(
     has_parent: bool,
     properties: &ResolvedProperties,
 ) -> Attempt {
-    let Some(seq) = order.0 else {
-        return Attempt::Rejected(BodyCreationError::MissingSpawnOrder);
-    };
-    if has_parent {
-        return Attempt::Rejected(BodyCreationError::NotRoot);
-    }
-    let (Some(transform), Some(linear), Some(angular)) = (transform, linear, angular) else {
-        return Attempt::Rejected(BodyCreationError::MissingComponents {
-            transform: transform.is_none(),
-            linear_velocity: linear.is_none(),
-            angular_velocity: angular.is_none(),
-        });
-    };
-    if transform.scale != Vec3::ONE {
+    let (seq, transform, linear, angular) =
+        match precheck(order, has_parent, (transform, linear, angular)) {
+            Ok(checked) => checked,
+            Err(error) => return Attempt::Rejected(error),
+        };
+    // A compound body is unit-scale; a leaf body gets its shape scaled.
+    let scaled;
+    let shape = if transform.scale == Vec3::ONE {
+        shape
+    } else if compound.is_some() {
         return Attempt::Rejected(BodyCreationError::UnsupportedScale(transform.scale));
-    }
+    } else {
+        match Shape::new_scaled(shape, vec3_to_jolt(transform.scale)) {
+            Ok(shape) => {
+                scaled = Arc::new(shape);
+                &scaled
+            }
+            Err(error) => {
+                return Attempt::Rejected(BodyCreationError::InvalidScale {
+                    scale: transform.scale,
+                    error,
+                });
+            }
+        }
+    };
     let settings = match motion {
         RigidBody::Static => BodySettings::new_static(),
         RigidBody::Dynamic => BodySettings::new_dynamic(),

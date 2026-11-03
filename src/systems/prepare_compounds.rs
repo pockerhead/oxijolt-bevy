@@ -9,8 +9,8 @@
 //!    no build and get no shape commit. Nothing else is scanned, so an unchanged world of roots
 //!    with `FixedChildPoses` costs no work per child;
 //! 2. queued detach commands are validated against the fresh membership, and every detach queued
-//!    on a root is checked again (target, members, scale, parent motion, destination); each
-//!    invalid one is refused by target, the others stay;
+//!    on a root is checked again (target, members, scaled parent, parent motion, destination);
+//!    each invalid one is refused by target, the others stay;
 //! 3. every rescanned root whose wanted geometry changed requests one build on
 //!    `AsyncComputeTaskPool`, eligible at `PhysicsStep + latency`. A root with a body and queued
 //!    detaches requests one batch build for all of them, keyed by each target's `(key, spawn)`
@@ -37,10 +37,11 @@ use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures::check_ready;
 use bevy::transform::components::Transform;
 
-use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
+use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, ShapeRef, StableId};
 use crate::compound_sync::{
     Build, BuildInputs, Built, CompoundMember, CompoundRoot, DirtyCompounds, LeafInput,
-    MemberInput, Snapshot, UNKNOWN_DESC, Wanted, WatchedPose, build, is_held, member_parent,
+    MemberInput, Snapshot, UNKNOWN_DESC, Wanted, WatchedPose, build, hull_sources, is_held,
+    is_scaled_root, member_parent,
 };
 use crate::compounds::{
     CompoundError, CompoundRebuildFailed, DetachError, DetachFailed, DetachQueue, DetachRequest,
@@ -58,6 +59,7 @@ use crate::systems::prepare_detach::{
     AdmittedBatch, PendingDetach, apply_batch, detach_error, public_blockers, queue_batch,
     revalidate, validate_detaches,
 };
+use crate::systems::prepare_hulls::mark_built_ready;
 
 /// Watched members whose `Transform` changed since the last `Prepare`. Every other compound input
 /// is pushed into [`DirtyCompounds`] by hooks and observers.
@@ -254,7 +256,7 @@ fn refresh(world: &mut World, root: Entity, scanned: &mut usize) {
                 entity: child,
                 order: (OrderKey::new(stable, seq), seq),
                 desc: collider.desc_bits(),
-                shape: Arc::clone(collider.shape()),
+                shape: collider.shape_ref().clone(),
                 pose: child_ref.get::<Transform>().copied(),
             });
         }
@@ -262,10 +264,11 @@ fn refresh(world: &mut World, root: Entity, scanned: &mut usize) {
     members.sort_by_key(|member| member.order);
 
     let current_leaf = || {
-        entity.get::<Collider>().map(|collider| LeafInput {
+        let collider = entity.get::<Collider>()?;
+        Some(LeafInput {
             entity: root,
             desc: collider.desc_bits(),
-            shape: Arc::clone(collider.shape()),
+            shape: collider.shape_ref().clone(),
         })
     };
     let (leaf, old) = match world.get::<CompoundRoot>(root) {
@@ -284,13 +287,18 @@ fn refresh(world: &mut World, root: Entity, scanned: &mut usize) {
                 Some(id) => {
                     let engine = world.resource::<JoltWorld>().engine();
                     match (engine.shape_of(id), current_leaf()) {
+                        // An uncooked hull cannot be the body's shape: unknown, conservatively.
                         (Some(shape), Some(leaf)) => Some(LeafInput {
-                            desc: if Arc::ptr_eq(shape, &leaf.shape) {
+                            desc: if leaf
+                                .shape
+                                .cooked()
+                                .is_some_and(|cooked| Arc::ptr_eq(shape, &cooked))
+                            {
                                 leaf.desc
                             } else {
                                 UNKNOWN_DESC
                             },
-                            shape: Arc::clone(shape),
+                            shape: ShapeRef::Ready(Arc::clone(shape)),
                             ..leaf
                         }),
                         _ => None,
@@ -399,10 +407,12 @@ fn refuse_invalid(world: &mut World, root: Entity, batch: &mut CompoundBatch) ->
 /// differs from the last request and from the geometry it has. An unresolved batch build whose
 /// members are unchanged and whose requests are all still queued is kept: newcomers wait for the
 /// next batch. A held root requests nothing, drops its waiting builds and reports
-/// [`CompoundError::NotRoot`] once per hold.
+/// [`CompoundError::NotRoot`] once per hold. A root whose body was created scaled requests
+/// nothing either and reports [`CompoundError::ScaledRoot`] once while it has members.
 fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut CompoundBatch) {
     let has_handle = world.get::<BodyHandle>(root).is_some();
     let held = is_held(world, root);
+    let scaled = is_scaled_root(world, root);
     // The batch, each request keyed by its target's `(key, spawn)` read now.
     let mut detaches: Vec<(DetachRequest, (OrderKey, SpawnSeq))> =
         match world.get::<CompoundRoot>(root) {
@@ -430,6 +440,26 @@ fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut
         return;
     }
     if held_reported {
+        state.reported = None;
+    }
+    let scaled_reported = matches!(state.reported, Some((_, CompoundError::ScaledRoot)));
+    if scaled {
+        state.wanted = None;
+        if state.snapshot.members.is_empty() {
+            // The body keeps its leaf shape; a later child is reported again.
+            if scaled_reported {
+                state.reported = None;
+            }
+        } else if !scaled_reported {
+            state.reported = Some((state.revision, CompoundError::ScaledRoot));
+            batch.rebuild_failed.push(CompoundRebuildFailed {
+                parent: root,
+                error: CompoundError::ScaledRoot,
+            });
+        }
+        return;
+    }
+    if scaled_reported {
         state.reported = None;
     }
     if detaches.is_empty() {
@@ -520,6 +550,8 @@ fn admit(
 ) {
     let mut admitted = Vec::new();
     let mut retry = Vec::new();
+    // The hull sources of the chosen builds: built, so ready in this world from now on.
+    let mut sources = Vec::new();
     for &(order, root) in ordered {
         let Some(mut state) = world.get_mut::<CompoundRoot>(root) else {
             continue;
@@ -548,6 +580,7 @@ fn admit(
         let Some(mut chosen) = chosen else {
             continue;
         };
+        sources.extend(hull_sources(&chosen.inputs.snapshot).cloned());
         let ready = chosen
             .task
             .as_mut()
@@ -622,6 +655,7 @@ fn admit(
         }
     }
     world.resource_mut::<DirtyCompounds>().0.extend(retry);
+    mark_built_ready(world, sources);
     for admitted in admitted {
         queue_batch(world, admitted, batch);
     }

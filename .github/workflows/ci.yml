@@ -515,7 +515,7 @@ jobs:
             law_8_despawning_a_root_removes_its_body_and_children \
             law_8_contacts_name_the_child_collider_on_either_body_side \
             law_8_a_joint_to_a_compound_child_is_created_when_the_child_detaches \
-            law_8_a_detach_whose_child_is_scaled_while_it_waits_is_refused \
+            law_8_a_detach_whose_child_is_scaled_while_it_waits_commits_scaled \
             law_8_a_detach_queued_before_the_parent_has_a_body_runs_after_its_creation; do
             bash ci/exact-test.sh "$name" --test law_compounds_lifecycle || exit 1
           done
@@ -630,6 +630,56 @@ jobs:
             law_9_rejected_timestep_freezes_resets_and_recovers; do
             bash ci/exact-test.sh "$name" --test law_interpolation_pauses || exit 1
           done
+
+      - name: Law convex hulls
+        run: |
+          for name in hulls::tests::hull_resolve_publishes_one_arc \
+            hulls::tests::hull_bytes_equal_across_threads_and_order \
+            hulls::tests::thickness_equality_passes_next_up_fails \
+            hulls::tests::default_radius_keeps_native_clamp \
+            systems::prepare_hulls::tests::hull_world_prunes_dead_sources \
+            compound_sync::tests::certificate_hull_aabb_corner; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+          for name in law_hulls_constructor_errors_are_typed \
+            law_hulls_radius_equality_ignores_redundant_points \
+            law_hulls_radius_rule_measures_face_widths_only \
+            law_hulls_cook_errors_reach_the_body_once \
+            law_hulls_leaf_appears_at_first_sight_plus_latency \
+            law_hulls_a_paused_world_waits_but_still_invalidates \
+            law_hulls_mass_and_inertia_come_from_the_shape \
+            law_hulls_compound_children_appear_at_request_plus_latency \
+            law_hulls_compound_child_errors_are_typed; do
+            bash ci/exact-test.sh "$name" --test law_hulls || exit 1
+          done
+          for name in law_hulls_despawn_while_cooking_invalidates_once \
+            law_hulls_replaced_collider_invalidates_once \
+            law_hulls_rigid_body_removed_and_added_invalidates_once \
+            law_hulls_gaining_children_invalidates_once \
+            law_hulls_rejected_inputs_end_the_request_once \
+            law_hulls_edits_while_cooking_keep_the_request \
+            law_hulls_a_rejected_value_restored_while_waiting_still_ends_the_request \
+            law_hulls_two_consumers_one_invalidated_one_committed \
+            law_hulls_compound_child_edits_while_cooking_end_once_per_revision; do
+            bash ci/exact-test.sh "$name" --test law_hulls_lifecycle || exit 1
+          done
+          for name in law_hulls_scaled_mass_and_inertia_come_from_the_scaled_shape \
+            law_hulls_invalid_scales_are_typed \
+            scaled_root_refuses_build_and_detach \
+            law_hulls_scaled_children_detach_with_their_scale \
+            law_hulls_scale_returned_to_its_creation_value_is_silent \
+            law_hulls_fixed_child_poses_detach_takes_the_published_scale; do
+            bash ci/exact-test.sh "$name" --test law_hulls_scale || exit 1
+          done
+          for name in law_hulls_clones_share_one_cook_per_world \
+            law_hulls_apps_sharing_a_collider_are_isolated \
+            law_hulls_a_shared_failure_is_reported_per_world \
+            law_hulls_a_compound_of_hulls_another_app_cooked_waits_its_own_latency; do
+            bash ci/exact-test.sh "$name" --test law_hulls_worlds || exit 1
+          done
+
+      - name: Example convex_hulls
+        run: cargo run --locked --example convex_hulls
 
       - name: Example interpolation
         run: cargo run --locked --example interpolation

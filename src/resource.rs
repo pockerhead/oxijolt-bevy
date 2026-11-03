@@ -6,6 +6,7 @@ use bevy::ecs::resource::Resource;
 use oxijolt::PhysicsWorld;
 
 use crate::engine::Engine;
+use crate::systems::prepare_hulls::HullWorld;
 
 /// The physics world of the app, inserted by [`JoltPlugin`](crate::JoltPlugin) when it is built.
 ///
@@ -26,11 +27,25 @@ use crate::engine::Engine;
 #[derive(Resource, Debug)]
 pub struct JoltWorld {
     engine: Engine,
+    hulls: HullWorld,
 }
 
 impl JoltWorld {
     pub(crate) fn new(engine: Engine) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            hulls: HullWorld::default(),
+        }
+    }
+
+    /// Which convex hulls this world has waited for, and the body requests that wait.
+    pub(crate) fn hulls(&self) -> &HullWorld {
+        &self.hulls
+    }
+
+    /// Mutable access to the hull state, for `Prepare`.
+    pub(crate) fn hulls_mut(&mut self) -> &mut HullWorld {
+        &mut self.hulls
     }
 
     /// The engine that owns the world.

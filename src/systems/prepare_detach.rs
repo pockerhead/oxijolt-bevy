@@ -22,7 +22,7 @@ use oxijolt::{BodyError, BodyId, BodySettings, ShapeError};
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
 use crate::compound_sync::{
     BuiltBatch, CompoundMember, CompoundRoot, DirtyCompounds, ISLAND_REVISION, MemberInput,
-    Snapshot, WatchedPose, is_held, member_parent,
+    Snapshot, WatchedPose, is_held, is_scaled_root, member_parent,
 };
 use crate::compounds::{
     CompoundError, ConstraintBlocker, DetachError, DetachFailed, DetachQueue, DetachRequest,
@@ -60,6 +60,9 @@ pub(crate) struct PendingOutput {
     pub(crate) island: Option<(Snapshot, Arc<CompoundRevision>)>,
     /// The new body's resolved properties.
     pub(crate) properties: ResolvedProperties,
+    /// The new body's `Transform.scale`: the target's scale in the snapshot the batch was built
+    /// from (its shape is already scaled by it), `Vec3::ONE` for an island.
+    pub(crate) scale: Vec3,
 }
 
 /// Validates the queued detach commands in command-apply order and hands the valid ones to their
@@ -169,17 +172,8 @@ fn check_detach(
     if is_held(world, parent) {
         return Err((Some(parent), DetachError::ParentNotRoot));
     }
-    if let DetachRequest::Collider { child, .. } = request
-        && let Some(scale) = world.get::<Transform>(*child).map(|t| t.scale)
-        && scale != Vec3::ONE
-    {
-        return Err((
-            Some(parent),
-            DetachError::ScaledCollider {
-                child: *child,
-                scale,
-            },
-        ));
+    if is_scaled_root(world, parent) {
+        return Err((Some(parent), DetachError::ScaledRoot));
     }
     if world.get::<RigidBody>(parent).is_none() {
         return Err((Some(parent), DetachError::NotCompoundChild(children[0])));
@@ -216,22 +210,15 @@ pub(crate) fn revalidate(
     if is_held(world, root) {
         return Some(DetachError::ParentNotRoot);
     }
-    let member = |child: Entity| members.get(&child).copied();
+    if is_scaled_root(world, root) {
+        return Some(DetachError::ScaledRoot);
+    }
     if let Some(child) = request
         .children()
         .into_iter()
-        .find(|&child| member(child).is_none())
+        .find(|child| !members.contains_key(child))
     {
         return Some(DetachError::NotCompoundChild(child));
-    }
-    if let DetachRequest::Collider { child, .. } = request
-        && let Some(scale) = member(*child).and_then(|m| m.pose).map(|pose| pose.scale)
-        && scale != Vec3::ONE
-    {
-        return Some(DetachError::ScaledCollider {
-            child: *child,
-            scale,
-        });
     }
     match request {
         DetachRequest::Island { destination, .. } if !is_empty_destination(world, *destination) => {
@@ -297,12 +284,19 @@ pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mu
             continue;
         };
         let settings = properties.apply(new_settings(motion), motion);
-        let island = match &output.shape {
+        let (island, scale) = match &output.shape {
             DetachShape::Island(revision) => {
                 let children: BTreeSet<Entity> = request.children().into_iter().collect();
-                Some((snapshot.only(&children), Arc::clone(revision)))
+                (
+                    Some((snapshot.only(&children), Arc::clone(revision))),
+                    Vec3::ONE,
+                )
             }
-            DetachShape::Leaf(_) => None,
+            DetachShape::Leaf(_) => {
+                let pose = snapshot.members.iter().find(|m| m.entity == target);
+                let scale = pose.and_then(|m| m.pose).map_or(Vec3::ONE, |p| p.scale);
+                (None, scale)
+            }
         };
         outputs.push(DetachOutput {
             owner: target.to_bits(),
@@ -318,6 +312,7 @@ pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mu
             request,
             island,
             properties,
+            scale,
         });
     }
     let mut failed: Vec<(Entity, DetachError)> = gone
@@ -402,15 +397,16 @@ pub(crate) fn detach_error(error: CompoundError, target: Entity) -> DetachError 
         CompoundError::Child { child, error } => DetachError::Child { child, error },
         CompoundError::MissingTransform(child) => DetachError::Child {
             child,
-            error: ShapeError::InvalidValue("the child has no Transform"),
+            error: ShapeError::InvalidValue("the child has no Transform").into(),
         },
         CompoundError::Compound(error) => DetachError::Child {
             child: target,
-            error,
+            error: error.into(),
         },
         CompoundError::UsedByConstraint(blockers) => DetachError::UsedByConstraint(blockers),
         CompoundError::Native(error) => DetachError::Native(error),
         CompoundError::NotRoot => DetachError::ParentNotRoot,
+        CompoundError::ScaledRoot => DetachError::ScaledRoot,
     }
 }
 
@@ -465,7 +461,7 @@ pub(crate) fn apply_batch(
             CompoundCommitError::Native(error) => DetachError::Native(*error),
             CompoundCommitError::Remainder(error) => DetachError::Child {
                 child: target,
-                error: *error,
+                error: (*error).into(),
             },
             // Not a refusal of the request: it is built again at the next `Prepare`.
             CompoundCommitError::MissingBody
@@ -595,7 +591,7 @@ fn apply_output(world: &mut World, detach: &PendingOutput, outcome: &DetachOutco
     let transform = Transform {
         translation: translation_from_jolt(position),
         rotation: quat_from_jolt(rotation),
-        scale: Vec3::ONE,
+        scale: detach.scale,
     };
     let motion = detach.request.motion();
     let target = detach.request.target();

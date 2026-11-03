@@ -9,7 +9,7 @@ use std::error::Error;
 
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
-use oxijolt::{BodyError, BodySettings, PhysicsWorld, Shape, WorldSettings};
+use oxijolt::{BodyError, BodySettings, PhysicsWorld, Shape, ShapeError, WorldSettings};
 use oxijolt_bevy::{
     AngularVelocity, BodyCreationError, BodyCreationFailed, Collider, JoltDiagnostics,
     JoltSettings, JoltWorld, LinearVelocity, PhysicsPaused, PhysicsStep, RigidBody, StableId,
@@ -40,9 +40,23 @@ fn ball(at: Vec3) -> (RigidBody, Collider, Transform) {
     )
 }
 
-fn scaled_ball(at: Vec3, scale: f32) -> (RigidBody, Collider, Transform) {
+/// A ball stretched along Y by `stretch`: a sphere scales only uniformly, so its creation is
+/// refused.
+fn stretched_ball(at: Vec3, stretch: f32) -> (RigidBody, Collider, Transform) {
     let (motion, collider, transform) = ball(at);
-    (motion, collider, transform.with_scale(Vec3::splat(scale)))
+    (motion, collider, transform.with_scale(stretched(stretch)))
+}
+
+fn stretched(stretch: f32) -> Vec3 {
+    Vec3::new(1.0, stretch, 1.0)
+}
+
+/// The refusal of a stretched ball.
+fn invalid_scale(stretch: f32) -> BodyCreationError {
+    BodyCreationError::InvalidScale {
+        scale: stretched(stretch),
+        error: ShapeError::InvalidValue("scale is not valid for this shape"),
+    }
 }
 
 fn spawn_ball(app: &mut App, at: Vec3) -> Entity {
@@ -333,12 +347,9 @@ fn unsupported_scale_and_child_bodies_are_rejected_until_corrected() -> TestResu
             .collect()
     };
 
-    let scaled = app.world_mut().spawn(scaled_ball(Vec3::ZERO, 2.0)).id();
+    let scaled = app.world_mut().spawn(stretched_ball(Vec3::ZERO, 2.0)).id();
     step(&mut app, 1, 1);
-    let rejected = [(
-        scaled,
-        BodyCreationError::UnsupportedScale(Vec3::splat(2.0)),
-    )];
+    let rejected = [(scaled, invalid_scale(2.0))];
     assert_eq!(errors(&app), rejected);
     for _ in 0..2 {
         step(&mut app, 1, 1);
@@ -366,14 +377,17 @@ fn unsupported_scale_and_child_bodies_are_rejected_until_corrected() -> TestResu
     assert!(body_of(&mut app, child).is_some());
     assert_eq!(errors(&app).len(), 2);
 
-    let again = app.world_mut().spawn(scaled_ball(Vec3::X * 10.0, 3.0)).id();
+    let again = app
+        .world_mut()
+        .spawn(stretched_ball(Vec3::X * 10.0, 3.0))
+        .id();
     step(&mut app, 1, 1);
     assert_eq!(errors(&app).len(), 3);
     app.world_mut().entity_mut(again).remove::<RigidBody>();
     app.world_mut().entity_mut(again).insert(RigidBody::Dynamic);
     step(&mut app, 1, 1);
     step(&mut app, 1, 1);
-    let scale_three = (again, BodyCreationError::UnsupportedScale(Vec3::splat(3.0)));
+    let scale_three = (again, invalid_scale(3.0));
     assert_eq!(errors(&app)[2..], [scale_three, scale_three]);
     Ok(())
 }

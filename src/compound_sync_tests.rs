@@ -32,7 +32,7 @@ fn member(entity: Entity, seq: u64, collider: &Collider, pose: Transform) -> Mem
         entity,
         order: key(seq),
         desc: collider.desc_bits(),
-        shape: Arc::clone(collider.shape()),
+        shape: collider.shape_ref().clone(),
         pose: Some(pose),
     }
 }
@@ -55,7 +55,7 @@ fn parent(count: usize, leaf: bool) -> (Snapshot, Vec<Entity>) {
     let leaf = leaf.then(|| LeafInput {
         entity: all[0],
         desc: cube.desc_bits(),
-        shape: Arc::clone(cube.shape()),
+        shape: cube.shape_ref().clone(),
     });
     (Snapshot { leaf, members }, all)
 }
@@ -247,7 +247,8 @@ fn the_planned_remainder_is_the_compound_of_the_remainder_snapshot() {
     let DetachShape::Leaf(shape) = &built.outputs[0].shape else {
         panic!("a leaf shape");
     };
-    assert!(Arc::ptr_eq(shape, &snapshot.members[1].shape));
+    let member_shape = snapshot.members[1].shape.cooked().expect("a primitive");
+    assert!(Arc::ptr_eq(shape, &member_shape));
     assert_eq!(built.outputs[0].local.0, oxijolt::Vec3::new(2.0, 0.0, 0.0));
 }
 
@@ -488,4 +489,121 @@ fn the_capsule_bound_is_the_norm_of_jolts_capsule_box() {
     );
     assert!(is_certified(&at(inside)), "the span just inside the limit");
     assert!(!is_certified(&at(outside)), "one step outside the limit");
+}
+
+/// The certificate's hull bound is the norm of the input points' box corner, not the largest point
+/// norm: Jolt bounds a hull by the box of its points (`ConvexHullShape.cpp`) and a compound child
+/// by that box turned by the child's rotation. The corner tetrahedron `0, kX, kY, kZ` turned so
+/// that `(1, 1, 1)` points along x reaches `k * sqrt(3)` on x, `sqrt(3)` times its largest point
+/// norm `k`. Its bound decides the certificate at the parent's far end, and
+/// every non-empty subset of a small certified hull parent, mirrored and with a massless
+/// primitive mixed in, builds.
+#[test]
+fn certificate_hull_aabb_corner() {
+    let k = 500.0_f32;
+    let tetrahedron =
+        Collider::convex_hull(vec![Vec3::ZERO, Vec3::X * k, Vec3::Y * k, Vec3::Z * k])
+            .expect("the cheap checks pass");
+    let turn = Quat::from_rotation_arc(Vec3::ONE.normalize(), Vec3::X);
+    // The x reach of the turned box `[0, k]^3`, from the child's origin, in `f64`.
+    let reach = (0..8)
+        .map(|corner| {
+            let p = Vec3::new(
+                (corner & 1) as f32,
+                ((corner >> 1) & 1) as f32,
+                ((corner >> 2) & 1) as f32,
+            ) * k;
+            f64::from((turn * p).x)
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    let bound = half_diagonal(tetrahedron.desc_bits());
+    assert!(bound >= reach, "bound {bound} below the box reach {reach}");
+    assert!(
+        reach > 1.7 * f64::from(k),
+        "GATE broken: the turn does not show the box corner ({reach})"
+    );
+
+    let all = entities(1);
+    let at = |t: f32| Snapshot {
+        leaf: None,
+        members: vec![member(
+            all[0],
+            1,
+            &tetrahedron,
+            Transform::from_xyz(t, 0.0, 0.0).with_rotation(turn),
+        )],
+    };
+    let limit = 0.999 * f64::from(MAX_SHAPE_EXTENT);
+    // Jolt's box reaches past the limit, while a radius of the largest point norm would keep
+    // the parent's span inside it.
+    let past = (limit - reach) as f32 + 1.0;
+    let [t, k64] = [past, k].map(f64::from);
+    let span_by_norm = (t + k64).max(0.0) - (t - k64).min(0.0);
+    assert!(
+        t + reach > limit && span_by_norm <= limit,
+        "GATE broken: the sample does not separate the two bounds"
+    );
+    assert!(
+        !is_certified(&at(past)),
+        "a hull whose turned box crosses the limit is certified"
+    );
+    let inside = (limit - bound) as f32 - 1.0;
+    assert!(is_certified(&at(inside)), "a hull inside the limit");
+
+    // A small certified parent of hulls: mirrored, non-uniformly scaled, turned, with a massless
+    // primitive (an `f32` mass of zero) mixed in; every non-empty subset builds.
+    let all = entities(5);
+    let wedge = |twist: f32| {
+        let points: Vec<Vec3> = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.3, 0.2, 0.9),
+        ]
+        .into_iter()
+        .map(|p| Quat::from_rotation_y(twist) * (p * 2.0))
+        .collect();
+        Collider::convex_hull(points).expect("the cheap checks pass")
+    };
+    let massless = Collider::cuboid(Vec3::new(0.5, 1.0e-25, 1.0e-25)).expect("a box");
+    let snapshot = Snapshot {
+        leaf: None,
+        members: vec![
+            member(all[0], 1, &wedge(0.0), Transform::from_xyz(3.0, 0.0, 0.0)),
+            member(
+                all[1],
+                2,
+                &wedge(0.4),
+                Transform::from_xyz(-4.0, 1.0, 0.0).with_scale(Vec3::new(-1.0, 2.0, 0.5)),
+            ),
+            member(
+                all[2],
+                3,
+                &wedge(1.1),
+                Transform::from_xyz(0.0, -2.0, 5.0).with_rotation(turn),
+            ),
+            member(all[3], 4, &massless, Transform::from_xyz(0.0, 9.0, 0.0)),
+            member(
+                all[4],
+                5,
+                &wedge(2.0),
+                Transform::from_xyz(1.0, 1.0, -6.0).with_scale(Vec3::splat(0.25)),
+            ),
+        ],
+    };
+    let parts = parts_of(&snapshot).expect("parts");
+    assert!(certified(&snapshot, &parts, None), "the small hull parent");
+    for mask in 1u32..(1 << parts.len()) {
+        let subset = parts
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| mask & (1 << slot) != 0)
+            .map(|(_, part)| part);
+        assert!(
+            CompoundRevision::from_parts(subset, 1).is_ok(),
+            "subset {mask:#b} of the certified hull parent does not build"
+        );
+    }
 }

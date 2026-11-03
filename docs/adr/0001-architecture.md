@@ -326,9 +326,11 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
   `UnsupportedScale` rejection, because `compound_sub_shape` returns `None` for a scaled compound
   (`shape/scaled.rs` lines 39-41 [src][oj-scaled]). Leaf colliders may be scaled through `Shape::new_scaled`,
   validated: mesh scaling reads every triangle and can fail with `ThinTriangles` (`scaled.rs` lines 23-30
-  [src][oj-scaled]). No shear and no arbitrary hierarchy scale.
+  [src][oj-scaled]). No shear and no arbitrary hierarchy scale. (Amended for convex hulls: every leaf body
+  may be scaled, see *Leaf scale and convex hulls* below.)
 - **Shapes** are `Arc<Shape>` inside `Collider`, with a `ColliderDesc` kept beside it. `Shape` is not `Clone`,
-  is immutable and shareable (`shape.rs` lines 33-40 [src][oj-shape]).
+  is immutable and shareable (`shape.rs` lines 33-40 [src][oj-shape]). (Amended for convex hulls: a hull
+  `Collider` holds its points instead, see below.)
 - **Bounded preparation.** Shape cooking, scaled-mesh validation and compound rebuilds run on
   `AsyncComputeTaskPool`
   ([usages.rs#L67](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs#L67))
@@ -388,7 +390,8 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
 - **Detach** (static compound to bodies, amended in M10): owner-side commands. `DetachCollider` (on the child)
   turns one child into its own body; `DetachIsland { children }` (on an empty destination entity) turns several
   children of one parent into one new compound body at the parent's pose, the children re-parented with their
-  local transforms (scaled children allowed; a `DetachCollider` child must be unit-scale). Admission validates
+  local transforms (scaled children allowed; a `DetachCollider` child keeps its scale, amended for convex
+  hulls; it had to be unit-scale before). Admission validates
   the command against the current membership (typed `DetachError`s) and requests one build carrying both the
   remainder and the new body's shape. At its eligibility tick, in one `Prepare` and before `Step`: prechecks
   without mutation (parent static, unconstrained, remainder non-empty, the remainder built against the
@@ -515,9 +518,71 @@ edit. Scaled compound roots and nested hierarchies wait for later milestones.
 Contact messages and raw batches name the child collider (`CollisionStart::collider1/2`,
 `StepEvents::collider`, `JoltEntities::collider_of`).
 
+**Amended: leaf scale and convex hulls.** Debris of a fractured block is convex, and a game cuts it from a
+small library of pre-generated patterns, so one hull shape is reused by thousands of bodies and children at
+different non-uniform scales.
+- *Leaf scale.* Every leaf body may be scaled: its shape is `Shape::new_scaled(shape, Transform.scale)`
+  (oxijolt `shape/scaled.rs` line 43; a convex hull accepts non-uniform and mirrored scales, and Jolt checks
+  the scaled centre of mass), and an exactly `Vec3::ONE` scale keeps the unscaled shape. A scale the shape
+  refuses is `BodyCreationError::InvalidScale`. Mass and inertia come from the scaled shape. Compound bodies
+  stay unit-scale (`UnsupportedScale`, also for a root that is created as a compound). The creation scale is
+  kept beside the body; a later `Transform.scale` that differs from it is reported once per new value. A body
+  created scaled stays a leaf: if it gains child colliders its shape is not rebuilt (`CompoundError::ScaledRoot`,
+  once per refusal state) and detaches of those children are refused (`DetachError::ScaledRoot`). The rule
+  reads the creation scale, so resetting `Transform.scale` does not lift it. A `DetachCollider` output gets
+  the child's scale from the admitted snapshot in its `Transform.scale` (its shape is already scaled by the
+  build); `DetachError::ScaledCollider` is gone. Rejected: letting a scaled leaf become a scaled compound,
+  because `compound_sub_shape` returns `None` through a scaled compound and child events could not be named.
+- *Hull shapes.* A hull `Collider` holds an `Arc` of one immutable source: the points, the optional explicit
+  radius, a process-unique id (an equality key only: never in a digest or a native order; not a pointer,
+  whose address can come back), the bound below, and a once-set cell with the cooked
+  `Result<Arc<Shape>, ColliderError>`. Cloning the value is the reuse mechanism. Resolving is non-blocking:
+  it takes the published cell, or cooks on the calling thread and publishes unless another thread did first
+  (then that `Arc` wins). Prepare never waits for a worker. Equal points give bit-identical native hulls
+  (`save_binary_state`) on any thread; Jolt sets no denormal flushing anywhere in its sources. Rejected: a
+  public accessor for the native shape (oxijolt has no body shape getter to compare it with) and a cache
+  keyed by point bits (cloning gives the same reuse, deterministic and bounded by the user's own values).
+- *Per-world readiness.* A hull is ready in a `JoltWorld` only once that world waited for it: its first use
+  there (a leaf candidate or a compound build) becomes eligible at `PhysicsStep + compound_latency`, whatever
+  the shared cell holds, and the cook runs on `AsyncComputeTaskPool` only when the cell is empty. At
+  eligibility the cell's shape is taken, or the same pure cook runs inline (`late_hull_cooks`). The worker
+  never touches the world's state. Ready hulls are kept by id as `Weak` entries, pruned in amortised batches;
+  an unchanged world does no hull work per tick. Several Apps in one process that share a `Collider` value
+  therefore create bodies at the same steps as each alone. Without `bevy_tasks/multi_threaded`, `spawn` runs
+  the cook to the end inside `Prepare`; creation steps do not change.
+- *Hull children* are cooked inside the compound build (the build resolves every hull of its snapshot, in
+  order, before `parts_of`), so they appear at request + latency like any build; admission marks the hulls of
+  the chosen build ready for later leaf bodies, a stale build marks nothing. Rejected: a separate hull
+  admission before the build (twice the latency, and a root with `FixedChildPoses` that no edit re-dirties
+  would wait forever).
+- *Extent certificate.* A hull child's radius is the norm of the corner of its input points' bounding box,
+  rounded up. Jolt's bounds of a hull are the box of its kept input points (`ConvexHullShape.cpp` lines
+  153-156), and that box turned by the child's rotation spans at most the corner norm per axis around the
+  child origin. The largest point norm is not a bound: the corner tetrahedron `0, eX, eY, eZ` has a corner
+  norm of √3 and a largest point norm of 1 (`certificate_hull_aabb_corner` turns it near the extent limit).
+- *One outcome per request.* A leaf request that waits for its hull is recorded with the entity's collider
+  generation (bumped by the `Collider` insert hook and the `RigidBody` add hook, so a remove and re-add
+  between two fixed ticks is seen without `RemovedComponents`) and ends with its body, one creation failure,
+  or `BodyCreationError::RequestInvalidated` when the entity is gone, lost `RigidBody` or `Collider`, has
+  another `Collider` or generation, or became a compound root. An invalidation does not mark the signature as
+  failed, so a re-inserted clone is retried. Compound supersession is unchanged: one outcome per parent
+  revision.
+- *Explicit radius.* `convex_hull_with_convex_radius` refuses `2 r > thickness` (the smallest width along the
+  normals of the hull's face planes, face to farthest vertex, over the supporting planes of the input points, in
+  `f64`, O(n⁴) at worst) with `ColliderError::ConvexRadiusTooLarge`, after the native cook succeeds; this
+  mirrors Jolt's first clamp (`ConvexHullShape.cpp` lines 271-287). It is not the true minimal width: a hull
+  thin between two edges (a flat tetrahedron) is not seen, its face widths can be about twice its true width,
+  and Jolt reduces the radius further in its second pass over sharp vertices (lines 291-345). The rule holds
+  under scale: Jolt scales the radius by the smallest absolute scale component, and a diagonal scale shrinks
+  the distance of a vertex from a face plane by no more than that factor. The default constructor keeps Jolt's clamp. One `ColliderError` is the payload of
+  `BodyCreationError::Collider`, `CompoundError::Child` and `DetachError::Child`.
+
 **Gate.** Law 8 (`tests/law_compounds.rs`; moving parents in `tests/law_compounds_moving.rs`,
 `law_compounds_moving_policy.rs` and `law_compounds_moving_waiting.rs`); law 4's corpus includes compound
 children, detach, controlled async readiness and detach from moving parents (scene `moving_compounds`).
+Convex hulls: `tests/law_hulls.rs`, `law_hulls_lifecycle.rs`, `law_hulls_scale.rs` and `law_hulls_worlds.rs`,
+and law 4's scene `hulls` (shared and fresh hulls, scaled and mirrored bodies, a hull compound and a detach,
+the native hull bytes and masses checked after the equality verdict).
 
 ### D7. Interpolation
 

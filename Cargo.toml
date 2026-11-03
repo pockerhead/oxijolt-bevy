@@ -47,5 +47,9 @@ harness = false
 name = "interpolation"
 harness = false
 
+[[bench]]
+name = "hulls"
+harness = false
+
 [lints.rust]
 missing_docs = "warn"

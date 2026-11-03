@@ -24,8 +24,10 @@
 //! The physics frame is Bevy's: Y-up, right-handed, meters and seconds. Gravity is Jolt's own, set
 //! through [`JoltSettings`].
 //!
-//! An entity with a [`RigidBody`] and a [`Collider`] becomes a Jolt body at the next fixed tick and
-//! then moves under Jolt's simulation in `FixedPostUpdate` (see [`PhysicsSystems`]):
+//! An entity with a [`RigidBody`] and a [`Collider`] becomes a Jolt body at the next fixed tick (a
+//! convex hull this world has not cooked yet first waits
+//! [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps) and then moves
+//! under Jolt's simulation in `FixedPostUpdate` (see [`PhysicsSystems`]):
 //!
 //! ```
 //! use bevy::prelude::*;
@@ -56,8 +58,10 @@
 //!
 //! # Bodies
 //!
-//! - A body is a root entity (no `ChildOf`) whose `Transform.scale` is exactly `Vec3::ONE`. Anything
-//!   else is reported as a [`BodyCreationFailed`] message and gets no native body.
+//! - A body is a root entity (no `ChildOf`). A leaf body takes its `Transform.scale` into its native
+//!   shape; a compound body's scale is exactly `Vec3::ONE`. Anything else (a child entity, a scale
+//!   oxijolt refuses, a scaled compound body) is reported as a [`BodyCreationFailed`] message and
+//!   gets no native body.
 //! - Removing the `Transform`, [`LinearVelocity`] or [`AngularVelocity`] before the body exists gives
 //!   one [`BodyCreationFailed`] with `BodyCreationError::MissingComponents`; inserting them again
 //!   retries.
@@ -177,6 +181,7 @@ mod diagnostics;
 mod entities;
 mod error;
 mod events;
+mod hulls;
 mod interpolation;
 mod jobs;
 mod joint_diagnostics;
@@ -219,6 +224,8 @@ pub use error::JoltInitError;
 pub use events::{
     CollisionEnd, CollisionEventsEnabled, CollisionSide, CollisionStart, ImpactEstimate, StepEvents,
 };
+/// The typed errors of colliders: why a convex hull has no native shape.
+pub use hulls::ColliderError;
 /// Eased rendered poses between physics ticks.
 pub use interpolation::PhysicsInterpolation;
 /// The job system Jolt's jobs run on.

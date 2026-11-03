@@ -133,7 +133,7 @@ pub fn install(app: &mut App, request: &Request) {
 
 /// Parks every thread of `AsyncComputeTaskPool` for the rest of the process (a child process of
 /// law 4) and waits until all of them run the parking task.
-fn park_async_pool() {
+pub(super) fn park_async_pool() {
     static PARKED: AtomicUsize = AtomicUsize::new(0);
     let pool = AsyncComputeTaskPool::get();
     let threads = pool.thread_num();

@@ -13,8 +13,8 @@ use bevy::prelude::*;
 use oxijolt::{BodyId, FixedConstraintSettings, SubShapeId};
 use oxijolt_bevy::{
     Collider, CollisionEnd, CollisionEventsEnabled, CollisionStart, CompoundError,
-    CompoundRebuildFailed, DetachCollider, DetachError, DetachFailed, DetachIsland, FixedJoint,
-    JoltEntities, RigidBody, StableId, StepEvents, ownership_report,
+    CompoundRebuildFailed, DetachCollider, DetachFailed, DetachIsland, FixedJoint, JoltEntities,
+    RigidBody, StableId, StepEvents, ownership_report,
 };
 
 use compounds_support::{
@@ -445,7 +445,7 @@ fn waiting_detach(before_edit: u32) -> (App, Entity, Vec<Entity>) {
 }
 
 #[test]
-fn law_8_a_detach_whose_child_is_scaled_while_it_waits_is_refused() {
+fn law_8_a_detach_whose_child_is_scaled_while_it_waits_commits_scaled() {
     // Unedited, the detach runs in the `Prepare` of tick WAIT + 1: an edit after `WAIT` ticks
     // lands on the eligibility tick.
     let (mut app, _, children) = waiting_detach(WAIT);
@@ -461,45 +461,30 @@ fn law_8_a_detach_whose_child_is_scaled_while_it_waits_is_refused() {
     );
 
     for before_edit in 1..=WAIT {
-        let (mut app, root, children) = waiting_detach(before_edit);
+        let (mut app, _, children) = waiting_detach(before_edit);
         let scale = Vec3::splat(2.0);
         app.world_mut()
             .get_mut::<Transform>(children[0])
             .expect("the child has a Transform")
             .scale = scale;
-        ticks(&mut app, 2 * WAIT);
+        let body = until_body(&mut app, children[0], 2 * WAIT + 2);
         let failed = support::collected::<DetachFailed>(&app);
-        assert_eq!(
-            failed.len(),
-            1,
+        assert!(
+            failed.is_empty(),
             "edit after {before_edit} tick(s): {failed:?}"
         );
-        assert_eq!(
-            (failed[0].target, failed[0].parent),
-            (children[0], Some(root))
-        );
-        assert_eq!(
-            failed[0].error,
-            DetachError::ScaledCollider {
-                child: children[0],
-                scale,
-            }
-        );
-        assert_eq!(support::body_of(&mut app, children[0]), None);
-        assert_eq!(body_count(&app), 1);
-        assert_eq!(
-            app.world().get::<ChildOf>(children[0]).map(ChildOf::parent),
-            Some(root)
-        );
+        assert_eq!(body_count(&app), 2);
+        assert_eq!(app.world().get::<ChildOf>(children[0]), None);
         assert_eq!(
             app.world().get::<Transform>(children[0]).map(|t| t.scale),
-            Some(scale)
+            Some(scale),
+            "the body keeps the scale the child had when the detach was built"
         );
-        // The parent keeps the child, at its new scale: the cube's top is at y = 1.
+        // The new body is the scaled cube: its top is at y = 1 (less what it fell in one step).
         let hit = ray(&mut app, [3.0, 10.0, 0.0], Vec3::new(0.0, -20.0, 0.0))
-            .expect("the scaled child is still part of the parent");
-        assert_eq!(hit.collider, Some(children[0]));
-        assert!((hit.distance - 9.0).abs() < 1e-4, "{}", hit.distance);
+            .expect("the detached body is hit");
+        assert_eq!(hit.body, body);
+        assert!((hit.distance - 9.0).abs() < 0.05, "{}", hit.distance);
     }
 }
 

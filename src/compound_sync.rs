@@ -28,11 +28,12 @@ use bevy::transform::components::Transform;
 use oxijolt::Shape;
 use oxijolt::limits::MAX_SHAPE_EXTENT;
 
-use crate::components::{Collider, RigidBody};
+use crate::components::{Collider, RigidBody, ShapeRef};
 use crate::compounds::{CompoundError, DetachError, DetachFailed, DetachQueue, DetachRequest};
 use crate::convert::{quat_to_jolt, vec3_to_jolt};
 use crate::engine::{CompoundPart, CompoundRevision, DetachShape, OrderKey, SpawnSeq};
-use crate::ownership::BodyHandle;
+use crate::hulls::{ColliderError, HullSource};
+use crate::ownership::{BodyHandle, BodySync};
 
 /// The compound membership of a collider: `Some(parent)` while it is a member of the compound of
 /// `parent`. Written only by `Prepare` and the detach commit.
@@ -179,6 +180,17 @@ pub(crate) fn is_held(world: &World, root: Entity) -> bool {
     })
 }
 
+/// Whether `root` has a body created with a `Transform.scale` other than exactly one: such a
+/// body stays a leaf, so it builds no compound and refuses detaches.
+pub(crate) fn is_scaled_root(world: &World, root: Entity) -> bool {
+    world.get_entity(root).is_ok_and(|entity| {
+        entity.contains::<BodyHandle>()
+            && entity
+                .get::<BodySync>()
+                .is_some_and(|sync| sync.created_scale != Vec3::ONE.to_array().map(f32::to_bits))
+    })
+}
+
 /// One member as a build reads it.
 #[derive(Clone, Debug)]
 pub(crate) struct MemberInput {
@@ -186,10 +198,10 @@ pub(crate) struct MemberInput {
     pub(crate) entity: Entity,
     /// Its `(key, spawn)`, the order of the children in the compound.
     pub(crate) order: (OrderKey, SpawnSeq),
-    /// The bits of its collider's primitive.
+    /// The bits of its collider's primitive or hull.
     pub(crate) desc: [u32; 4],
-    /// Its collider's shape.
-    pub(crate) shape: Arc<Shape>,
+    /// Its collider's shape, a hull not yet resolved: the build resolves it.
+    pub(crate) shape: ShapeRef,
     /// Its local `Transform`; `None` when it has none.
     pub(crate) pose: Option<Transform>,
 }
@@ -218,11 +230,11 @@ impl MemberInput {
 pub(crate) struct LeafInput {
     /// The root entity, which hits on the leaf name.
     pub(crate) entity: Entity,
-    /// The bits of the root collider's primitive, or [`UNKNOWN_DESC`] when `shape` is not the
-    /// root's current collider.
+    /// The bits of the root collider's primitive or hull, or [`UNKNOWN_DESC`] when `shape` is
+    /// not the root's current collider.
     pub(crate) desc: [u32; 4],
-    /// The shape.
-    pub(crate) shape: Arc<Shape>,
+    /// The shape, a hull not yet resolved: the build resolves it.
+    pub(crate) shape: ShapeRef,
 }
 
 /// The leaf bits of a body whose creation shape its current `Collider` no longer describes (it
@@ -364,8 +376,10 @@ pub(crate) fn build(inputs: &BuildInputs) -> Result<Built, CompoundError> {
 /// most `0.999 * MAX_SHAPE_EXTENT` on every axis, and whose compound of all children builds, builds
 /// every non-empty subset of its children. Jolt's compound bounds are the union of the children's
 /// transformed bounds (each inside its child's bounding sphere: a rotated box of half-diagonal `h`
-/// spans at most `h` per axis, a scale multiplies `h` by at most its largest component), shifted
-/// by the subset's centre of mass. That centre is the mass-weighted mean of the centres of the
+/// spans at most `h` per axis, a scale multiplies `h` by at most its largest component; a convex
+/// hull lies inside the box of its input points, so the norm of that box's corner, which its
+/// collider bits carry, is its `h`), shifted by the subset's centre of mass. That centre is the
+/// mass-weighted mean of the centres of the
 /// children with a positive computed mass, inside the union box, or the parent origin when every
 /// computed mass of the subset is zero (Jolt divides only by a positive total,
 /// `StaticCompoundShape.cpp` and `MutableCompoundShape.cpp`; a thin enough primitive has an `f32`
@@ -472,7 +486,7 @@ fn output(
             )
             .map_err(|error| DetachError::Child {
                 child: target,
-                error,
+                error: ColliderError::Shape(error),
             })?;
             (
                 DetachShape::Island(island),
@@ -539,34 +553,67 @@ fn half_diagonal(desc: [u32; 4]) -> f64 {
         2 => (2.0 * b * b + (a + b) * (a + b)).sqrt(),
         // cylinder: half height `a`, radius `b`
         3 => (2.0 * b * b + a * a).sqrt(),
+        // convex hull: `c` bounds the distance from the origin of every point of the hull
+        4 => c,
         _ => f64::INFINITY,
     }
+}
+
+/// The native shapes of `snapshot`, the leaf first, then the members. Every hull is resolved, in
+/// that order, so every hull cell of the snapshot is set afterwards; the first child whose hull
+/// cannot be built fails the build.
+fn resolve_shapes(snapshot: &Snapshot) -> Result<Vec<Arc<Shape>>, CompoundError> {
+    let leaf = snapshot.leaf.iter().map(|leaf| (leaf.entity, &leaf.shape));
+    let members = snapshot.members.iter().map(|m| (m.entity, &m.shape));
+    let mut first_error = None;
+    let mut shapes = Vec::with_capacity(snapshot.members.len() + 1);
+    for (child, shape) in leaf.chain(members) {
+        match shape.resolve() {
+            Ok(shape) => shapes.push(shape),
+            Err(error) => {
+                first_error.get_or_insert(CompoundError::Child { child, error });
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(shapes),
+    }
+}
+
+/// The hull sources of `snapshot`, in snapshot order.
+pub(crate) fn hull_sources(snapshot: &Snapshot) -> impl Iterator<Item = &Arc<HullSource>> {
+    let leaf = snapshot.leaf.iter().map(|leaf| &leaf.shape);
+    leaf.chain(snapshot.members.iter().map(|m| &m.shape))
+        .filter_map(ShapeRef::hull)
 }
 
 /// The parts of `snapshot`: the leaf first at identity, then the members, each scaled when its
 /// scale is not exactly one.
 fn parts_of(snapshot: &Snapshot) -> Result<Vec<CompoundPart>, CompoundError> {
+    let mut shapes = resolve_shapes(snapshot)?.into_iter();
     let mut parts = Vec::with_capacity(snapshot.members.len() + 1);
     if let Some(leaf) = &snapshot.leaf {
         parts.push(CompoundPart {
             owner: leaf.entity.to_bits(),
-            shape: Arc::clone(&leaf.shape),
+            shape: shapes.next().expect("one shape per child"),
             position: oxijolt::Vec3::ZERO,
             rotation: oxijolt::Quat::IDENTITY,
         });
     }
     for member in &snapshot.members {
+        let shape = shapes.next().expect("one shape per child");
         let pose = member
             .pose
             .ok_or(CompoundError::MissingTransform(member.entity))?;
         let shape = if pose.scale == Vec3::ONE {
-            Arc::clone(&member.shape)
+            shape
         } else {
             Arc::new(
-                Shape::new_scaled(&member.shape, vec3_to_jolt(pose.scale)).map_err(|error| {
+                Shape::new_scaled(&shape, vec3_to_jolt(pose.scale)).map_err(|error| {
                     CompoundError::Child {
                         child: member.entity,
-                        error,
+                        error: ColliderError::Shape(error),
                     }
                 })?,
             )

@@ -34,6 +34,28 @@ All notable changes to this crate are documented here. The format follows
   gets its `Mass` rewritten to the remainder's share, a detached piece of such a parent gets a `Mass` of its
   share, and the pieces get `LinearVelocity` / `AngularVelocity` read back from Jolt. A value the user changed
   or removed in the same update wins.
+- `CompoundError::Child { error }` and `DetachError::Child { error }` carry a `ColliderError` (was
+  `ShapeError`); a shape error of oxijolt is `ColliderError::Shape(error)`.
+- `DetachError::ScaledCollider` is removed: a `DetachCollider` of a scaled child commits, and the new body
+  has the child's scale (`Transform.scale`, and the scaled shape's mass and inertia).
+- Leaf bodies may be scaled. A body without child colliders whose `Transform.scale` is not `Vec3::ONE` is
+  created with its shape scaled through oxijolt's `Shape::new_scaled` (non-uniform and mirrored scales where
+  the shape allows them); before, it was refused with `BodyCreationError::UnsupportedScale`. That variant now
+  means only that a compound body (a body with child colliders) is not unit-scale. A scale the shape does not
+  allow is the new `BodyCreationError::InvalidScale { scale, error }`.
+- `BodyInputError::UnsupportedScale` is reported when a body's `Transform.scale` differs from the scale it
+  was created with (was: from `Vec3::ONE`); returning to the creation scale is silent.
+- A body created scaled stays a leaf: when it gains child colliders its shape is not rebuilt and the new
+  variant `CompoundError::ScaledRoot` is reported once; a detach of one of those children is refused with the
+  new variant `DetachError::ScaledRoot`. Setting its `Transform.scale` back to `Vec3::ONE` does not lift
+  this (the rule reads the creation scale); removing and inserting `RigidBody` creates a new body.
+- `BodyCreationError` has new variants `Collider(ColliderError)`, `InvalidScale { scale, error }` and
+  `RequestInvalidated`; `CompoundError` and `DetachError` have `ScaledRoot` (all three enums are
+  `#[non_exhaustive]`).
+- `Collider` requires one more crate-private component (one more column in a collider's table), and the
+  `on_add` hook of `RigidBody` changed (it still assigns the spawn order); user hooks on these two types
+  conflict with the plugin's as before. The `Debug` output of a hull `Collider` shows its point count and
+  id, not its points.
 
 ### Added
 
@@ -93,7 +115,7 @@ All notable changes to this crate are documented here. The format follows
   child's world pose before the step, and the parent loses the children; a refusal or failure changes
   nothing and is reported as `DetachFailed` (`DetachError`). From a static parent the new body has zero
   velocities. A waiting detach is checked again at every `Prepare`
-  (target, child scale, island destination); `DetachError::ParentGone` refuses the
+  (target, island destination); `DetachError::ParentGone` refuses the
   detaches of a parent that stops being a compound body while they wait, and
   `DetachError::ParentNotCreated` those of a parent whose body creation is refused or whose geometry cannot
   be built.
@@ -142,6 +164,37 @@ All notable changes to this crate are documented here. The format follows
   `oxijolt_bevy_interpolation_restore`, `_reconcile` and `_ease`.
 - Example `interpolation` and benchmark `interpolation` (`benches/interpolation.rs`, results in
   `docs/bench/interpolation.md`): per-frame cost at 1000 and 10000 interpolated bodies.
+- Convex hull colliders: `Collider::convex_hull(points)` and
+  `Collider::convex_hull_with_convex_radius(points, radius)` (points as anything that converts into
+  `Arc<[Vec3]>`). Construction checks only the count (at least 4), finite in-range points and the radius; the
+  native hull is cooked later on `AsyncComputeTaskPool`. Errors are the new `ColliderError`
+  (`Shape(ShapeError)`: too few points, degenerate, coplanar and the other oxijolt hull errors;
+  `ConvexRadiusTooLarge { convex_radius, thickness }`: an explicit radius of more than half the hull's
+  width over its face planes, like Jolt's first radius clamp, checked by the plugin after the native cook in
+  O(n⁴) of the point count at worst; a hull thin between two edges is not seen, as its face widths can be
+  about twice its true width, and Jolt reduces the radius further in its second pass over sharp vertices; the
+  default constructor keeps Jolt's own radius clamp). A hull that cannot be cooked is reported as
+  `BodyCreationError::Collider`, or as `CompoundError::Child` for a compound child.
+- Reuse: a hull `Collider` is a handle, and its clones share one cooked native shape, scaled per body or
+  child by its `Transform.scale`. Readiness is per `JoltWorld`: the first use of a hull in a world creates
+  its body `JoltSettings::compound_latency` steps later (also when another world or `Collider::cook`
+  already cooked it; a cook not finished by then runs inline), and every later body of that hull in that
+  world is created at once. A compound child hull is cooked inside the compound build and appears with it.
+  The world forgets a hull when every clone of it is dropped.
+- `Collider::cook()`: cooks a hull on the caller's thread now (a primitive returns `Ok(())`); it changes the
+  cost of a later inline cook, never when a body appears.
+- One outcome per hull body request: a request accepted while its hull cooks ends with the body or one
+  `BodyCreationFailed`; when its entity is despawned, loses `RigidBody` or `Collider`, gets another
+  `Collider` or becomes a compound root meanwhile, the failure is `BodyCreationError::RequestInvalidated`.
+- `JoltDiagnostics::hull_cooks()` (hulls a world waited for) and `late_hull_cooks()` (hull cooks that ran
+  inline because the task had not finished; timing-dependent).
+- Mass and inertia of a hull body, scaled or not, come from the native (scaled) shape.
+- Law 4's corpus gains the scene `hulls` (shared and fresh hulls, non-uniform and mirrored scales, a static
+  compound of hull children and the detach of a scaled hull child, at 1 and 2 collision steps).
+- Example `convex_hulls` and benchmark `hulls` (`benches/hulls.rs`, results in `docs/bench/hulls.md`):
+  cooking 1, 100 and 1000 hulls of 8 to 32 points, the explicit-radius policy, a static compound of 10 000
+  hull children against 10 000 cuboid children, and 10 000 bodies from 32 shared hulls against 10 000 unique
+  ones.
 
 ### Changed
 

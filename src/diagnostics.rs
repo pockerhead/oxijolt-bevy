@@ -10,9 +10,10 @@ use bevy::ecs::message::Message;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::world::World;
 use bevy::math::Vec3;
-use oxijolt::{AnyConstraintId, BodyError, BodyId, StepError, StepReport};
+use oxijolt::{AnyConstraintId, BodyError, BodyId, ShapeError, StepError, StepReport};
 
 use crate::components::StableId;
+use crate::hulls::ColliderError;
 use crate::joint_diagnostics::JointRemovalFailure;
 use crate::joint_ownership::JointHandle;
 use crate::ownership::BodyHandle;
@@ -60,6 +61,8 @@ pub struct JoltDiagnostics {
     pub(crate) compound_children_scanned: usize,
     pub(crate) detach_fallback_commits: u64,
     pub(crate) detach_fallback_outputs: u64,
+    pub(crate) hull_cooks: u64,
+    pub(crate) late_hull_cooks: u64,
 }
 
 impl JoltDiagnostics {
@@ -108,6 +111,22 @@ impl JoltDiagnostics {
     /// per examined command, so this measures its cost.
     pub fn detach_fallback_outputs(&self) -> u64 {
         self.detach_fallback_outputs
+    }
+
+    /// How many convex hulls this world started waiting for since the plugin was built: one per
+    /// hull source (a [`Collider`](crate::Collider) and all its clones) at its first use in this
+    /// world, whether or not another world or [`Collider::cook`](crate::Collider::cook) already
+    /// cooked it. Depends only on the ECS inputs, not on thread timing.
+    pub fn hull_cooks(&self) -> u64 {
+        self.hull_cooks
+    }
+
+    /// How many of those hulls had not been cooked yet when their wait ended and were cooked
+    /// inside `Prepare` instead (see
+    /// [`JoltSettings::with_compound_latency`](crate::JoltSettings::with_compound_latency)). This
+    /// depends on thread timing; what is created and when does not.
+    pub fn late_hull_cooks(&self) -> u64 {
+        self.late_hull_cooks
     }
 
     /// How many breakable joints the last executed break pass evaluated: registered, enabled, and
@@ -245,12 +264,14 @@ pub struct BodyRemovalFailure {
 /// app.add_plugins(MinimalPlugins)
 ///     .add_plugins(JoltPlugin::new(JoltSettings::default())?)
 ///     .insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+/// // A sphere scales only uniformly.
+/// let stretched = Vec3::new(1.0, 2.0, 1.0);
 /// let scaled = app
 ///     .world_mut()
 ///     .spawn((
 ///         RigidBody::Dynamic,
 ///         Collider::sphere(0.5)?,
-///         Transform::from_scale(Vec3::splat(2.0)),
+///         Transform::from_scale(stretched),
 ///     ))
 ///     .id();
 /// app.update(); // the first update only starts the clock
@@ -261,7 +282,10 @@ pub struct BodyRemovalFailure {
 /// let failed: Vec<_> = cursor.read(messages).collect();
 /// assert_eq!(failed.len(), 1);
 /// assert_eq!(failed[0].entity, scaled);
-/// assert_eq!(failed[0].error, BodyCreationError::UnsupportedScale(Vec3::splat(2.0)));
+/// assert!(matches!(
+///     failed[0].error,
+///     BodyCreationError::InvalidScale { scale, .. } if scale == stretched
+/// ));
 /// # Ok(())
 /// # }
 /// ```
@@ -290,8 +314,19 @@ pub enum BodyCreationError {
     Native(BodyError),
     /// The entity has a parent (`ChildOf`); bodies must be root entities.
     NotRoot,
-    /// `Transform.scale` is not exactly `Vec3::ONE`; the payload is the scale.
+    /// A compound body's `Transform.scale` is not exactly `Vec3::ONE` (compound bodies are
+    /// unit-scale; their children may be scaled); the payload is the scale.
     UnsupportedScale(Vec3),
+    /// oxijolt refused the leaf body's `Transform.scale` for its shape (`Shape::new_scaled`): a
+    /// component that is not finite or below 1e-6 in absolute value, a non-uniform scale of a
+    /// sphere or capsule, a scale non-uniform in X and Z of a cylinder, or scaled bounds or a
+    /// scaled centre of mass beyond [`limits::MAX_SHAPE_EXTENT`](oxijolt::limits::MAX_SHAPE_EXTENT).
+    InvalidScale {
+        /// The scale.
+        scale: Vec3,
+        /// oxijolt's error.
+        error: ShapeError,
+    },
     /// The entity got its authoring components before the plugin was added, so it has no spawn
     /// order.
     MissingSpawnOrder,
@@ -308,6 +343,14 @@ pub enum BodyCreationError {
         /// `AngularVelocity` is missing.
         angular_velocity: bool,
     },
+    /// The [`Collider`](crate::Collider) has no native shape: its convex hull could not be built.
+    /// Retried only after a creation input changes.
+    Collider(ColliderError),
+    /// The request was accepted while its convex hull cooked, and its entity was despawned, lost
+    /// `RigidBody` or `Collider`, got another `Collider` (a clone of the same one included) or
+    /// became a compound root before the body could be created. Ends that request; a new
+    /// `Collider` or `RigidBody` makes a new one.
+    RequestInvalidated,
 }
 
 impl fmt::Display for BodyCreationError {
@@ -318,7 +361,13 @@ impl fmt::Display for BodyCreationError {
             Self::UnsupportedScale(scale) => {
                 write!(
                     f,
-                    "a body's Transform scale must be exactly ONE, got {scale}"
+                    "a compound body's Transform scale must be exactly ONE, got {scale}"
+                )
+            }
+            Self::InvalidScale { scale, error } => {
+                write!(
+                    f,
+                    "oxijolt refused the scale {scale} for the shape: {error}"
                 )
             }
             Self::MissingSpawnOrder => write!(
@@ -345,6 +394,11 @@ impl fmt::Display for BodyCreationError {
                     missing.join(", ")
                 )
             }
+            Self::Collider(error) => write!(f, "the collider has no shape: {error}"),
+            Self::RequestInvalidated => write!(
+                f,
+                "the body request ended while its convex hull cooked: the entity changed"
+            ),
         }
     }
 }
@@ -353,6 +407,8 @@ impl Error for BodyCreationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Native(error) => Some(error),
+            Self::Collider(error) => Some(error),
+            Self::InvalidScale { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -449,7 +505,9 @@ pub enum BodyInputError {
     Torque(BodyError),
     /// The impulse (N·s).
     Impulse(BodyError),
-    /// A live `Transform.scale` other than `Vec3::ONE`; the body keeps its unscaled shape.
+    /// A live `Transform.scale` other than the one the body was created with; the body keeps its
+    /// creation shape and scale. Reported once per new value; returning to the creation scale is
+    /// silent.
     UnsupportedScale(Vec3),
     /// The `Transform` was removed from an entity whose body is live.
     ///
@@ -563,7 +621,10 @@ impl fmt::Display for BodyInputError {
             Self::Torque(error) => write!(f, "torque rejected: {error}"),
             Self::Impulse(error) => write!(f, "impulse rejected: {error}"),
             Self::UnsupportedScale(scale) => {
-                write!(f, "a body's Transform scale must stay ONE, got {scale}")
+                write!(
+                    f,
+                    "a body's Transform scale must stay its creation scale, got {scale}"
+                )
             }
             Self::TransformRemoved => write!(f, "Transform removed from a live body"),
             Self::LinearVelocityRemoved => write!(f, "LinearVelocity removed from a live body"),

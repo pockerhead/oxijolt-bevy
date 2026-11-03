@@ -19,9 +19,9 @@ use bevy::prelude::*;
 use oxijolt::{BodyError, FixedConstraintSettings, MotionType, ShapeError};
 use oxijolt_bevy::{
     BodyCreationError, BodyCreationFailed, BodyInputError, BodyInputRejected, Collider,
-    CompoundError, CompoundRebuildFailed, ConstraintBlocker, DetachCollider, DetachError,
-    DetachFailed, DetachIsland, FixedJoint, JointDisabled, JoltEntities, JoltWorld, Mass,
-    PhysicsSystems, RigidBody, StableId,
+    ColliderError, CompoundError, CompoundRebuildFailed, ConstraintBlocker, DetachCollider,
+    DetachError, DetachFailed, DetachIsland, FixedJoint, JointDisabled, JoltEntities, JoltWorld,
+    Mass, PhysicsSystems, RigidBody, StableId,
 };
 
 use compounds_support::{
@@ -163,7 +163,7 @@ fn law_8_a_scaled_leaf_child_is_accepted_and_invalid_scales_refuse_the_geometry(
         let last = failed.last().expect("a report");
         assert_eq!(last.parent, root);
         assert!(
-            matches!(last.error, CompoundError::Child { child, error: ShapeError::InvalidValue(_) } if child == scaled),
+            matches!(last.error, CompoundError::Child { child, error: ColliderError::Shape(ShapeError::InvalidValue(_)) } if child == scaled),
             "{last:?}"
         );
         assert_eq!(extents(&mut app), measured, "the old geometry is kept");
@@ -812,8 +812,22 @@ fn law_8_every_refusal_is_typed() {
         .world_mut()
         .spawn((RigidBody::Dynamic, cube(0.25), at(0.0, 5.0, 0.0)))
         .id();
+    // A leaf body created scaled, which gains a child afterwards.
+    let scaled_leaf = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            cube(0.25),
+            at(0.0, 0.0, -10.0).with_scale(Vec3::splat(2.0)),
+        ))
+        .id();
     until_body(&mut app, a, 4);
     until_body(&mut app, b, 4);
+    until_body(&mut app, scaled_leaf, 4);
+    let scaled_child = app
+        .world_mut()
+        .spawn((cube(0.25), at(1.0, 0.0, 0.0), ChildOf(scaled_leaf)))
+        .id();
     let gone = app.world_mut().spawn_empty().id();
     app.world_mut().despawn(gone);
     let busy = app.world_mut().spawn(RigidBody::Static).id();
@@ -829,6 +843,7 @@ fn law_8_every_refusal_is_typed() {
     detach(&mut app, ac[1], RigidBody::Dynamic);
     detach_island(&mut app, empty[3], vec![ac[1], ac[3]], RigidBody::Dynamic);
     detach(&mut app, bc[0], RigidBody::Dynamic);
+    detach(&mut app, scaled_child, RigidBody::Dynamic);
     ticks(&mut app, 4);
     let mut failed = failures(&app);
     failed.sort_by_key(|f| f.target);
@@ -839,13 +854,7 @@ fn law_8_every_refusal_is_typed() {
         (empty[2], DetachError::DuplicateChild(ac[1])),
         (busy, DetachError::DestinationNotEmpty),
         (gone, DetachError::TargetGone(gone)),
-        (
-            ac[2],
-            DetachError::ScaledCollider {
-                child: ac[2],
-                scale: Vec3::splat(2.0),
-            },
-        ),
+        (scaled_child, DetachError::ScaledRoot),
         (empty[3], DetachError::Overlap(ac[1])),
         (bc[0], DetachError::EmptyParent),
     ];
@@ -855,6 +864,15 @@ fn law_8_every_refusal_is_typed() {
     assert!(
         support::body_of(&mut app, ac[1]).is_some(),
         "the valid detach ran"
+    );
+    assert!(
+        support::body_of(&mut app, ac[2]).is_some(),
+        "a scaled child detaches"
+    );
+    assert_eq!(
+        app.world().get::<Transform>(ac[2]).map(|t| t.scale),
+        Some(Vec3::splat(2.0)),
+        "the detached body keeps the child's scale"
     );
 
     // A child whose shape cannot be built refuses the island holding it.
@@ -867,7 +885,7 @@ fn law_8_every_refusal_is_typed() {
     let last = failures(&app).last().cloned().expect("a refusal");
     assert_eq!(last.target, empty[4]);
     assert!(
-        matches!(last.error, DetachError::Child { child, error: ShapeError::InvalidValue(_) } if child == ac[3]),
+        matches!(last.error, DetachError::Child { child, error: ColliderError::Shape(ShapeError::InvalidValue(_)) } if child == ac[3]),
         "{last:?}"
     );
 

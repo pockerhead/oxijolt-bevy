@@ -30,6 +30,12 @@ pub(crate) struct BodyHandle(pub(crate) BodyId);
 #[component(clone_behavior = Ignore)]
 pub(crate) struct SpawnOrder(pub(crate) Option<SpawnSeq>);
 
+/// Counts the `Collider` inserts and `RigidBody` adds of an entity, so a body request that waits
+/// for its hull sees a remove and re-add even when both happen between two `Prepare`s.
+#[derive(Component, Debug, Default)]
+#[component(clone_behavior = Ignore)]
+pub(crate) struct ColliderGeneration(pub(crate) u64);
+
 /// The creation inputs of a creation that failed or was rejected, so it is retried only after they
 /// change.
 #[derive(Component, Debug)]
@@ -68,6 +74,8 @@ pub(crate) struct BodySync {
     pub(crate) translation: [u32; 3],
     pub(crate) rotation: [u32; 4],
     pub(crate) scale: [u32; 3],
+    /// The bits of the `Transform.scale` the native body was created with; never changed.
+    pub(crate) created_scale: [u32; 3],
     pub(crate) linear: [u32; 3],
     pub(crate) angular: [u32; 3],
     /// The last rejected bits of each input, so a rejection is reported once per value (and, except
@@ -91,6 +99,7 @@ impl BodySync {
             translation: signature.translation,
             rotation: signature.rotation,
             scale: signature.scale,
+            created_scale: signature.scale,
             linear: signature.linear,
             angular: signature.angular,
             rejected: Rejections::default(),
@@ -150,6 +159,19 @@ pub(crate) fn assign_spawn_seq_hook(mut world: DeferredWorld, ctx: HookContext) 
     assign_spawn_seq(&mut world, ctx.entity);
 }
 
+/// `on_add` of `RigidBody`: a spawn sequence, and a new collider generation, so a waiting body
+/// request of an earlier `RigidBody` is not taken for this one.
+pub(crate) fn rigid_body_added(mut world: DeferredWorld, ctx: HookContext) {
+    assign_spawn_seq(&mut world, ctx.entity);
+    bump_generation(&mut world, ctx.entity);
+}
+
+fn bump_generation(world: &mut DeferredWorld, entity: Entity) {
+    if let Some(mut generation) = world.get_mut::<ColliderGeneration>(entity) {
+        generation.0 += 1;
+    }
+}
+
 /// `on_remove` of `RigidBody`: the native body goes with it, and a later re-add is a fresh attempt.
 /// A compound root loses its compound, and a child collider of a body may become its member.
 pub(crate) fn rigid_body_removed(mut world: DeferredWorld, ctx: HookContext) {
@@ -164,9 +186,10 @@ pub(crate) fn rigid_body_removed(mut world: DeferredWorld, ctx: HookContext) {
 }
 
 /// `on_insert` of `Collider` (immutable, so every change is an insert): the compounds of its parent
-/// and of its recorded member parent are rescanned.
+/// and of its recorded member parent are rescanned, and the collider generation moves on.
 pub(crate) fn collider_inserted(mut world: DeferredWorld, ctx: HookContext) {
     dirty_parents(&mut world, ctx.entity);
+    bump_generation(&mut world, ctx.entity);
 }
 
 /// `on_insert` of `StableId` (immutable): a member's order may change.

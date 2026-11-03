@@ -7,6 +7,7 @@ mod compounds;
 mod deferred_colliders;
 mod despawn_after_events;
 mod forces_and_impulses;
+mod hulls;
 mod joints;
 mod kinematic_and_teleport;
 mod live_properties;
@@ -39,6 +40,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::BreakableTower => breakable_tower::install(app),
         Scene::Compounds => compounds::install(app, request),
         Scene::MovingCompounds => moving_compounds::install(app),
+        Scene::Hulls => hulls::install(app, request),
     }
 }
 
@@ -56,6 +58,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::BreakableTower => breakable_tower::expected(step),
         Scene::Compounds => compounds::expected(step),
         Scene::MovingCompounds => moving_compounds::expected(step),
+        Scene::Hulls => hulls::expected(step),
     };
     labels.sort_unstable();
     labels
@@ -100,6 +103,7 @@ pub fn compound_latency(scene: Scene) -> Option<NonZeroU32> {
     match scene {
         Scene::Compounds => Some(compounds::latency()),
         Scene::MovingCompounds => Some(moving_compounds::latency()),
+        Scene::Hulls => Some(hulls::latency()),
         _ => None,
     }
 }
@@ -126,6 +130,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::BreakableTower => breakable_tower::witnesses(rows),
         Scene::Compounds => compounds::witnesses(rows),
         Scene::MovingCompounds => moving_compounds::witnesses(rows),
+        Scene::Hulls => hulls::witnesses(rows),
     }
 }
 
