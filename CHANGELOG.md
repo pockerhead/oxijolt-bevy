@@ -25,6 +25,15 @@ All notable changes to this crate are documented here. The format follows
   (`entity.insert(collider)`); `get_mut::<Collider>` and `Mut<StableId>` no longer compile. The plugin
   registers `on_insert` hooks on both, so a user `on_insert` hook on these types conflicts with it (Bevy allows
   one hook per kind); observers are unaffected.
+- `DetachError::MovingParent` is removed: a detach from a dynamic or kinematic parent now commits (see Added).
+  Two new variants take its place for the refusals that remain: `DetachError::RemainderRefused` (Jolt refuses
+  the parent's remainder: its mass or inertia, or forces and torques added through `JoltWorld` since the last
+  step) and `DetachError::MassShareUnknown` (a parent `Mass` cannot be shared because a shape mass ratio is
+  undefined, e.g. a parent whose shapes have no mass). `DetachError` is `#[non_exhaustive]`.
+- A detach from a moving parent changes ECS state the plugin did not touch before: a parent with a `Mass`
+  gets its `Mass` rewritten to the remainder's share, a detached piece of such a parent gets a `Mass` of its
+  share, and the pieces get `LinearVelocity` / `AngularVelocity` read back from Jolt. A value the user changed
+  or removed in the same update wins.
 
 ### Added
 
@@ -80,12 +89,11 @@ All notable changes to this crate are documented here. The format follows
   built, or a body used by constraints, keeps its last geometry and is reported once as
   `CompoundRebuildFailed` (`CompoundError`, `ConstraintBlocker`).
 - `DetachCollider` (one child becomes its own body) and `DetachIsland` (several children of one parent become
-  one new compound body), entity commands for static compounds: the new body is created at the child's world
-  pose with zero velocities, before the step, and the parent loses the children; a refusal or failure changes
-  nothing and is reported as `DetachFailed` (`DetachError`). Detach from a moving body is refused: it needs
-  the body's centre of mass, which oxijolt exposes from `e054be4` (pockerhead/oxijolt#12) and the plugin does
-  not use yet. A waiting detach is checked again at every `Prepare`
-  (target, parent motion type, child scale, island destination); `DetachError::ParentGone` refuses the
+  one new compound body), entity commands for compounds of any motion type: the new body is created at the
+  child's world pose before the step, and the parent loses the children; a refusal or failure changes
+  nothing and is reported as `DetachFailed` (`DetachError`). From a static parent the new body has zero
+  velocities. A waiting detach is checked again at every `Prepare`
+  (target, child scale, island destination); `DetachError::ParentGone` refuses the
   detaches of a parent that stops being a compound body while they wait, and
   `DetachError::ParentNotCreated` those of a parent whose body creation is refused or whose geometry cannot
   be built.
@@ -97,6 +105,28 @@ All notable changes to this crate are documented here. The format follows
   `CompoundError::EmptyParent` while its body kept their geometry.
 - `StepEvents::collider` and `StepEvents::collider_before_rebuild`, and `JoltEntities::collider_of`: the
   collider entity a body and sub-shape id lead to.
+- Detach from moving parents. A piece of a dynamic or kinematic parent leaves with the parent's velocity at
+  its centre of mass `c`, `v + ω × (c − c0)` with `c0` the parent's centre of mass, and the parent's angular
+  velocity, all read from Jolt at the commit
+  (`MAX_LINEAR_VELOCITY` clamp; a static piece gets zeros, a kinematic piece is driven to its `Transform`
+  in the same tick). A dynamic remainder's velocity is set at its new centre of mass, a kinematic parent
+  keeps its velocity. A parent `Mass(m)` is the mass of the whole: the remainder and each piece without its
+  own `Mass` get `m · shape mass / whole shape mass`, clamped to `MIN_MASS..=MAX_MASS`. With consistent masses
+  (no piece with its own `Mass`, every body dynamic, no clamp and no Jolt inertia fallback) the linear and
+  angular momentum of the system are conserved; a piece with its own `Mass(m')` changes the momentum by
+  `(m' − share) · u`. The detach wakes the parent and the bodies near it. A dynamic or kinematic parent that
+  a constraint uses is refused (`UsedByConstraint`).
+- The batch rule on a moving parent: every output's settings are checked first (`PhysicsWorld::check_body`;
+  a refused output fails alone), the outputs that fit in the world are selected in key order, and one final
+  remainder is checked (`BodyMut::check_shape`). If Jolt accepts it, every selected output is created and
+  intermediate remainders are never built or checked. If it refuses it, the batch goes through a fallback
+  that walks the outputs in key order and checks the remainder each one would leave: an output whose
+  remainder is refused fails alone with `RemainderRefused` and keeps its children, later outputs go ahead.
+  The fallback costs O(outputs × children) in the commit `Prepare` (178.6 ms median for 1000 outputs of a
+  1500-child parent in `docs/bench/detach-batch.md`; the common path stays within 1.03-1.22x of the same
+  batch on a static parent) and is counted by `JoltDiagnostics::detach_fallback_commits()` and
+  `detach_fallback_outputs()`. The `detach_profile` debug event gains `check_ns`, `checks`,
+  `body_check_ns`, `body_checks`, `fallback_commits` and `fallback_outputs`.
 - `JoltDiagnostics::compound_rebuilds()`, `stale_compound_builds()` and `late_compound_builds()`.
 - Example `compounds`.
 - Tracing spans `oxijolt_bevy_prepare` (the whole `Prepare`) and `oxijolt_bevy_compound_build` (each compound
@@ -142,14 +172,18 @@ All notable changes to this crate are documented here. The format follows
 - Body properties are live. The architecture decision had planned an `UnsupportedLiveChange` message for live
   changes until oxijolt shipped the setters; oxijolt 1.5 ships them, so that message does not exist.
 - The oxijolt dependency is a git dependency on oxijolt main pinned to commit
-  `e054be43077ef52922e51bddd7f47808baefa6ed` (version 1.5.0, same vendored Jolt and joltc as the 1.5.0
+  `0e6d94b513f74065715c87d078a44e251c2443ca` (version 1.5.0, same vendored Jolt and joltc as the 1.5.0
   release) instead of crates.io 1.5.0, until oxijolt 1.6.0. The crate cannot be published while the dependency
-  is git-only. The pin moved from `f57b66c` to `e054be4`, which adds pockerhead/oxijolt#12-#18 (centre-of-mass
+  is git-only. The pin moved from `e054be4` to `0e6d94b`, which adds pockerhead/oxijolt#19: the re-exported
+  `oxijolt::PhysicsWorld` gains `check_body` (the checks of `create_body` without creating anything; it never
+  reports a full world) and the rustdoc of `BodyMut::check_shape` states what its verdict depends on; no type
+  or native source changes. Before that the pin moved from `f57b66c` to `e054be4`, which adds pockerhead/oxijolt#12-#18 (centre-of-mass
   getters, `set_shape` on a static body that constraints use, `set_shape_waking_in`,
   `Shape::mass_properties`, `BodyMut::check_shape`, `QueryFilter::body_filter`, `PhysicsWorld::cast_ray_all`).
-  The plugin uses none of them yet and behaves as before: it still refuses a compound rebuild or detach of a
-  parent that a constraint uses (`UsedByConstraint`, its own check before `set_shape`), and it never changes
-  the mass of a static body. The read-only APIs are reachable through `JoltWorld`'s `&PhysicsWorld`. The
+  Detach from moving parents uses #12 (centre of mass), #15 (shape masses for the `Mass` shares), #16
+  (`check_shape` on the remainder) and #19 (`check_body` on each output); the others are not wrapped. The
+  plugin still refuses a compound rebuild or detach of a parent that a constraint uses (`UsedByConstraint`,
+  its own check before `set_shape`), and it never changes the mass of a static body. The read-only APIs are reachable through `JoltWorld`'s `&PhysicsWorld`. The
   re-exported `oxijolt::QueryFilter` gains a `&dyn Fn(BodyId) -> bool + Sync` field, so it is no longer
   `UnwindSafe` / `RefUnwindSafe`, and its `Debug` output changed. The `prebuilt` feature finds no matching
   release archive for this commit, so oxijolt-sys builds

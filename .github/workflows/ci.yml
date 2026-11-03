@@ -427,7 +427,6 @@ jobs:
             engine::tests::compounds::a_shape_commit_refuses_stale_unknown_and_constrained_bodies \
             engine::tests::compounds::detach_creates_the_child_at_its_world_pose_then_shrinks_the_parent \
             engine::tests::compounds::a_failed_detach_changes_nothing \
-            engine::tests::compounds::detach_refuses_moving_parents_per_motion_type \
             engine::tests::compounds::detach_refuses_stale_empty_taken_missing_and_constrained_parents \
             engine::tests::compounds::an_island_is_one_compound_body_at_the_parent_pose \
             engine::tests::compounds::a_detach_after_a_commit_of_its_parent_in_one_prepare_is_stale \
@@ -442,7 +441,7 @@ jobs:
             systems::compound_tests::an_unfinished_build_is_completed_inline_at_its_eligibility_tick \
             systems::compound_tests::detach_collider_creates_a_body_at_the_child_world_pose \
             systems::compound_tests::detach_island_moves_children_into_one_new_compound_body \
-            systems::compound_tests::detach_from_a_moving_parent_is_refused_before_any_build \
+            systems::compound_tests::detach_from_a_moving_parent_commits_with_the_point_velocity \
             systems::compound_tests::a_joint_to_a_detached_child_is_created_in_the_detach_prepare; do
             bash ci/exact-test.sh "$name" --lib || exit 1
           done
@@ -471,6 +470,29 @@ jobs:
             bash ci/exact-test.sh "$name" --lib || exit 1
           done
 
+      - name: Detach from moving parents (engine)
+        run: |
+          for name in engine::tests::detach_motion::an_undefined_ratio_has_no_share \
+            engine::tests::detach_motion::clamped_vectors_are_accepted_natively \
+            engine::tests::detach_motion::shares_clamp_at_the_mass_limits \
+            engine::tests::detach_motion::shares_of_a_partition_sum_to_the_whole \
+            engine::tests::detach_motion::the_linear_clamp_keeps_slower_vectors_bit_identical \
+            engine::tests::detach_motion::the_share_clamp_boundary_is_bit_exact \
+            engine::tests::detach_moving::detach_from_a_moving_parent_gives_point_velocities \
+            engine::tests::detach_moving::a_batch_whose_final_remainder_is_accepted_checks_it_once \
+            engine::tests::detach_moving::a_body_check_refusal_fails_only_its_output \
+            engine::tests::detach_moving::a_refused_remainder_creates_nothing \
+            engine::tests::detach_moving::a_refused_output_lets_later_outputs_commit \
+            engine::tests::detach_moving::one_free_slot_lets_the_fallback_reconsider_an_excluded_output \
+            engine::tests::detach_moving::an_owner_refused_in_the_fallback_is_free_for_a_later_output \
+            engine::tests::detach_moving::a_full_world_fails_the_outputs_past_its_room \
+            engine::tests::detach_moving::a_parent_with_no_shape_mass_gives_mass_share_unknown \
+            engine::tests::detach_moving::a_constrained_moving_parent_is_refused \
+            engine::tests::detach_moving::pending_loads_on_the_parent_refuse_its_remainder \
+            engine::tests::detach_moving::moving_batch_shares_mass; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+
       - name: Law 8 compounds
         run: |
           for name in law_8_children_are_ordered_by_stable_id_then_spawn_order \
@@ -480,7 +502,7 @@ jobs:
             law_8_a_parent_publishes_at_most_one_geometry_per_tick \
             law_8_detach_places_the_body_at_the_child_pose_at_rest_with_its_own_mass \
             law_8_a_failed_detach_commits_nothing \
-            law_8_detach_from_a_moving_parent_is_refused_before_any_build \
+            law_8_detach_from_a_moving_parent_commits_in_the_first_eligible_prepare \
             law_8_constraints_block_rebuilds_and_detaches_with_their_list \
             law_8_every_refusal_is_typed; do
             bash ci/exact-test.sh "$name" --test law_compounds || exit 1
@@ -499,7 +521,7 @@ jobs:
           done
           for name in law_8_a_waiting_detach_whose_root_stops_being_a_root_is_refused \
             law_8_a_waiting_island_whose_destination_changes_is_refused \
-            law_8_a_waiting_detach_whose_parent_becomes_moving_is_refused \
+            law_8_a_waiting_detach_whose_parent_rigid_body_is_edited_commits_as_native \
             law_8_a_waiting_detach_whose_child_is_despawned_is_target_gone \
             law_8_a_detach_on_a_root_that_cannot_get_a_body_is_refused \
             law_8_a_root_with_a_body_that_gains_a_parent_is_held \
@@ -507,6 +529,27 @@ jobs:
             law_8_a_held_root_gets_no_shape_commit_after_its_constraints_go \
             law_8_a_compound_child_that_gains_its_own_rigid_body_leaves_the_compound; do
             bash ci/exact-test.sh "$name" --test law_compounds_waiting || exit 1
+          done
+          for name in law_8_detach_from_a_moving_parent_conserves_momentum \
+            law_8_a_batch_through_the_fallback_conserves_momentum \
+            law_8_a_fallback_with_two_creations_keeps_the_last_remainder \
+            law_8_a_piece_with_its_own_mass_changes_momentum_as_predicted \
+            law_8_a_min_mass_clamp_changes_momentum_as_predicted \
+            law_8_a_linear_clamp_changes_momentum_as_predicted \
+            law_8_an_inertia_fallback_changes_momentum_as_predicted \
+            law_8_moving_parent_mass_shares; do
+            bash ci/exact-test.sh "$name" --test law_compounds_moving || exit 1
+          done
+          for name in law_8_output_motion_policy_per_parent_kind \
+            law_8_kinematic_parent_keeps_its_velocity \
+            law_8_moving_parent_refusals_through_the_public_api \
+            law_8_detach_fallback_diagnostics_count_attempts_and_outputs; do
+            bash ci/exact-test.sh "$name" --test law_compounds_moving_policy || exit 1
+          done
+          for name in law_8_a_waiting_detach_uses_the_accepted_mass_at_commit \
+            law_8_a_waiting_detach_takes_the_velocity_at_commit \
+            law_8_a_second_detach_shares_the_rewritten_mass; do
+            bash ci/exact-test.sh "$name" --test law_compounds_moving_waiting || exit 1
           done
           for name in law_8_a_batch_commits_in_one_prepare_with_one_publication \
             law_8_one_invalid_command_fails_alone \
@@ -572,9 +615,6 @@ jobs:
             law_9_user_teleport_resets_history \
             law_9_kinematic_target_keeps_history \
             law_9_explicit_same_bits_teleport \
-            law_9_virtual_pause_freezes \
-            law_9_physics_paused_freezes \
-            law_9_paused_pose_writes_reset_history \
             law_9_creation_and_recreation_reset_history \
             law_9_recreated_body_starts_from_native_pose \
             law_9_marker_removal \
@@ -583,7 +623,10 @@ jobs:
             law_9_scale_is_untouched; do
             bash ci/exact-test.sh "$name" --test law_interpolation || exit 1
           done
-          for name in law_9_physics_pause_freezes_before_the_first_paused_tick \
+          for name in law_9_virtual_pause_freezes \
+            law_9_physics_paused_freezes \
+            law_9_paused_pose_writes_reset_history \
+            law_9_physics_pause_freezes_before_the_first_paused_tick \
             law_9_rejected_timestep_freezes_resets_and_recovers; do
             bash ci/exact-test.sh "$name" --test law_interpolation_pauses || exit 1
           done

@@ -1,9 +1,9 @@
 //! Compound colliders and detach: the owner-side commands and their typed failures.
 //!
 //! A [`Collider`](crate::Collider) without a [`RigidBody`] whose `ChildOf` is a body entity is a
-//! child of that body's compound shape. A static compound gives children away with two commands:
-//! [`DetachCollider`] turns one child into its own body, [`DetachIsland`] moves several children of
-//! one parent into one new compound body.
+//! child of that body's compound shape. A compound body, static or moving, gives children away with
+//! two commands: [`DetachCollider`] turns one child into its own body, [`DetachIsland`] moves
+//! several children of one parent into one new compound body.
 
 use std::error::Error;
 use std::fmt;
@@ -50,12 +50,14 @@ pub struct FixedChildPoses;
 /// Detaches one compound child into its own body of motion type `motion`.
 ///
 /// Queue it on the child: `commands.entity(child).queue(DetachCollider { motion })`. The child
-/// must be a direct child collider of a [`RigidBody::Static`] compound body, with unit scale.
+/// must be a direct child collider of a compound body (static, kinematic or dynamic), with unit
+/// scale.
 ///
 /// The detach runs in the next executed [`PhysicsSystems::Prepare`](crate::PhysicsSystems::Prepare)
 /// whose prepared parent geometry is ready, before the step: the new body is created at the
-/// child's world pose (the parent's native pose times the child's local `Transform`) with zero
-/// velocities, then the parent loses the child. The new body's properties come from the child's
+/// child's world pose (the parent's native pose times the child's local `Transform`), then the
+/// parent loses the child. From a static parent the new body has zero velocities; from a moving
+/// one see [Moving parents](#moving-parents). The new body's properties come from the child's
 /// own property components, with defaults otherwise. A detach that fails commits nothing and is
 /// reported as one [`DetachFailed`]; the command is consumed, so retry by queueing it again. Every
 /// command accepted by a `Prepare` ends in exactly one of the two, whatever changes while it waits
@@ -76,6 +78,63 @@ pub struct FixedChildPoses;
 ///
 /// If the child does not exist when the command is applied, [`DetachFailed`] with
 /// [`DetachError::TargetGone`] is written instead; the command never panics.
+///
+/// # Moving parents
+///
+/// A detach from a parent whose native body is dynamic or kinematic reads the parent's native
+/// state in the `Prepare` that commits it: its centre of mass `c0`, the velocity `v` there (m/s)
+/// and its angular velocity `ω` (rad/s). The parent's `RigidBody` and velocity components play no
+/// part (a `RigidBody` changed on a live body is not applied).
+///
+/// - Velocities: a new dynamic or kinematic body gets the parent's point velocity at its own
+///   centre of mass `c`, `v + ω × (c − c0)`, and `ω`; a point velocity longer than
+///   [`limits::MAX_LINEAR_VELOCITY`](oxijolt::limits::MAX_LINEAR_VELOCITY) is shortened to
+///   `MAX · (1 − 1e-5)`. A new static body gets exact zeros. A new kinematic body keeps that
+///   velocity only until the same tick's
+///   [`SyncToPhysics`](crate::PhysicsSystems::SyncToPhysics), which moves it toward its
+///   `Transform`. A dynamic parent then moves with the point velocity at its new centre of mass
+///   and keeps `ω`; a kinematic parent stays kinematic with its velocities unchanged. The new
+///   bodies' [`LinearVelocity`](crate::LinearVelocity) and
+///   [`AngularVelocity`](crate::AngularVelocity) are read back from the native bodies, and so is
+///   a dynamic parent's `LinearVelocity`, unless it was changed in that update (the user's value
+///   then wins).
+/// - Mass: when the parent has a [`Mass`](crate::Mass) `M`, the mass of the whole, a new body
+///   without its own `Mass` gets `M · s / S` and the parent `M · s_r / S`: `s`, `s_r` and `S` are
+///   the shape masses (oxijolt `Shape::mass_properties`) of the new body, of the children the
+///   parent keeps and of the parent before, each share clamped to
+///   [`MIN_MASS`](oxijolt::limits::MIN_MASS)`..=`[`MAX_MASS`](oxijolt::limits::MAX_MASS). The new
+///   body gets a `Mass` with its share, and the parent's `Mass` is rewritten to its share unless it
+///   was changed or removed while the detach waited (the user's value then wins at the next
+///   `SyncToPhysics`). When Jolt computes no positive mass for the parent's shape the shares are
+///   undefined: [`DetachError::MassShareUnknown`]. Without a `Mass` on the parent, masses come
+///   from the shapes. A new body with its own `Mass` keeps it.
+/// - Momentum: when the parent and every new body are dynamic, no new body has its own `Mass`, no
+///   clamp (mass or velocity) is active and Jolt's fallback inertia for a near-zero inertia
+///   (`MotionProperties::SetMassProperties`) applies to no body before or after, the linear and
+///   angular momentum of the parent and its new bodies together are the same before and after the
+///   detach, to `f32` rounding. A new body with its own `Mass` `m` instead of its share `m_s`, at
+///   velocity `u` and offset `d = c − c0`, changes the linear momentum by `ΔP = (m − m_s) u` and
+///   the angular momentum about `c0` by `ΔI ω + d × ΔP`, `ΔI` the change of its inertia tensor.
+/// - The parent and the bodies near it wake. Constraints on the parent refuse the detach with
+///   [`DetachError::UsedByConstraint`], as for a static parent.
+/// - Batches: each command's new body is first checked alone (oxijolt `PhysicsWorld::check_body`):
+///   a refused one fails with [`DetachError::Native`] and keeps its children, whatever the other
+///   commands do. Then the parent's remainder after all the others is checked once (oxijolt
+///   `BodyMut::check_shape`): when the parent accepts it, they all commit, and whether the parent
+///   would accept what one of them alone leaves does not matter. When it is refused, the commands
+///   run one by one in creation order, each checked against what it would leave with the earlier
+///   ones done: a refused one fails with [`DetachError::RemainderRefused`] and keeps its children,
+///   later ones go ahead, and the world's free bodies are counted again. That fallback builds one
+///   geometry per command, `O(commands × children)`, synchronously in that `Prepare`, and only when
+///   the whole batch's remainder is refused;
+///   [`JoltDiagnostics::detach_fallback_commits`](crate::JoltDiagnostics::detach_fallback_commits)
+///   and [`detach_fallback_outputs`](crate::JoltDiagnostics::detach_fallback_outputs) count it.
+/// - A refused command creates and removes nothing. A native allocation failure after the checks
+///   passed is a resource failure, not a refusal. When the whole batch's remainder was accepted,
+///   it is contained: the bodies created for the batch are removed again (which wakes bodies near
+///   them), every command that passed its checks fails with [`DetachError::Native`] and an
+///   `error!` is logged. In the fallback it fails only its own command, with
+///   [`DetachError::Native`] and no log; nothing is removed and the other commands go ahead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DetachCollider {
     /// The motion type of the new body.
@@ -88,10 +147,12 @@ pub struct DetachCollider {
 /// Queue it on the destination, an existing entity with no [`RigidBody`],
 /// [`Collider`](crate::Collider), `ChildOf`, body or children:
 /// `commands.entity(destination).queue(DetachIsland { children, motion })`. Every listed child
-/// must be a direct child collider of the same [`RigidBody::Static`] compound body.
+/// must be a direct child collider of the same compound body (static, kinematic or dynamic).
 ///
 /// The detach runs like [`DetachCollider`]: the destination becomes a compound body at the
-/// parent's native pose with zero velocities, the children are re-parented to it keeping their
+/// parent's native pose, with zero velocities from a static parent and the velocity and mass rules
+/// of [`DetachCollider`'s moving parents](DetachCollider#moving-parents) from a moving one (its
+/// centre of mass is that of the listed children); the children are re-parented to it keeping their
 /// local `Transform`s (scaled children stay scaled), and the parent loses them, all in one
 /// `Prepare` before the step. The new body's properties come from the destination's own property
 /// components, with defaults otherwise. A failed detach commits nothing and is reported as one
@@ -248,10 +309,6 @@ pub enum DetachError {
         /// Its scale.
         scale: Vec3,
     },
-    /// The parent is not [`RigidBody::Static`] (the payload is its motion type), when the command
-    /// is applied or at any later `Prepare` before the detach runs. Detaching from a moving body
-    /// needs its centre of mass, which the plugin does not use yet (pockerhead/oxijolt#12).
-    MovingParent(RigidBody),
     /// The parent stopped being a compound body while the detach waited: it was despawned, a
     /// `Prepare` ran while it had no `RigidBody` (adding one back later does not restore the
     /// request), or it lost its last child before its body was created. A `RigidBody` removed and
@@ -289,6 +346,22 @@ pub enum DetachError {
     /// oxijolt refused the new body, for example a dynamic body below
     /// [`limits::MIN_MASS`](oxijolt::limits::MIN_MASS).
     Native(BodyError),
+    /// The moving parent carries a [`Mass`](crate::Mass) but Jolt computes no positive mass for
+    /// its shape (for example only shapes too small for an `f32` volume), so the mass shares of
+    /// its detached bodies and its remainder are undefined. Decided before anything is checked or
+    /// created: nothing changed, and every command of the batch fails with it.
+    MassShareUnknown,
+    /// oxijolt refuses the children this command would leave on the moving parent
+    /// (`BodyMut::check_shape`, the payload): a dynamic remainder's mass outside
+    /// [`MIN_MASS..=MAX_MASS`](oxijolt::limits::MIN_MASS), an inertia Jolt cannot invert, or forces
+    /// or torques added to the parent since the last step (through the
+    /// [`JoltWorld`](crate::JoltWorld) hatch; the plugin does not clear them). This command's
+    /// children stay on the parent and nothing was created for it; later commands of the batch go
+    /// ahead. The commands of one batch are first checked together: when the parent accepts what
+    /// all of them leave, they all commit and only that is checked; otherwise each is checked in
+    /// creation order against what it would leave
+    /// ([`DetachCollider`'s moving parents](DetachCollider#moving-parents)).
+    RemainderRefused(BodyError),
 }
 
 impl fmt::Display for DetachError {
@@ -310,10 +383,6 @@ impl fmt::Display for DetachError {
                 f,
                 "{child} has scale {scale}; a detached body must be unit-scale"
             ),
-            Self::MovingParent(motion) => write!(
-                f,
-                "the parent is {motion:?}; only static parents can detach children"
-            ),
             Self::UsedByConstraint(blockers) => {
                 write!(f, "{} constraint(s) use the parent body", blockers.len())
             }
@@ -323,6 +392,16 @@ impl fmt::Display for DetachError {
             Self::EmptyParent => write!(f, "the parent would keep no child"),
             Self::Child { child, error } => write!(f, "child {child}: {error}"),
             Self::Native(error) => write!(f, "oxijolt refused the new body: {error}"),
+            Self::MassShareUnknown => write!(
+                f,
+                "the parent has a Mass but its shape has no positive mass to share it by"
+            ),
+            Self::RemainderRefused(error) => {
+                write!(
+                    f,
+                    "oxijolt refused the children left on the parent: {error}"
+                )
+            }
         }
     }
 }
@@ -331,7 +410,7 @@ impl Error for DetachError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Child { error, .. } => Some(error),
-            Self::Native(error) => Some(error),
+            Self::Native(error) | Self::RemainderRefused(error) => Some(error),
             _ => None,
         }
     }

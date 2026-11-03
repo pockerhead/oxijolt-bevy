@@ -1,7 +1,8 @@
 //! Law 8, waiting detaches: a detach command accepted by one `Prepare` and run at a later one ends
 //! in a commit or exactly one typed `DetachFailed`, whatever changes while it waits: the root
 //! stops being a root (its `RigidBody` removed for good or added back later, the root despawned),
-//! the parent becomes a moving body, the child is despawned, an island's destination gains a
+//! the parent's `RigidBody` is edited (not applied to the live body, so it commits as the native
+//! static parent), the child is despawned, an island's destination gains a
 //! `ChildOf`, a `Collider`, a child or its own `RigidBody` and `Collider` or is despawned, the
 //! parent's body creation is refused or its geometry cannot be built, the root gains a `ChildOf`
 //! (held if it has a body), the target child gains its own `RigidBody`. A refused request does not hold back the next one on the same parent.
@@ -10,10 +11,11 @@ mod compounds_support;
 mod support;
 
 use bevy::prelude::*;
-use oxijolt::FixedConstraintSettings;
+use oxijolt::{FixedConstraintSettings, MotionType};
 use oxijolt_bevy::{
     BodyCreationError, BodyCreationFailed, Collider, CompoundError, CompoundRebuildFailed,
-    DetachCollider, DetachError, DetachFailed, DetachIsland, FixedJoint, RigidBody,
+    DetachCollider, DetachError, DetachFailed, DetachIsland, FixedJoint, JoltWorld, Mass,
+    RigidBody,
 };
 
 use compounds_support::{body_count, collider_below, cube, rebuilds, spawn_compound, tick, ticks};
@@ -302,7 +304,7 @@ fn law_8_a_waiting_island_whose_destination_changes_is_refused() {
 }
 
 #[test]
-fn law_8_a_waiting_detach_whose_parent_becomes_moving_is_refused() {
+fn law_8_a_waiting_detach_whose_parent_rigid_body_is_edited_commits_as_native() {
     for (motion, before_edit) in [RigidBody::Dynamic, RigidBody::Kinematic]
         .into_iter()
         .flat_map(|motion| (1..=WAIT).map(move |before_edit| (motion, before_edit)))
@@ -311,18 +313,27 @@ fn law_8_a_waiting_detach_whose_parent_becomes_moving_is_refused() {
         let (root, children) = building(&mut app);
         detach(&mut app, children[0]);
         ticks(&mut app, before_edit);
+        // A `RigidBody` changed on a live body is not applied: the native parent stays static.
         app.world_mut().entity_mut(root).insert(motion);
         ticks(&mut app, AFTER);
         let what = format!("made {motion:?} after {before_edit} tick(s)");
-        assert_one_failure(
-            &app,
-            children[0],
-            root,
-            DetachError::MovingParent(motion),
-            &what,
+        assert_eq!(failed(&app), [], "{what}");
+        let parent = support::body_of(&mut app, root).expect("the parent keeps its body");
+        let native = app
+            .world()
+            .resource::<JoltWorld>()
+            .body(parent)
+            .map(|b| b.motion_type());
+        assert_eq!(native, Ok(MotionType::Static), "{what}");
+        let piece = support::body_of(&mut app, children[0]).expect("committed");
+        let state = support::native(&app, piece).expect("the new body");
+        assert_eq!(
+            (state.linear, state.angular),
+            (oxijolt::Vec3::ZERO, oxijolt::Vec3::ZERO),
+            "{what}: a static parent hands no velocity"
         );
-        assert_eq!(support::body_of(&mut app, children[0]), None, "{what}");
-        assert_eq!(body_count(&app), 1, "{what}");
+        assert_eq!(app.world().get::<Mass>(children[0]), None, "{what}");
+        assert_eq!(body_count(&app), 2, "{what}");
         assert_eq!(
             collider_below(&mut app, 0.0, 0.0),
             Some(children[0]),

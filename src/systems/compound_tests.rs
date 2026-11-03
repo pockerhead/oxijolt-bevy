@@ -10,9 +10,9 @@ use bevy::tasks::AsyncComputeTaskPool;
 use bevy::time::TimeUpdateStrategy;
 use oxijolt::{BodyId, FixedConstraintSettings, WorldSettings};
 
-use crate::components::{Collider, RigidBody, StableId};
+use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
 use crate::compound_sync::{Built, CompoundMember, CompoundRoot};
-use crate::compounds::{CompoundError, DetachCollider, DetachError, DetachFailed, DetachIsland};
+use crate::compounds::{CompoundError, DetachCollider, DetachFailed, DetachIsland};
 use crate::convert::translation_to_jolt;
 use crate::diagnostics::JoltDiagnostics;
 use crate::joint_ownership::JointHandle;
@@ -390,7 +390,7 @@ fn detach_island_moves_children_into_one_new_compound_body() -> TestResult {
 }
 
 #[test]
-fn detach_from_a_moving_parent_is_refused_before_any_build() -> TestResult {
+fn detach_from_a_moving_parent_commits_with_the_point_velocity() -> TestResult {
     let mut app = app(1)?;
     let (root, children) = compound(
         &mut app,
@@ -398,27 +398,53 @@ fn detach_from_a_moving_parent_is_refused_before_any_build() -> TestResult {
         Transform::IDENTITY,
         &[Vec3::X, -Vec3::X],
     )?;
+    app.world_mut()
+        .entity_mut(root)
+        .insert(AngularVelocity(Vec3::new(0.0, 0.0, 2.0)));
     tick(&mut app);
     tick(&mut app);
     let id = body(&app, root).ok_or("no compound body")?;
-    let created = revision(&app, id);
+    let created = revision(&app, id).ok_or("no revision")?;
     app.world_mut()
         .commands()
         .entity(children[0])
         .queue(DetachCollider {
             motion: RigidBody::Dynamic,
         });
-    tick(&mut app);
-    let failed = &app.world().resource::<SeenDetachFailed>().0;
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].target, children[0]);
-    assert_eq!(failed[0].parent, Some(root));
+    for _ in 0..3 {
+        if body(&app, children[0]).is_some() {
+            break;
+        }
+        tick(&mut app);
+    }
+    assert!(app.world().resource::<SeenDetachFailed>().0.is_empty());
+    let piece = body(&app, children[0]).ok_or("the child got no body")?;
+    assert_ne!(piece, id);
+    assert_eq!(revision(&app, id), Some(created + 1));
     assert_eq!(
-        failed[0].error,
-        DetachError::MovingParent(RigidBody::Dynamic)
+        app.world().get::<RigidBody>(root),
+        Some(&RigidBody::Dynamic)
     );
-    tick(&mut app);
-    assert_eq!(revision(&app, id), created);
+    // The parent spins at 2 rad/s about z with its centre of mass at the origin, so the child 1 m
+    // out leaves at about 2 m/s in the xy plane (a few steps of Jolt's default damping later).
+    let linear = app
+        .world()
+        .get::<LinearVelocity>(children[0])
+        .ok_or("no velocity")?
+        .0;
+    let angular = app
+        .world()
+        .get::<AngularVelocity>(children[0])
+        .ok_or("no spin")?
+        .0;
+    assert!(
+        (linear.length() - 2.0).abs() < 0.05 && linear.z.abs() < 1e-3,
+        "{linear}"
+    );
+    assert!(
+        (angular - Vec3::new(0.0, 0.0, 2.0)).length() < 0.05,
+        "{angular}"
+    );
     Ok(())
 }
 

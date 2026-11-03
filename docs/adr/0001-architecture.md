@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
-- **Targets:** Bevy 0.20.1, oxijolt main @ e054be4 (version 1.5.0+jolt-5.6.0, git dependency until 1.6.0),
+- **Targets:** Bevy 0.20.1, oxijolt main @ 0e6d94b (version 1.5.0+jolt-5.6.0, git dependency until 1.6.0),
   rustc 1.97.1
 
 How sources are cited. Bevy links point at tag `v0.20.1` on GitHub with line anchors. oxijolt and
@@ -10,15 +10,18 @@ oxijolt-sys links point at the docs.rs source view of version 1.5.0, with the li
 reference links at the end of this document list every file). Two links stay on 1.4.0, because text cited
 through them changed in 1.5.0: `body/access.rs` and one of the two `constraint/coupling.rs` links. The vendored
 Jolt 5.6.0 sources are cited through the oxijolt-sys 1.5.0 source view. The plugin builds against oxijolt
-main at `e054be43077ef52922e51bddd7f47808baefa6ed` (D14). Files that changed between v1.5.0 and the earlier
+main at `0e6d94b513f74065715c87d078a44e251c2443ca` (D14). Files that changed between v1.5.0 and the earlier
 pin `f57b66c` keep their 1.5.0 links where the cited lines did not move; four links whose cited lines moved
 (`world.rs`, `world/settings.rs`, `listener/mod.rs`, `job_system.rs`) point at `f57b66c` on GitHub instead,
 with the cited text unchanged; these four files are the same at `e054be4`. The files `e054be4` changes against
 `f57b66c` and that this document cites (`body/structure.rs`, `body/access.rs`, `body/handle.rs`,
 `constraint/world.rs`, `shape.rs`) keep their 1.5.0 links and line numbers: they cite 1.5.0 behaviour, which
 `e054be4` keeps for every call the plugin makes; the one cited rule it changes (a static body that constraints
-use may change shape, pockerhead/oxijolt#13) is marked where it is cited and in section 6. Vendored Jolt
-sources are the same in all three. Nothing here relies on an oxijolt change that is not on the pinned commit.
+use may change shape, pockerhead/oxijolt#13) is marked where it is cited and in section 6. Against `e054be4`,
+`0e6d94b` adds `PhysicsWorld::check_body` to `body/access.rs` and extends the rustdoc of
+`BodyMut::check_shape` in `body/structure.rs` (pockerhead/oxijolt#19); the `oj-e-*` links stay on `e054be4`,
+whose cited text `0e6d94b` keeps. Vendored Jolt sources and oxijolt-sys are the same in all four. Nothing here
+relies on an oxijolt change that is not on the pinned commit.
 
 ## 1. Context
 
@@ -398,7 +401,8 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
   the ordinary joint pass right after, in the same `Prepare`; their failures are ordinary
   `JointCreationFailed`. Different parents are independent. Pose: the parent's
   native pose times the child's local pose, in `Real` (never `GlobalTransform`). The new body's properties
-  come from the target entity's own components, defaults otherwise; its velocities are zero.
+  come from the target entity's own components, defaults otherwise; from a static parent its velocities are
+  zero, from a moving parent they follow the parent's motion (*Moving parents* below).
 - **Detach batches (amended; replaces "at most one detach per parent per `Prepare`").** Every
   valid request queued on a parent when its build is requested forms one frozen batch, each paired with its
   target's `(OrderKey, SpawnSeq)` read at that moment and sorted by it. That one key orders everything: the
@@ -427,8 +431,8 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
     command (walking in key order) that would take its last children (`EmptyParent`); these are decided
     before any native call, so a command refused this way stays refused even if a later creation failure
     would have left a child. The engine runs the parent prechecks once (missing body or stale base: every
-    output retries; moving or constrained parent: every output fails), then creates the outputs one by one in
-    key order. A failed `create_body` changes nothing and fails only that output (`Native`); once the world is
+    output retries; constrained parent: every output fails). For a static parent it then creates the outputs
+    one by one in key order (a moving parent follows the three phases of *Moving parents* below). A failed `create_body` changes nothing and fails only that output (`Native`); once the world is
     full every later output fails with `Native(TooManyBodies)`, so the commands that fit commit in order. The
     parent then gets one `set_shape`: the planned remainder when every output was created, a remainder built
     inline from the same parts when only some were (certified, so it builds), none when none was. No
@@ -440,18 +444,62 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
     `create_body` calls, one `set_shape`, an inline remainder only after a failed creation, one
     `optimize_broad_phase`; requests, outputs and created owners are found through ordered indexes, so the
     plugin's own lookups are O(N log N). ECS: one member index per parent, per-target hierarchy edits (Bevy's
-    `Children` removal is linear, so N leaf detaches move O(N·M) elements inside Bevy). Measured in
-    [docs/bench/detach-batch.md](../bench/detach-batch.md).
+    `Children` removal is linear, so N leaf detaches move O(N·M) elements inside Bevy). A moving parent adds
+    N `check_body` calls and one `check_shape` on the common path, plus one inline remainder build when not
+    every output is selected; the fallback adds up to one remainder build and one `check_shape` per output,
+    O(N·M) in the commit `Prepare`, accepted by the owner without a cap or time-slicing. Measured in
+    [docs/bench/detach-batch.md](../bench/detach-batch.md): the common path is 1.03-1.22x the same batch on a
+    static parent; the fallback at 1000 outputs of a 1500-child parent takes 178.6 ms (median).
   - *Instrumentation.* `Prepare` runs inside the tracing span `oxijolt_bevy_prepare`, every compound build
     inside `oxijolt_bevy_compound_build`, and a `Prepare` that ran detach transactions writes one debug event
     of target `oxijolt_bevy::detach_profile` (batches, outputs, created, and the nanoseconds of the
-    creations, the parents' `set_shape`, the inline remainders and the broad-phase optimization).
-- **Static parents only until the plugin adopts pockerhead/oxijolt#12 (amended in M10).** The velocity
-  policy of the first version (the parent's `v + ω × r`) and a moving parent's mass bookkeeping need the
-  body's and the shape's centre of mass. The pinned revision exposes both (#12, section 6), but the plugin
-  does not use them yet, so the refusal is a plugin limit, not a missing upstream capability: detach from a
-  dynamic or kinematic parent is refused with `DetachError::MovingParent` before any build; for a static
-  parent that policy is zero velocities. Lifting the refusal is a separate item that adopts the #12 getters.
+    creations, the parents' `set_shape`, the inline remainders and the broad-phase optimization; for moving
+    parents also `check_ns` / `checks` of the remainder checks, `body_check_ns` / `body_checks` of the
+    settings checks, and `fallback_commits` / `fallback_outputs`). `JoltDiagnostics::detach_fallback_commits`
+    counts the commits that entered the fallback, `detach_fallback_outputs` the outputs it examined.
+- **Moving parents (amended; uses pockerhead/oxijolt#12, #15, #16, #19).** A detach from a dynamic or
+  kinematic parent commits; `DetachError::MovingParent` of the first M10 version is removed. Poses and
+  velocities come from the native state at the commit `Prepare`: the parent's centre of mass `c0`, `v`, `ω`
+  and motion type (`BodyRef::center_of_mass_position`, #12).
+  - *Velocities.* A dynamic or kinematic piece gets `v + ω × (c − c0)` at its own centre of mass `c`
+    (clamped to `MAX_LINEAR_VELOCITY · (1 − 1e-5)`) and `ω` (rigid split); a static piece gets exact zeros;
+    a kinematic piece is driven to its `Transform` by the same tick's `SyncToPhysics`. A dynamic remainder
+    gets `v + ω × (c_new − c0)` set after `set_shape` (Jolt keeps velocities about the centre of mass); a
+    kinematic parent keeps its velocity. The commit wakes the parent and the bodies near it (oxijolt#14 is
+    not wrapped).
+  - *Mass.* A parent `Mass(m)` is the mass of the whole: the remainder and each piece without its own `Mass`
+    get `m · s / S` from Jolt's shape masses (`Shape::mass_properties`, #15), clamped to
+    `MIN_MASS..=MAX_MASS`; the ECS parent `Mass` is rewritten to its share and pieces get `Mass(share)`,
+    unless the user edited or removed the value in the same update. An undefined ratio (for example a whole
+    of zero shape mass) is `DetachError::MassShareUnknown` for every output, before any mutation. A piece
+    with its own `Mass` keeps it.
+  - *Transaction.* (1) Every output's exact creation settings are checked with `PhysicsWorld::check_body`
+    (#19); a refusal fails that output alone (`Native`). (2) The outputs that fit (`max_bodies -
+    body_count`) are selected in key order, owners unique; one final remainder (all selected outputs taken)
+    is checked with `BodyMut::check_shape` (#16) at its share. If Jolt accepts it, every selected output is
+    created and the remainder applied; intermediate remainders are never built or checked, and capacity or
+    owner exclusions become final. (3) If it refuses it, the fallback walks every settings-valid output in
+    key order with owners and capacity counted from what it creates: it checks the remainder that output
+    would leave, refuses that output alone with `DetachError::RemainderRefused` (it keeps its children) or
+    creates it; a refused final remainder is reused only for an identical membership. Expected refusals
+    (settings, capacity, remainder) mutate nothing. The breach rests on the documented rules at `0e6d94b`:
+    `check_body` performs `create_body`'s checks and never reports a full world, the capacity is counted,
+    and a `check_shape` verdict depends on the parent's motion type, sensor flag, pending loads, holders and
+    presence, not on other bodies. A `create_body` failure after the checks is a breach or, for
+    `AllocationFailed`, a resource failure. After an accepted final remainder it is contained by removing
+    what was created, which wakes neighbours and is not a full rollback: every selected output fails with
+    `Native`, every outcome is flagged and an `error!` is logged. In the fallback it fails that output alone
+    with `Native` and the others go ahead; an `AllocationFailed` there is neither flagged nor logged (the
+    typed error is its report), a breach is flagged and logged. `RemainderRefused` also covers forces or
+    torques added to the parent through `JoltWorld` since the last step; the plugin does not clear them.
+  - *Law domain.* The linear and angular momentum of the parent and its pieces are conserved when every
+    participant is dynamic, no piece has its own `Mass`, no mass or velocity clamp is active, and Jolt's
+    inertia fallback (a mass-scaled inertia below its threshold, replaced by a sphere's) applies to no
+    participant. Outside the domain the change is predicted and tested: an own `Mass(m')` changes the
+    momentum by `ΔP = (m' − share) u` and `ΔL(c0) = ΔI ω + d × ΔP`. Kinematic parents and static or
+    kinematic outputs get only the velocity policy.
+  - A dynamic or kinematic parent that a constraint uses is refused (`UsedByConstraint`); #13 covers static
+    bodies only.
 
 **Alternatives.**
 - (a) Avian-style descendants at any depth: needs transform propagation in the fixed schedule; later.
@@ -463,12 +511,13 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
 **Consequences.** Async readiness becomes an input the determinism harness must control; with eligibility by
 step and inline completion it is controlled by construction (law 4 parks the async pool in its chunk-7 rows).
 Compound roots appear `latency` steps after they are spawned, and rebuilds publish `latency` steps after the
-edit. Scaled compound roots, nested hierarchies and detach from moving parents wait for later milestones.
+edit. Scaled compound roots and nested hierarchies wait for later milestones.
 Contact messages and raw batches name the child collider (`CollisionStart::collider1/2`,
 `StepEvents::collider`, `JoltEntities::collider_of`).
 
-**Gate.** Law 8 (`tests/law_compounds.rs`); law 4's corpus includes compound children, detach and controlled
-async readiness.
+**Gate.** Law 8 (`tests/law_compounds.rs`; moving parents in `tests/law_compounds_moving.rs`,
+`law_compounds_moving_policy.rs` and `law_compounds_moving_waiting.rs`); law 4's corpus includes compound
+children, detach, controlled async readiness and detach from moving parents (scene `moving_compounds`).
 
 ### D7. Interpolation
 
@@ -822,7 +871,8 @@ They are wrapped in M7, which amends the decision as follows.
   sync adds persistent forces, so `ExternalForce` does not block it. A refusal is the typed
   `BodyInputError::Mass` diagnostic, reported once per request and error and retried on later ticks while the
   request differs, since the constraint or loads may go away. Mass applies to kinematic bodies too (kept for
-  when they become dynamic).
+  when they become dynamic). On a compound root `Mass` is the mass of the whole; a detach from a moving
+  parent rewrites it to the remainder's share and inserts `Mass(share)` on the pieces (D6 *Moving parents*).
 - Refusals of the other setters are typed `BodyInputError` variants, one per field (the two damping fields
   separately: oxijolt accepts or refuses each on its own, `body/properties.rs` lines 219-243), reported once
   per request and not retried until the request changes. Jolt refuses `Sensor` and `Ccd` together, so their
@@ -859,12 +909,13 @@ not wrap.
   (create or adopt native objects under plugin ownership) and contact hooks (one plugin-owned listener slot,
   oxijolt `listener/mod.rs` line 641 [src][oj-listener]) are later milestones.
 - **oxijolt dependency (amended in M10).** `oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev =
-  "e054be43077ef52922e51bddd7f47808baefa6ed", default-features = false, features = ["glam033"] }`, a git
+  "0e6d94b513f74065715c87d078a44e251c2443ca", default-features = false, features = ["glam033"] }`, a git
   dependency on oxijolt main pinned to one commit (owner decision, 2026-11-02): oxijolt 1.6.0 is held back until
   the plugin and the game ship, and the plugin follows main meanwhile. The rev moves only by a deliberate bump
-  (the last one, from `f57b66c`, brought pockerhead/oxijolt#12-#18; section 6). The commit carries version
-  1.5.0 and the same vendored Jolt and joltc sources as the 1.5.0 release; M10 uses only API present in 1.5.0,
-  and the plugin uses none of the API added after it yet. Its build inputs (`native/`,
+  (the last one, from `e054be4`, brought pockerhead/oxijolt#19; the one before, from `f57b66c`, brought
+  pockerhead/oxijolt#12-#18; section 6). The commit carries version
+  1.5.0 and the same vendored Jolt and joltc sources as the 1.5.0 release; of the API added after 1.5.0 the
+  plugin uses only #12, #15, #16 and #19, for detach from moving parents (D6). Its build inputs (`native/`,
   `build.rs`) differ from those of the 1.5.0 release archives, so `prebuilt` finds no matching archive and
   oxijolt-sys builds from source with one warning; the build needs CMake and a C++ toolchain, locally and on
   CI. With 1.6.0 the
@@ -985,11 +1036,11 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 1 | Ordering, `src/engine/tests/ordering.rs` (in-crate) | same pending set in permuted arrival orders gives the same ids; `Stable` before `Spawn`; duplicate `StableId` diagnostic; index reuse | sort by arrival order |
 | 2 | Removal closure, `src/engine/tests/removal.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids | drop the reverse-reference step; remove bodies before constraints |
 | 3 | No orphans, `tests/law_no_orphans.rs` | seeded spawn/despawn/remove/re-add sequences of bodies, joints, couplings, compound children, hierarchy despawn, joint and body in the same frame in both orders, creation failure, `Time<Virtual>` paused despawn, zero-tick updates, `PhysicsPaused`; D5 clauses (1)-(4) after every update, via read-only diagnostics | skip the removal hook; skip the coupling closure |
-| 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, live property changes (M7) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
+| 4 | Determinism, `tests/law_determinism.rs` | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, detach from dynamic and kinematic parents incl. the fallback, live property changes (M7) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
 | 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients) | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
-| 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing; a detach batch publishes once, one outcome per command, no rollback | remove the revision guard; commit the parent rebuild before body creation succeeds |
+| 8 | Compounds, `tests/law_compounds.rs` | ordered children, scaled leaf accepted, scaled root rejected, stale async result dropped, one rebuild per parent per tick, detach pose/velocity/mass policy, failed detach commits nothing; a detach batch publishes once, one outcome per command, no rollback; from a moving parent, momentum conserved in the stated domain and the predicted change outside it, mass shares, per-motion-type velocity policy | remove the revision guard; commit the parent rebuild before body creation succeeds; drop the dynamic remainder's velocity correction |
 | 9 | Interpolation, `tests/law_interpolation.rs` and `tests/law_interpolation_pauses.rs` | eased values never reach Jolt; 0/1/N ticks; prolonged sleep (no stale blend); user teleport; explicit same-bits teleport; both pauses (frozen from a zero-tick frame on; a rejected timestep freezes, resets on an accepted pose, recovers) | remove the restore; skip the history shift on unchanged ticks |
 | 10 | Breakables, `tests/law_breakables.rs` | vector length; disabled and sleeping samples skipped; a gap resets the count; reset on under-threshold or config change; threshold validation (0, NaN, infinity); deterministic cap selection; non-fixed kinds rejected; rows at substeps 1 and 2; evaluated set from the pre-step snapshot (bodies woken by a collision inside the step skipped, stale and fresh cases evaluated the next step; plugin wakes before the step evaluated at once); standing tower and support removal with measured, stated bounds | drop the enabled check; drop the `last_step` freshness check |
 | 11 | Settle, `tests/law_settle.rs` | box stack, pyramid, fixed-joint tower, compound on a plane; whole-trajectory finite and peak bounds; final sleep by a stated tick; resting depth vs analytic half-extent; baselines named by cargo profile | disable sleeping in the implementation |
@@ -1027,14 +1078,14 @@ feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
 ## 6. Upstream dependencies
 
 Status checked on 2026-11-02 against the oxijolt 1.5.0 source (docs.rs source view), oxijolt main at the
-earlier pin `f57b66c` and `gh issue view`, and again on 2026-11-03 for #12-#18 against the pinned commit `e054be4`
-(D14). #4, #6, #7, #8 and #9 shipped in 1.5.0; their GitHub issues were still open on 2026-11-01. #5 and #10-#18
-are open on GitHub on 2026-11-03. Work for #5, #10 and #11 is on main at `f57b66c` (the cited files are the same at
-`e054be4`), and work for #12-#18 is on main at `e054be4`; none of it is in a release. The decisions above state
-1.5.0 capability; nothing here relies on work that is not on the pinned commit. Shipped means available in oxijolt, not yet
+earlier pin `f57b66c` and `gh issue view`, again on 2026-11-03 for #12-#18 against the commit `e054be4`, and for
+#19 against the pinned commit `0e6d94b` (D14). #4, #6, #7, #8 and #9 shipped in 1.5.0; their GitHub issues were
+still open on 2026-11-01. #5 and #10-#19 are open on GitHub on 2026-11-03. Work for #5, #10 and #11 is on main at
+`f57b66c` (the cited files are the same at `e054be4`), work for #12-#18 is on main at `e054be4` and work for #19
+at `0e6d94b`; none of it is in a release. The decisions above state 1.5.0 capability; nothing here relies on work that is not on the pinned commit. Shipped means available in oxijolt, not yet
 wrapped by the plugin: each one is wrapped by the milestone of the decision it affects.
 
-| Issue | Title (as filed) | Affects | Status in 1.5.0 and on main (`f57b66c`, `e054be4`), or until it ships |
+| Issue | Title (as filed) | Affects | Status in 1.5.0 and on main (`f57b66c`, `e054be4`, `0e6d94b`), or until it ships |
 |---|---|---|---|
 | [pockerhead/oxijolt#4](https://github.com/pockerhead/oxijolt/issues/4) | Add a glam033 feature for Bevy 0.20 | D14 conversion | shipped: feature `glam033` (`Cargo.toml` line 60 [src][oj-cargo], `glam_interop/conversions.rs` lines 24-67 [src][oj-glam]); `convert` uses it |
 | [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | open; no wasm target in 1.5.0 (oxijolt-sys `build/targets.rs` lines 78-82 [src][sys-targets]); wasm32 builds are merged on main at `f57b66c`, not released; D16 unchanged |
@@ -1044,13 +1095,14 @@ wrapped by the plugin: each one is wrapped by the milestone of the decision it a
 | [pockerhead/oxijolt#9](https://github.com/pockerhead/oxijolt/issues/9) | Public getter for the constraints a gear / rack-and-pinion references | D4 removal closure | shipped: `gear1_constraint`, `gear2_constraint`, `pinion_constraint`, `rack_constraint` (`constraint/coupling.rs` lines 256-267 and 449-462 [src][oj-coupling]) |
 | [pockerhead/oxijolt#10](https://github.com/pockerhead/oxijolt/issues/10) | Read back the job system and concurrency a PhysicsWorld was created with | law 4 gate (D8) | open; not in 1.5.0. At `f57b66c`: `PhysicsWorld::job_system_kind`, `PhysicsWorld::max_concurrency` (`world.rs` lines 548 and 557 [src][oj-world]) and `WorldSettings::job_system_kind` (`world/settings.rs` line 294 [src][oj-settings]); not used by M10, so the gate still cannot prove that the Pool4 and Single rows run on different job systems |
 | [pockerhead/oxijolt#11](https://github.com/pockerhead/oxijolt/issues/11) | WorldSettings read-only getters (limits, gravity, layers, solver steps, slop) | D8, D15 `JoltSettings::world()` | open; not in 1.5.0. At `f57b66c`: `PhysicsWorld::max_bodies`, `max_body_pairs`, `max_contact_constraints`, `temp_allocator_size` and `layers` (`world.rs` lines 589-618 [src][oj-world]); not wrapped by M10; `world()` still returns the opaque base settings |
-| [pockerhead/oxijolt#12](https://github.com/pockerhead/oxijolt/issues/12) | Public centre-of-mass getters for bodies and shapes | D6 detach from a moving parent | open; on main at `e054be4`, not released: `BodyRef::center_of_mass_position` (`body/handle.rs` line 75 [src][oj-e-handle]) and the now public `Shape::center_of_mass` (`shape.rs` line 870 [src][oj-e-shape]). Not wrapped: detach from a dynamic or kinematic parent stays a typed refusal (`DetachError::MovingParent`) until the detach-from-a-moving-parent work adopts it; a static parent is fully supported |
+| [pockerhead/oxijolt#12](https://github.com/pockerhead/oxijolt/issues/12) | Public centre-of-mass getters for bodies and shapes | D6 detach from a moving parent | open; on main at `e054be4`, not released: `BodyRef::center_of_mass_position` (`body/handle.rs` line 75 [src][oj-e-handle]) and the now public `Shape::center_of_mass` (`shape.rs` line 870 [src][oj-e-shape]). Used by D6 (*Moving parents*): the parent's centre of mass at the commit gives the pieces' point velocities and the remainder's correction |
 | [pockerhead/oxijolt#13](https://github.com/pockerhead/oxijolt/issues/13) | Change the shape of a static body that is used by constraints | D6 rebuild of a constrained compound | open; on main at `e054be4`, not released: `BodyMut::set_shape` accepts a static body that constraints use and tells them how far the centre of mass moved (`body/structure.rs` lines 235 and 411 [src][oj-e-structure], `constraint/world.rs` line 721 [src][oj-e-cworld]); kinematic and dynamic bodies are still refused. Not wrapped: the plugin checks constraints itself before `set_shape`, so rebuilding or detaching from a parent that a constraint names stays a typed `UsedByConstraint` refusal, and the plugin never removes or recreates joints itself |
 | [pockerhead/oxijolt#14](https://github.com/pockerhead/oxijolt/issues/14) | set_shape: wake only around changed sub-shapes, not the whole old+new bounds | D6 rebuild of a live compound | open; on main at `e054be4`, not released: `BodyMut::set_shape_waking_in` (`body/structure.rs` line 282 [src][oj-e-structure]); `set_shape` keeps the whole-bounds wake. Not wrapped: every rebuild of a compound still wakes every body within the speculative contact distance of the body's whole bounds (measured in [docs/bench/compound-scale.md](../bench/compound-scale.md): all sleepers on a growing heap); the plugin adds no workaround |
-| [pockerhead/oxijolt#15](https://github.com/pockerhead/oxijolt/issues/15) | Public Shape::mass_properties (mass and inertia of a shape before a body exists) | D6 detach from a moving parent (mass shares) | open; on main at `e054be4`, not released: `Shape::mass_properties` and `MassProperties` (`shape/mass.rs` lines 18 and 47 [src][oj-e-mass]); not wrapped |
-| [pockerhead/oxijolt#16](https://github.com/pockerhead/oxijolt/issues/16) | Non-mutating BodyMut::check_shape: validate a shape for set_shape without applying it | D6 detach prechecks | open; on main at `e054be4`, not released: `BodyMut::check_shape` (`body/structure.rs` line 257 [src][oj-e-structure]); not wrapped: the plugin's detach prechecks stay its own |
+| [pockerhead/oxijolt#15](https://github.com/pockerhead/oxijolt/issues/15) | Public Shape::mass_properties (mass and inertia of a shape before a body exists) | D6 detach from a moving parent (mass shares) | open; on main at `e054be4`, not released: `Shape::mass_properties` and `MassProperties` (`shape/mass.rs` lines 18 and 47 [src][oj-e-mass]). Used by D6 (*Moving parents*): the shape masses of the whole, the remainder and each piece give the `Mass` shares |
+| [pockerhead/oxijolt#16](https://github.com/pockerhead/oxijolt/issues/16) | Non-mutating BodyMut::check_shape: validate a shape for set_shape without applying it | D6 detach prechecks | open; on main at `e054be4`, not released: `BodyMut::check_shape` (`body/structure.rs` line 257 [src][oj-e-structure]). Used by D6 (*Moving parents*): the final remainder, and in the fallback each output's remainder, is checked before any creation; the static path and the plugin's constraint check stay its own |
 | [pockerhead/oxijolt#17](https://github.com/pockerhead/oxijolt/issues/17) | QueryFilter: exclude a set of bodies (body predicate) | D11 queries | open; on main at `e054be4`, not released: `QueryFilter::body_filter`, a `Fn(BodyId) -> bool + Sync` closure that must not query the same world (`filter.rs` line 133 [src][oj-e-filter]); the plugin builds no filter with it yet (M11) |
 | [pockerhead/oxijolt#18](https://github.com/pockerhead/oxijolt/issues/18) | All-hits ray cast (cast_ray_all) | D11 queries | open; on main at `e054be4`, not released: `PhysicsWorld::cast_ray_all`, sorted by fraction, body id and sub-shape id (`query/mod.rs` line 189 [src][oj-e-query]); `cast_ray` keeps its closest-hit collector; not wrapped (M11) |
+| [pockerhead/oxijolt#19](https://github.com/pockerhead/oxijolt/issues/19) | Non-mutating PhysicsWorld::check_body, and document what keeps a check_shape verdict valid | D6 detach from a moving parent | open; on main at `0e6d94b`, not released: `PhysicsWorld::check_body` runs the checks of `create_body` without creating anything and never returns `TooManyBodies` (`body/access.rs` line 97 [src][oj-n-access]); the rustdoc of `BodyMut::check_shape` lists what its verdict depends on (motion type, sensor, pending forces, holders, presence), not other bodies. Used by D6 (*Moving parents*): every output's settings are checked first; the breach rule rests on these two documented rules |
 
 ## 7. Milestones
 
@@ -1095,8 +1147,8 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
 - **M10 Compounds and detach** (M3, M6; M8 for detach with joints): D6. AC: law 8; hits and events name the
   child; a stale async result is dropped; one rebuild per changed parent; a detached body sits at the child's
   world pose within 1e-5 m; the velocity and mass policy holds; a failed detach commits nothing. (Done: D6
-  amended for islands, the create-then-commit order, deterministic readiness, static parents until the
-  plugin adopts #12 and `UsedByConstraint` refusals; D2's `Prepare` order amended.)
+  amended for islands, the create-then-commit order, deterministic readiness, detach from moving parents
+  (#12, #15, #16, #19) and `UsedByConstraint` refusals; D2's `Prepare` order amended.)
 - **M11 Spatial queries** (M7, M10): the queries contract in D11. AC: results independent of worker count;
   heightfield dedupe.
 - **M12 Interpolation** (M3): D7. AC: law 9. (Done: D7 amended for kinematic targets, the accepted-pose
@@ -1115,8 +1167,8 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
 
 oxijolt 1.5.0+jolt-5.6.0 and oxijolt-sys 1.5.0+jolt-5.6.0 (docs.rs source view), except the two links
 marked 1.4.0, the `world.rs`, `world/settings.rs`, `listener/mod.rs` and `job_system.rs` links, which point
-at oxijolt main `f57b66c` on GitHub, and the `oj-e-*` links of the section 6 rows #12-#18, which point at the
-pinned commit `e054be4` on GitHub:
+at oxijolt main `f57b66c` on GitHub, the `oj-e-*` links of the section 6 rows #12-#18, which point at
+`e054be4` on GitHub, and the `oj-n-*` link of row #19, which points at the pinned commit `0e6d94b`:
 
 [oj-world]: https://github.com/pockerhead/oxijolt/blob/f57b66ca1ddd9e5795f8a9fc8693323d194fcbed/crates/oxijolt/src/world.rs
 [oj-cworld]: https://docs.rs/crate/oxijolt/1.5.0/source/src/constraint/world.rs
@@ -1155,6 +1207,7 @@ pinned commit `e054be4` on GitHub:
 [oj-e-mass]: https://github.com/pockerhead/oxijolt/blob/e054be43077ef52922e51bddd7f47808baefa6ed/crates/oxijolt/src/shape/mass.rs
 [oj-e-filter]: https://github.com/pockerhead/oxijolt/blob/e054be43077ef52922e51bddd7f47808baefa6ed/crates/oxijolt/src/filter.rs
 [oj-e-query]: https://github.com/pockerhead/oxijolt/blob/e054be43077ef52922e51bddd7f47808baefa6ed/crates/oxijolt/src/query/mod.rs
+[oj-n-access]: https://github.com/pockerhead/oxijolt/blob/0e6d94b513f74065715c87d078a44e251c2443ca/crates/oxijolt/src/body/access.rs
 [sys-ps]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/vendor/JoltPhysics/Jolt/Physics/PhysicsSystem.cpp
 [sys-ccm]: https://docs.rs/crate/oxijolt-sys/1.5.0/source/vendor/JoltPhysics/Jolt/Physics/Constraints/ContactConstraintManager.cpp
 [bm-cargo]: https://docs.rs/crate/bevy_math/0.20.1/source/Cargo.toml
@@ -1174,6 +1227,7 @@ pinned commit `e054be4` on GitHub:
 - At `e054be4`: [`body/handle.rs`][oj-e-handle], [`body/structure.rs`][oj-e-structure],
   [`shape.rs`][oj-e-shape], [`shape/mass.rs`][oj-e-mass], [`constraint/world.rs`][oj-e-cworld],
   [`filter.rs`][oj-e-filter], [`query/mod.rs`][oj-e-query]
+- At `0e6d94b`: [`body/access.rs`][oj-n-access]
 - oxijolt-sys: [vendored Jolt `BodyManager.cpp`][sys-bm], [`PhysicsSystem.cpp`][sys-ps],
   [`ContactConstraintManager.cpp`][sys-ccm], [`build/targets.rs`][sys-targets]
 - Other crates: [`bevy_math` 0.20.1 `Cargo.toml`][bm-cargo],

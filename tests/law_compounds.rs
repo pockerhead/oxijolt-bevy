@@ -2,8 +2,10 @@
 //! body is a child of that body's compound shape, ordered by `(StableId, spawn order)`; scaled
 //! leaves are accepted and scaled compound roots refused; a build overtaken before its
 //! eligibility tick is dropped; a parent publishes at most one geometry per tick; detach places
-//! the new body at the child's world pose with zero velocities and the mass of its own shape; a
-//! failed detach commits nothing; moving parents and constrained parents are refused with typed
+//! the new body at the child's world pose (with zero velocities and the mass of its own shape from
+//! a static parent); a failed detach commits nothing; a detach from a moving parent, awake or
+//! asleep, commits in its first eligible `Prepare` and wakes it (velocities, masses and momentum
+//! of moving parents are in `law_compounds_moving.rs`); constrained parents are refused with typed
 //! errors. Every case is observed through the public API: rays and `JoltEntities::collider_of` for
 //! the native geometry, typed messages for refusals.
 //!
@@ -565,8 +567,33 @@ fn moving_parent(app: &mut App, motion: RigidBody) -> (Entity, Vec<Entity>) {
     (root, children)
 }
 
+/// Queues a collider detach of `children[0]` and an island detach of `children[1]` into a new
+/// destination; returns the destination and the ticks until both are bodies (at most 6).
+fn detach_two(app: &mut App, children: &[Entity]) -> (Entity, u32) {
+    let destination = app.world_mut().spawn_empty().id();
+    detach(app, children[0], RigidBody::Dynamic);
+    detach_island(app, destination, vec![children[1]], RigidBody::Dynamic);
+    for n in 1..=6 {
+        tick(app);
+        let done = [children[0], destination].map(|e| support::body_of(app, e).is_some());
+        assert_eq!(done[0], done[1], "both commit in one Prepare");
+        if done[0] {
+            return (destination, n);
+        }
+    }
+    panic!("the detaches never committed: {:?}", failures(app));
+}
+
 #[test]
-fn law_8_detach_from_a_moving_parent_is_refused_before_any_build() {
+fn law_8_detach_from_a_moving_parent_commits_in_the_first_eligible_prepare() {
+    // The first eligible `Prepare` of a static parent of the same geometry.
+    let eligible = {
+        let mut app = app(1, false);
+        let (_, children) = moving_parent(&mut app, RigidBody::Static);
+        let (_, n) = detach_two(&mut app, &children);
+        assert_eq!(failures(&app), [], "GATE broken: the static twin");
+        n
+    };
     for motion in [RigidBody::Dynamic, RigidBody::Kinematic] {
         for asleep in [false, true] {
             let mut app = app(1, false);
@@ -589,28 +616,39 @@ fn law_8_detach_from_a_moving_parent_is_refused_before_any_build() {
             let state = support::native(&app, id).expect("the parent");
             assert_eq!(state.linear, oxijolt::Vec3::ZERO);
             assert_eq!(state.active, !asleep, "GATE broken: {motion:?} sleep state");
-            let geometry = |app: &mut App| {
-                [1.0, -1.0].map(|x| ray(app, [x, 10.0, 0.0], Vec3::new(0.0, -20.0, 0.0)))
-            };
-            let before = geometry(&mut app);
-            let destination = app.world_mut().spawn_empty().id();
-            detach(&mut app, children[0], RigidBody::Dynamic);
-            detach_island(&mut app, destination, vec![children[1]], RigidBody::Dynamic);
-            tick(&mut app);
-            let failed = failures(&app);
-            let targets: Vec<_> = failed.iter().map(|f| (f.target, f.parent)).collect();
+            let what = format!("{motion:?}, asleep {asleep}");
+            let (destination, n) = detach_two(&mut app, &children);
             assert_eq!(
-                targets,
-                [(children[0], Some(root)), (destination, Some(root))],
-                "{motion:?}, asleep {asleep}: refused in the first Prepare"
+                n, eligible,
+                "{what}: committed in the first eligible Prepare"
             );
-            for f in &failed {
-                assert_eq!(f.error, DetachError::MovingParent(motion));
+            assert_eq!(failures(&app), [], "{what}");
+            for (target, x) in [(children[0], 1.0), (destination, -1.0)] {
+                let body = support::body_of(&mut app, target);
+                assert_eq!(
+                    ray(&mut app, [x, 10.0, 0.0], Vec3::new(0.0, -20.0, 0.0)).map(|h| h.body),
+                    body,
+                    "{what}"
+                );
             }
+            assert_eq!(rebuilds(&app), 1, "{what}: one publication");
+            let native = match motion {
+                RigidBody::Kinematic => MotionType::Kinematic,
+                _ => MotionType::Dynamic,
+            };
+            let parent = app
+                .world()
+                .resource::<JoltWorld>()
+                .body(id)
+                .map(|body| (body.motion_type(), body.is_active()));
+            assert_eq!(parent, Ok((native, true)), "{what}: woken, motion kept");
+            assert_eq!(
+                collider_below(&mut app, 0.0, 1.0),
+                Some(children[2]),
+                "{what}"
+            );
             ticks(&mut app, 3);
-            assert_eq!(failures(&app).len(), 2, "nothing else is reported");
-            assert_eq!(geometry(&mut app), before);
-            assert_eq!(rebuilds(&app), 0);
+            assert_eq!(failures(&app), [], "{what}: nothing else is reported");
             let diagnostics = compounds_support::diagnostics(&app);
             assert_eq!(
                 (

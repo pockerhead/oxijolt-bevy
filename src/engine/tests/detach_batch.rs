@@ -23,14 +23,14 @@ use crate::engine::compounds::{
 use crate::engine::order::SpawnSeq;
 
 /// The owner of the compound parent.
-const PARENT: u64 = 1;
+pub(super) const PARENT: u64 = 1;
 /// The owner of a dynamic ball used as a neighbour or an owner that is already taken.
-const BALL: u64 = 2;
+pub(super) const BALL: u64 = 2;
 /// The owner of the first child; child `i` is owned by `CHILD + i`.
-const CHILD: u64 = 100;
+pub(super) const CHILD: u64 = 100;
 
 /// The children of the test parent: six cubes of half extent 0.5 at local x = -5, -3, ..., 5.
-fn six_cubes() -> Result<Arc<[CompoundPart]>, Box<dyn Error>> {
+pub(super) fn six_cubes() -> Result<Arc<[CompoundPart]>, Box<dyn Error>> {
     let shape = Arc::new(Shape::new_box(Vec3::new(0.5, 0.5, 0.5))?);
     let parts: Vec<CompoundPart> = (0..6u8)
         .map(|i| CompoundPart {
@@ -45,7 +45,7 @@ fn six_cubes() -> Result<Arc<[CompoundPart]>, Box<dyn Error>> {
 
 /// A sim without gravity (or with it) holding the compound parent of `parts` as revision 1, at
 /// the origin, with `settings`.
-fn parent_sim(
+pub(super) fn parent_sim(
     parts: &[CompoundPart],
     settings: BodySettings,
     world: WorldSettings,
@@ -65,12 +65,17 @@ fn parent_sim(
 }
 
 /// A world without gravity.
-fn weightless() -> WorldSettings {
+pub(super) fn weightless() -> WorldSettings {
     WorldSettings::default().gravity(Vec3::ZERO)
 }
 
 /// A leaf output of child `index`, created at order `spawn`, with `settings`.
-fn leaf(parts: &[CompoundPart], index: usize, spawn: u64, settings: BodySettings) -> DetachOutput {
+pub(super) fn leaf(
+    parts: &[CompoundPart],
+    index: usize,
+    spawn: u64,
+    settings: BodySettings,
+) -> DetachOutput {
     let part = &parts[index];
     DetachOutput {
         owner: part.owner,
@@ -79,11 +84,13 @@ fn leaf(parts: &[CompoundPart], index: usize, spawn: u64, settings: BodySettings
         shape: DetachShape::Leaf(Arc::clone(&part.shape)),
         settings,
         local: (part.position, part.rotation),
+        is_static: false,
+        inherit_mass: false,
     }
 }
 
 /// An island output of the children `indices` into the body of `owner`, created at order `spawn`.
-fn island(
+pub(super) fn island(
     parts: &[CompoundPart],
     indices: &[usize],
     owner: u64,
@@ -97,12 +104,14 @@ fn island(
         shape: DetachShape::Island(revision),
         settings: BodySettings::new_dynamic(),
         local: (Vec3::ZERO, Quat::IDENTITY),
+        is_static: false,
+        inherit_mass: false,
     })
 }
 
 /// The transaction of `outputs` on the parent at revision 1, with the planned remainder (revision
 /// 2) of every output's children.
-fn txn(
+pub(super) fn txn(
     parts: &Arc<[CompoundPart]>,
     outputs: Vec<DetachOutput>,
     certified: bool,
@@ -124,12 +133,13 @@ fn txn(
         parts: Arc::clone(parts),
         planned,
         certified,
+        whole_mass: None,
         outputs,
     })
 }
 
 /// A dynamic body that cannot be created: oxijolt refuses a zero mass.
-fn massless() -> BodySettings {
+pub(super) fn massless() -> BodySettings {
     BodySettings::new_dynamic().mass(0.0)
 }
 
@@ -157,7 +167,9 @@ fn x_of(index: u8) -> Real {
 }
 
 /// The owners and results of `outcome`, in outcome order.
-fn results(outcome: &DetachBatchOutcome) -> Vec<(u64, Result<BodyId, CompoundCommitError>)> {
+pub(super) fn results(
+    outcome: &DetachBatchOutcome,
+) -> Vec<(u64, Result<BodyId, CompoundCommitError>)> {
     outcome
         .outputs
         .iter()
@@ -166,7 +178,7 @@ fn results(outcome: &DetachBatchOutcome) -> Vec<(u64, Result<BodyId, CompoundCom
 }
 
 /// The new body of the output of `owner` in `outcome`.
-fn created(outcome: &DetachBatchOutcome, owner: u64) -> Result<BodyId, Box<dyn Error>> {
+pub(super) fn created(outcome: &DetachBatchOutcome, owner: u64) -> Result<BodyId, Box<dyn Error>> {
     let output = outcome
         .outputs
         .iter()
@@ -434,11 +446,12 @@ fn prechecks_fail_or_retry_the_whole_batch() -> TestResult {
         (BodySettings::new_kinematic(), MotionType::Kinematic),
     ] {
         let mut moving = parent_sim(&parts, settings, weightless())?;
-        every(
-            &run(&mut moving, two(&parts)?)?,
-            &CompoundCommitError::MovingParent(motion),
+        let outcome = run(&mut moving, two(&parts)?)?;
+        assert!(
+            outcome.outputs.iter().all(|output| output.result.is_ok()),
+            "{motion:?}: {outcome:?}"
         );
-        assert_eq!(moving.engine.world().body_count(), 1);
+        assert_eq!(moving.engine.world().body_count(), 3);
     }
 
     // At the hinge point, between children 2 and 3.

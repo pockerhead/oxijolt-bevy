@@ -918,12 +918,32 @@ fn detach_profile_event_reports_the_batch() {
     let captured = captured.lock().expect("capture");
     assert_eq!(captured.profiles.len(), 1, "{:?}", captured.profiles);
     let profile = &captured.profiles[0];
-    for (field, value) in [("batches", 1), ("outputs", 3), ("created", 3)] {
+    // A static parent: no native checks and no fallback.
+    let counts = [
+        ("batches", 1),
+        ("outputs", 3),
+        ("created", 3),
+        ("checks", 0),
+        ("body_checks", 0),
+        ("fallback_commits", 0),
+        ("fallback_outputs", 0),
+    ];
+    for (field, value) in counts {
         assert_eq!(profile.get(field), Some(&value), "{field}: {profile:?}");
     }
-    for field in ["create_ns", "set_shape_ns", "remainder_ns", "optimize_ns"] {
-        assert!(profile.contains_key(field), "{field}: {profile:?}");
-    }
+    let durations = [
+        "create_ns",
+        "set_shape_ns",
+        "remainder_ns",
+        "check_ns",
+        "body_check_ns",
+        "optimize_ns",
+    ];
+    let mut expected: Vec<&str> = counts.iter().map(|(field, _)| *field).collect();
+    expected.extend(durations);
+    expected.sort_unstable();
+    let fields: Vec<&str> = profile.keys().map(String::as_str).collect();
+    assert_eq!(fields, expected, "the event's field list");
     assert!(
         captured
             .closed

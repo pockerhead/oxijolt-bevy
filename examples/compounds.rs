@@ -10,7 +10,9 @@
 //! - A weld (a `FixedJoint`) to the building blocks every shape change: the detach is refused with
 //!   `DetachError::UsedByConstraint` naming the weld. The caller removes its weld, detaches, and
 //!   adds a weld again; the plugin never removes or recreates joints itself.
-//! - Detach from a moving body is refused with `DetachError::MovingParent`.
+//! - A spinning, falling crate (a dynamic compound) gives its lid away too: the lid leaves with
+//!   the crate's velocity at the lid's centre of mass, `v + ω × (c − c0)`, read in the `Prepare`
+//!   that commits the detach.
 //!
 //! Exits with an error unless every step behaves as described.
 
@@ -20,9 +22,9 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use oxijolt_bevy::oxijolt::{FixedConstraintSettings, RVec3, Real, Vec3 as JoltVec3};
 use oxijolt_bevy::{
-    Collider, CollisionEventsEnabled, CollisionStart, DetachCollider, DetachError, DetachFailed,
-    DetachIsland, FixedChildPoses, FixedJoint, JoltDiagnostics, JoltPlugin, JoltSettings,
-    PhysicsSystems, RigidBody,
+    AngularVelocity, Collider, CollisionEventsEnabled, CollisionStart, DetachCollider, DetachError,
+    DetachFailed, DetachIsland, FixedChildPoses, FixedJoint, JoltDiagnostics, JoltEntities,
+    JoltPlugin, JoltSettings, JoltWorld, LinearVelocity, PhysicsSystems, RigidBody,
 };
 
 /// Half extent of a block, m.
@@ -49,6 +51,66 @@ fn collect(
     }
 }
 
+/// The crate and its lid, the crate's native motion before each `Prepare` until the lid is a body
+/// (centre of mass, velocity, angular velocity), and the lid's centre of mass and
+/// `LinearVelocity` right after the `Prepare` that made it one.
+#[derive(Resource, Default)]
+struct LidProbe {
+    bodies: Option<(Entity, Entity)>,
+    before: Option<(RVec3, JoltVec3, JoltVec3)>,
+    at_commit: Option<(RVec3, Vec3)>,
+}
+
+fn probe_before_prepare(world: Res<JoltWorld>, bodies: JoltEntities, mut probe: ResMut<LidProbe>) {
+    let Some((crate_body, lid)) = probe.bodies else {
+        return;
+    };
+    if probe.at_commit.is_some() || bodies.body_of(lid).is_some() {
+        return;
+    }
+    if let Some(body) = bodies
+        .body_of(crate_body)
+        .and_then(|id| world.body(id).ok())
+    {
+        let motion = (
+            body.center_of_mass_position(),
+            body.linear_velocity(),
+            body.angular_velocity(),
+        );
+        probe.before = Some(motion);
+    }
+}
+
+fn probe_after_prepare(
+    world: Res<JoltWorld>,
+    bodies: JoltEntities,
+    velocities: Query<&LinearVelocity>,
+    mut probe: ResMut<LidProbe>,
+) {
+    let Some((_, lid)) = probe.bodies else {
+        return;
+    };
+    if probe.at_commit.is_some() {
+        return;
+    }
+    let com = bodies
+        .body_of(lid)
+        .and_then(|id| world.body(id).ok())
+        .map(|body| body.center_of_mass_position());
+    if let (Some(com), Ok(velocity)) = (com, velocities.get(lid)) {
+        probe.at_commit = Some((com, velocity.0));
+    }
+}
+
+/// `a - b` in metres, subtracted in `Real` and narrowed to `f32`.
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "`Real` is `f32` unless `double-precision` makes it `f64`"
+)]
+fn offset(a: RVec3, b: RVec3) -> [f32; 3] {
+    [(a.x - b.x) as f32, (a.y - b.y) as f32, (a.z - b.z) as f32]
+}
+
 fn run(app: &mut App, updates: usize) {
     for _ in 0..updates {
         app.update();
@@ -72,7 +134,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Four fixed ticks (64 Hz) per update, independent of the wall clock.
         .insert_resource(TimeUpdateStrategy::FixedTimesteps(4))
         .init_resource::<Seen>()
-        .add_systems(FixedPostUpdate, collect.after(PhysicsSystems::Breakables));
+        .init_resource::<LidProbe>()
+        .add_systems(FixedPostUpdate, collect.after(PhysicsSystems::Breakables))
+        .add_systems(
+            FixedPostUpdate,
+            (
+                probe_before_prepare.before(PhysicsSystems::Prepare),
+                probe_after_prepare
+                    .after(PhysicsSystems::Prepare)
+                    .before(PhysicsSystems::SyncToPhysics),
+            ),
+        );
 
     let block = Collider::cuboid(Vec3::splat(HALF))?;
     let world = app.world_mut();
@@ -234,10 +306,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     run(&mut app, 1);
     println!("weld removed, block {next} detached, weld added again");
 
-    // A moving compound refuses detach until oxijolt exposes the centre of mass.
+    // A crate thrown spinning into the air: a dynamic compound gives its lid away mid-flight.
+    let refusals = app.world().resource::<Seen>().refusals.len();
     let crate_body = app
         .world_mut()
-        .spawn((RigidBody::Dynamic, Transform::from_xyz(5.0, 1.0, 0.0)))
+        .spawn((
+            RigidBody::Dynamic,
+            Transform::from_xyz(5.0, 5.0, 0.0),
+            LinearVelocity(Vec3::new(2.0, 1.0, 0.0)),
+            AngularVelocity(Vec3::new(0.0, 0.5, 3.0)),
+        ))
         .id();
     let lid = app
         .world_mut()
@@ -253,27 +331,38 @@ fn main() -> Result<(), Box<dyn Error>> {
         ChildOf(crate_body),
     ));
     run(&mut app, 1);
+    app.world_mut().resource_mut::<LidProbe>().bodies = Some((crate_body, lid));
     app.world_mut()
         .commands()
         .entity(lid)
         .queue(DetachCollider {
             motion: RigidBody::Dynamic,
         });
-    run(&mut app, 1);
-    match app.world().resource::<Seen>().refusals.last() {
-        Some(DetachFailed {
-            error: DetachError::MovingParent(RigidBody::Dynamic),
-            ..
-        }) => {}
-        other => return Err(format!("expected a moving-parent refusal, got {other:?}").into()),
+    run(&mut app, 2);
+    if app.world().resource::<Seen>().refusals.len() != refusals {
+        return Err("the detach from the moving crate was refused".into());
     }
+    let probe = app.world().resource::<LidProbe>();
+    let (Some((c0, v, w)), Some((c, u))) = (probe.before, probe.at_commit) else {
+        return Err("the lid never became a body".into());
+    };
+    let d = offset(c, c0);
+    let expected = Vec3::new(
+        v.x + w.y * d[2] - w.z * d[1],
+        v.y + w.z * d[0] - w.x * d[2],
+        v.z + w.x * d[1] - w.y * d[0],
+    );
+    if (u - expected).length() > 1e-4 {
+        return Err(format!("the lid left at {u}, not at the point velocity {expected}").into());
+    }
+    println!("the lid of the spinning crate left at {u} m/s, the crate's point velocity there");
     let rebuilds = app
         .world()
         .resource::<JoltDiagnostics>()
         .compound_rebuilds();
     println!("{rebuilds} geometry publications in total");
-    if rebuilds != 2 {
-        return Err(format!("expected 2 publications, got {rebuilds}").into());
+    if rebuilds != 3 {
+        return Err(format!("expected 3 publications, got {rebuilds}").into());
     }
     Ok(())
 }

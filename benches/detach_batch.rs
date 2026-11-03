@@ -1,17 +1,33 @@
-//! The cost of one detach batch: a static parent with its own cube and 1500 cube children, from which
+//! The cost of one detach batch: a parent with its own cube and 1500 cube children, from which
 //! one command, or 1000 dynamic `DetachCollider` commands queued in one update, commit in one
 //! `Prepare` with one parent rebuild.
 //!
-//! Rows: `n1` (one command), `n1000_ready` (the batch build finished off-thread before the commit
-//! tick), `n1000_inline` (every `AsyncComputeTaskPool` thread is parked, so the build runs inline in
-//! the commit `Prepare`) and `n1000_one_failure` (one target has a zero `Mass`, so its creation
-//! fails and the parent's remainder is built inline from the created outputs).
+//! Rows on a static parent with 1500 children: `n1` (one command), `n1000_ready` (the batch build
+//! finished off-thread before the commit tick), `n1000_inline` (every `AsyncComputeTaskPool` thread
+//! is parked, so the build runs inline in the commit `Prepare`) and `n1000_one_failure` (one target
+//! has a zero `Mass`, so its creation fails and the parent's remainder is built inline from the
+//! created outputs).
+//!
+//! Rows `m<members>_n<commands>[_one_failure]` run 16 commands on a static parent of 256 or 1024
+//! children; the `moving_` rows run the same batches (and the 1000-command ones of 1500 children)
+//! on a dynamic parent that moves and spins with gravity off, where every output's settings are
+//! checked natively (`check_body`) and then one final remainder (`check_shape`). A `_one_failure`
+//! row gives its middle target a zero `Mass`, which its settings check refuses. The table ends
+//! with each moving row's `Prepare` median over its static counterpart's.
+//!
+//! Row `moving_m1500_n1000_fallback` measures the fallback: the root's own cube and the 500 kept
+//! children are cubes of half 0.0005 m (1e-6 kg each), so the final remainder (5.01e-4 kg, below
+//! `MIN_MASS`) is refused, and the commands run one by one. Every remainder before the last
+//! holds a target cube and is accepted: 999 commits, the last command fails with
+//! `RemainderRefused`; 999 remainder builds and 1000 remainder checks (the last command's
+//! remainder is the final one, whose refusal is reused). It has no static counterpart.
 //!
 //! The breakdown comes from the plugin's own instrumentation, read by a tracing layer: the
 //! `oxijolt_bevy_prepare` span of the commit update (the whole `Prepare`), the
 //! `oxijolt_bevy_compound_build` span of the batch build, and the `oxijolt_bevy::detach_profile`
-//! event (body creations, parent `set_shape`, inline remainder build, broad-phase optimisation).
-//! "rest" is `Prepare` minus those parts (and minus the build when it ran inline).
+//! event (body creations, parent `set_shape`, inline remainder builds, native remainder and
+//! settings checks, broad-phase optimisation). "rest" is `Prepare` minus those parts (and minus
+//! the build when it ran inline).
 //!
 //! Run with `cargo bench --bench detach_batch`. The parent process runs every row and repetition in
 //! a fresh child process of this executable and prints a table; the raw child reports go to
@@ -37,23 +53,47 @@ use bevy::tasks::AsyncComputeTaskPool;
 use bevy::time::TimeUpdateStrategy;
 use oxijolt::{QueryFilter, RVec3, RayCast, Real, WorldSettings};
 use oxijolt_bevy::{
-    Collider, DetachCollider, DetachFailed, JoltDiagnostics, JoltEntities, JoltPlugin,
-    JoltSettings, JoltWorld, Mass, RigidBody,
+    AngularVelocity, Collider, DetachCollider, DetachError, DetachFailed, JoltDiagnostics,
+    JoltEntities, JoltPlugin, JoltSettings, JoltWorld, LinearVelocity, Mass, RigidBody,
 };
 
 const SPEC_ENV: &str = "OXIJOLT_BEVY_BENCH";
 const OUT_ENV: &str = "OXIJOLT_BEVY_BENCH_OUT";
-const ROWS: [&str; 4] = ["n1", "n1000_ready", "n1000_inline", "n1000_one_failure"];
+const ROWS: [&str; 15] = [
+    "n1",
+    "n1000_ready",
+    "n1000_inline",
+    "n1000_one_failure",
+    "m256_n16",
+    "m256_n16_one_failure",
+    "m1024_n16",
+    "m1024_n16_one_failure",
+    "moving_m256_n16",
+    "moving_m256_n16_one_failure",
+    "moving_m1024_n16",
+    "moving_m1024_n16_one_failure",
+    "moving_m1500_n1000",
+    "moving_m1500_n1000_one_failure",
+    "moving_m1500_n1000_fallback",
+];
+/// Each moving row and its static counterpart (same children, commands and failure).
+const PAIRS: [(&str, &str); 6] = [
+    ("moving_m256_n16", "m256_n16"),
+    ("moving_m256_n16_one_failure", "m256_n16_one_failure"),
+    ("moving_m1024_n16", "m1024_n16"),
+    ("moving_m1024_n16_one_failure", "m1024_n16_one_failure"),
+    ("moving_m1500_n1000", "n1000_ready"),
+    ("moving_m1500_n1000_one_failure", "n1000_one_failure"),
+];
 const REPETITIONS: usize = 5;
-/// Grid of the children: x, y, z counts.
-const GRID: [usize; 3] = [15, 10, 10];
-const CHILDREN: usize = GRID[0] * GRID[1] * GRID[2];
 const PITCH: f32 = 0.6;
 const HALF: f32 = 0.25;
+/// The half extent of the fallback row's root cube and kept children (1e-6 kg each).
+const TINY_HALF: f32 = 0.0005;
 const BUILD_SPAN: &str = "oxijolt_bevy_compound_build";
 const PREPARE_SPAN: &str = "oxijolt_bevy_prepare";
 const PROFILE_TARGET: &str = "oxijolt_bevy::detach_profile";
-const KEYS: [&str; 16] = [
+const KEYS: [&str; 22] = [
     "row",
     "children",
     "commands",
@@ -65,6 +105,12 @@ const KEYS: [&str; 16] = [
     "create_ns",
     "set_shape_ns",
     "remainder_ns",
+    "check_ns",
+    "checks",
+    "body_check_ns",
+    "body_checks",
+    "fallback_commits",
+    "fallback_outputs",
     "optimize_ns",
     "rest_ns",
     "step_ns",
@@ -106,8 +152,11 @@ impl Run {
         self.values.get(key).map_or("", String::as_str)
     }
 
+    /// A numeric value; `decode` checked that every key holds digits.
     fn ns(&self, key: &str) -> u64 {
-        self.get(key).parse().unwrap_or(0)
+        self.get(key)
+            .parse()
+            .unwrap_or_else(|_| panic!("GATE broken: {key} is not a decoded number"))
     }
 }
 
@@ -190,6 +239,8 @@ fn summary(runs: &[Run]) -> String {
         ("creations", "create_ns"),
         ("set_shape", "set_shape_ns"),
         ("remainder", "remainder_ns"),
+        ("check", "check_ns"),
+        ("body check", "body_check_ns"),
         ("optimize", "optimize_ns"),
         ("rest", "rest_ns"),
         ("Step", "step_ns"),
@@ -197,16 +248,26 @@ fn summary(runs: &[Run]) -> String {
     ];
     let mut table = format!(
         "profile {}, {REPETITIONS} repetitions, one child process each; \
-         median / max in milliseconds\n\n| row | commits | failures | build inline |",
+         median / max in milliseconds\n\n| row | commits | failures | build inline | checks | \
+         body checks | fallback outputs |",
         profile()
     );
     for (name, _) in columns {
         write!(table, " {name} |").expect("a string");
     }
-    table.push_str("\n|---|---|---|---|");
+    table.push_str("\n|---|---|---|---|---|---|---|");
     table.push_str(&"---|".repeat(columns.len()));
     table.push('\n');
     let ms = |ns: u64| format!("{:.3}", ns as f64 / 1e6);
+    let median = |row: &str, key: &str| {
+        let mut samples: Vec<u64> = runs
+            .iter()
+            .filter(|r| r.get("row") == row)
+            .map(|r| r.ns(key))
+            .collect();
+        samples.sort_unstable();
+        samples.get(samples.len() / 2).copied()
+    };
     for row in ROWS {
         let group: Vec<&Run> = runs.iter().filter(|r| r.get("row") == row).collect();
         let Some(first) = group.first() else {
@@ -214,14 +275,17 @@ fn summary(runs: &[Run]) -> String {
         };
         write!(
             table,
-            "| {row} | {} | {} | {} |",
+            "| {row} | {} | {} | {} | {} | {} | {} |",
             first.get("commits"),
             first.get("failures"),
             if first.get("build_inline") == "1" {
                 "yes"
             } else {
                 "no"
-            }
+            },
+            first.get("checks"),
+            first.get("body_checks"),
+            first.get("fallback_outputs"),
         )
         .expect("a string");
         for (_, key) in columns {
@@ -232,6 +296,16 @@ fn summary(runs: &[Run]) -> String {
             write!(table, " {} / {} |", ms(median), ms(max)).expect("a string");
         }
         table.push('\n');
+    }
+    table.push_str(
+        "\n| moving row | static row | Prepare median ratio | at most 2x |\n|---|---|---|---|\n",
+    );
+    for (moving, fixed) in PAIRS {
+        if let (Some(m), Some(f)) = (median(moving, "prepare_ns"), median(fixed, "prepare_ns")) {
+            let ratio = m as f64 / f.max(1) as f64;
+            let gate = if ratio <= 2.0 { "yes" } else { "no" };
+            writeln!(table, "| {moving} | {fixed} | {ratio:.2} | {gate} |").expect("a string");
+        }
     }
     table
 }
@@ -341,9 +415,79 @@ fn count_bodies(app: &mut App, targets: Vec<Entity>) -> Result<usize, Error> {
     count.map_err(|error| format!("{error:?}").into())
 }
 
-fn child_position(index: usize) -> Vec3 {
+/// What a row runs: the children's grid (x, y, z counts), the commands, whether the parent moves,
+/// whether one target's settings fail, whether the final remainder is refused (the fallback) and
+/// whether the build runs inline.
+struct Spec {
+    grid: [usize; 3],
+    commands: usize,
+    moving: bool,
+    failing: bool,
+    fallback: bool,
+    inline: bool,
+}
+
+impl Spec {
+    fn of(row: &str) -> Result<Self, Error> {
+        let moving = row.starts_with("moving_");
+        let base = row.strip_prefix("moving_").unwrap_or(row);
+        let failing = base.ends_with("_one_failure");
+        let base = base.strip_suffix("_one_failure").unwrap_or(base);
+        let fallback = moving && base.ends_with("_fallback");
+        let base = if fallback {
+            base.strip_suffix("_fallback").unwrap_or(base)
+        } else {
+            base
+        };
+        let (grid, commands) = match base {
+            "n1" => ([15, 10, 10], 1),
+            "n1000" | "n1000_ready" | "n1000_inline" | "m1500_n1000" => ([15, 10, 10], 1000),
+            "m256_n16" => ([8, 4, 8], 16),
+            "m1024_n16" => ([16, 4, 16], 16),
+            _ => return Err(format!("unknown row {row}").into()),
+        };
+        Ok(Self {
+            grid,
+            commands,
+            moving,
+            failing,
+            fallback,
+            inline: base == "n1000_inline",
+        })
+    }
+
+    fn children(&self) -> usize {
+        self.grid.iter().product()
+    }
+
+    /// The commands expected to fail: the zero-`Mass` target, or the fallback's last command.
+    fn failures(&self) -> usize {
+        usize::from(self.failing || self.fallback)
+    }
+
+    /// Whether `error` is the failure this row expects.
+    fn expected_error(&self, error: &DetachError) -> bool {
+        if self.fallback {
+            matches!(error, DetachError::RemainderRefused(_))
+        } else {
+            matches!(error, DetachError::Native(_))
+        }
+    }
+
+    /// The native remainder checks of the commit: one final remainder for a moving parent, one
+    /// per command in the fallback (the last reuses the final verdict), none for a static one.
+    fn checks(&self) -> u64 {
+        match (self.moving, self.fallback) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => self.commands as u64,
+        }
+    }
+}
+
+fn child_position(grid: [usize; 3], index: usize) -> Vec3 {
     // y outermost, so low indices are the bottom layers.
-    let [nx, _, nz] = GRID;
+    let [nx, _, nz] = grid;
     let (y, rest) = (index / (nx * nz), index % (nx * nz));
     let (x, z) = (rest / nz, rest % nz);
     Vec3::new(
@@ -354,13 +498,18 @@ fn child_position(index: usize) -> Vec3 {
 }
 
 fn child(row: &str) -> Result<String, Error> {
-    let commands = if row == "n1" { 1 } else { 1000 };
+    let spec = Spec::of(row)?;
+    let (commands, children_count) = (spec.commands, spec.children());
     let trace = Arc::new(Mutex::new(Trace::default()));
     bevy::log::tracing::subscriber::set_global_default(
         bevy::log::tracing_subscriber::registry().with(Timing(Arc::clone(&trace))),
     )?;
-    let settings = JoltSettings::new(WorldSettings::default())
-        .with_compound_latency(std::num::NonZeroU32::MIN);
+    let world = if spec.moving {
+        WorldSettings::default().gravity(oxijolt::Vec3::ZERO)
+    } else {
+        WorldSettings::default()
+    };
+    let settings = JoltSettings::new(world).with_compound_latency(std::num::NonZeroU32::MIN);
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(JoltPlugin::new(settings)?)
@@ -370,16 +519,39 @@ fn child(row: &str) -> Result<String, Error> {
     app.update(); // starts the clock; no tick
 
     let cube = Collider::cuboid(Vec3::splat(HALF))?;
-    let root = app
-        .world_mut()
-        .spawn((RigidBody::Static, cube.clone(), Transform::IDENTITY))
-        .id();
-    let children: Vec<Entity> = (0..CHILDREN)
+    // The same collider as the targets' except in the fallback row, so the other rows build
+    // exactly what they built before.
+    let kept_cube = if spec.fallback {
+        Collider::cuboid(Vec3::splat(TINY_HALF))?
+    } else {
+        cube.clone()
+    };
+    let root = if spec.moving {
+        app.world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                kept_cube.clone(),
+                Transform::IDENTITY,
+                LinearVelocity(Vec3::new(1.0, 0.5, 0.0)),
+                AngularVelocity(Vec3::new(0.0, 0.5, 0.2)),
+            ))
+            .id()
+    } else {
+        app.world_mut()
+            .spawn((RigidBody::Static, cube.clone(), Transform::IDENTITY))
+            .id()
+    };
+    let children: Vec<Entity> = (0..children_count)
         .map(|index| {
+            let collider = if index < children_count - commands {
+                kept_cube.clone()
+            } else {
+                cube.clone()
+            };
             app.world_mut()
                 .spawn((
-                    cube.clone(),
-                    Transform::from_translation(child_position(index)),
+                    collider,
+                    Transform::from_translation(child_position(spec.grid, index)),
                     ChildOf(root),
                 ))
                 .id()
@@ -393,21 +565,26 @@ fn child(row: &str) -> Result<String, Error> {
         return Err("GATE broken: the root has no body".into());
     }
     // The last `commands` children by spawn order (the top layers).
-    let targets: Vec<Entity> = children[CHILDREN - commands..].to_vec();
-    if row == "n1000_one_failure" {
+    let targets: Vec<Entity> = children[children_count - commands..].to_vec();
+    if spec.failing {
         app.world_mut()
             .entity_mut(targets[commands / 2])
             .insert(Mass(0.0));
         app.update();
     }
-    if row == "n1000_inline" {
+    if spec.inline {
         park_async_pool()?;
     }
     let diagnostics = |app: &App| {
         let d = app.world().resource::<JoltDiagnostics>();
-        (d.compound_rebuilds(), d.late_compound_builds())
+        (
+            d.compound_rebuilds(),
+            d.late_compound_builds(),
+            d.detach_fallback_commits(),
+            d.detach_fallback_outputs(),
+        )
     };
-    let (rebuilds, late) = diagnostics(&app);
+    let (rebuilds, late, fallbacks, fallback_outputs) = diagnostics(&app);
     let native_bodies = app.world().resource::<JoltWorld>().body_count();
     let builds_closed = |trace: &Mutex<Trace>| {
         trace
@@ -433,7 +610,7 @@ fn child(row: &str) -> Result<String, Error> {
     if count_bodies(&mut app, targets.clone())? != 0 {
         return Err("GATE broken: a command committed in its request update".into());
     }
-    if row != "n1000_inline" {
+    if !spec.inline {
         let start = Instant::now();
         while builds_closed(&trace) == closed_before {
             if start.elapsed() > Duration::from_secs(10) {
@@ -463,26 +640,47 @@ fn child(row: &str) -> Result<String, Error> {
         .resource::<JoltDiagnostics>()
         .last_step_duration();
 
-    let (rebuilds_after, late_after) = diagnostics(&app);
-    let inline = row == "n1000_inline";
+    let (rebuilds_after, late_after, fallbacks_after, fallback_outputs_after) = diagnostics(&app);
+    let inline = spec.inline;
     if late_after - late != u64::from(inline) {
         return Err(format!("GATE broken: {} late builds", late_after - late).into());
     }
     if rebuilds_after - rebuilds != 1 {
         return Err(format!("{} publications", rebuilds_after - rebuilds).into());
     }
-    let failing = usize::from(row == "n1000_one_failure");
+    let (fallbacks, fallback_outputs) = (
+        fallbacks_after - fallbacks,
+        fallback_outputs_after - fallback_outputs,
+    );
+    let expected_fallback = if spec.fallback {
+        (1, commands as u64)
+    } else {
+        (0, 0)
+    };
+    if (fallbacks, fallback_outputs) != expected_fallback {
+        return Err(format!("{fallbacks} fallbacks over {fallback_outputs} commands").into());
+    }
+    let failing = spec.failures();
     let commits = count_bodies(&mut app, targets.clone())?;
-    let failures = app.world().resource::<Failures>().0.len();
+    let failed = &app.world().resource::<Failures>().0;
+    let failures = failed.len();
     if commits != commands - failing || failures != failing {
         return Err(format!("{commits} commits, {failures} failures").into());
+    }
+    if let Some(unexpected) = failed.iter().find(|f| !spec.expected_error(&f.error)) {
+        return Err(format!("unexpected failure {unexpected:?}").into());
     }
     let native_after = app.world().resource::<JoltWorld>().body_count();
     if native_after as usize != native_bodies as usize + commits {
         return Err(format!("native bodies {native_bodies} -> {native_after}").into());
     }
     // A remaining child is still hit on the parent, from below.
-    let at = child_position(0);
+    let pose = app
+        .world()
+        .get::<Transform>(root)
+        .copied()
+        .ok_or("GATE broken: the root has no Transform")?;
+    let at = pose.transform_point(child_position(spec.grid, 0));
     let cast = RayCast::new(
         RVec3::new(at.x as Real, -10.0, at.z as Real),
         oxijolt::Vec3::new(0.0, 20.0, 0.0),
@@ -529,10 +727,25 @@ fn child(row: &str) -> Result<String, Error> {
     if field("batches")? != 1 || created != commits as u64 {
         return Err(format!("profile {profile:?}").into());
     }
+    let checks = field("checks")?;
+    if checks != spec.checks() {
+        return Err(format!("GATE broken: {checks} remainder checks").into());
+    }
+    let body_checks = field("body_checks")?;
+    let expected_body_checks = if spec.moving { commands as u64 } else { 0 };
+    if body_checks != expected_body_checks {
+        return Err(format!("GATE broken: {body_checks} settings checks").into());
+    }
+    let profile_fallback = (field("fallback_commits")?, field("fallback_outputs")?);
+    if profile_fallback != expected_fallback {
+        return Err(format!("GATE broken: profile fallback {profile_fallback:?}").into());
+    }
     let parts = [
         field("create_ns")?,
         field("set_shape_ns")?,
         field("remainder_ns")?,
+        field("check_ns")?,
+        field("body_check_ns")?,
         field("optimize_ns")?,
     ];
     let prepare_ns = u64::try_from(prepare.as_nanos())?;
@@ -544,7 +757,7 @@ fn child(row: &str) -> Result<String, Error> {
     let rest = prepare_ns.saturating_sub(parts.iter().sum::<u64>() + inline_ns);
     let values = [
         row.to_owned(),
-        CHILDREN.to_string(),
+        children_count.to_string(),
         commands.to_string(),
         commits.to_string(),
         failures.to_string(),
@@ -555,6 +768,12 @@ fn child(row: &str) -> Result<String, Error> {
         parts[1].to_string(),
         parts[2].to_string(),
         parts[3].to_string(),
+        checks.to_string(),
+        parts[4].to_string(),
+        body_checks.to_string(),
+        profile_fallback.0.to_string(),
+        profile_fallback.1.to_string(),
+        parts[5].to_string(),
         rest.to_string(),
         step.as_nanos().to_string(),
         update.as_nanos().to_string(),

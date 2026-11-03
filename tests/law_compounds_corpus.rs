@@ -1,7 +1,8 @@
 //! Law 8, the detach lifecycle corpus: over a fixed list of seeded sequences, every detach command
 //! ends in exactly one outcome, a commit (its target becomes a body) or one `DetachFailed`, and none
 //! is still waiting at the end of the run. While the commands wait, each sequence mixes `RigidBody`
-//! removal and re-insertion, root and child scale changes, parent motion-type changes, despawns of
+//! removal and re-insertion, root and child scale changes, roots recreated as kinematic, dynamic or
+//! static bodies (so some batches commit from natively moving parents), despawns of
 //! roots, children and destinations, `ChildOf`, `Collider` and children on an island destination,
 //! roots whose creation is refused, geometries that cannot be built, and roots that gain or lose a
 //! `ChildOf`. Batches of several detaches of one parent in one tick (some with a creation that
@@ -81,6 +82,8 @@ struct Scene {
     tainted: BTreeSet<Entity>,
     /// The parent of each command's children when it was issued.
     parent_of: BTreeMap<Entity, Entity>,
+    /// Commits seen while their parent's native body was dynamic or kinematic.
+    moving_commits: usize,
 }
 
 impl Scene {
@@ -206,10 +209,15 @@ fn edit(app: &mut App, scene: &mut Scene, rng: &mut Rng) {
             }
         }
         6 => {
+            // The root is recreated with a motion type in one update: its new native body is
+            // kinematic, dynamic or static, and its waiting detaches stay.
             if let Some(root) = rng.pick(&roots) {
                 let motion =
                     [RigidBody::Kinematic, RigidBody::Dynamic, RigidBody::Static][rng.below(3)];
-                app.world_mut().entity_mut(root).insert(motion);
+                app.world_mut()
+                    .entity_mut(root)
+                    .remove::<RigidBody>()
+                    .insert(motion);
                 scene.bodiless.retain(|&entity| entity != root);
             }
         }
@@ -364,6 +372,15 @@ fn tick_and_record(app: &mut App, scene: &mut Scene) -> bool {
         {
             scene.committed.insert(target);
             parents.extend(scene.parent_of.get(&target).copied());
+            let parent = scene.parent_of.get(&target).copied();
+            let parent = parent.and_then(|parent| support::body_of(app, parent));
+            let moving = parent.and_then(|id| {
+                let world = app.world().resource::<oxijolt_bevy::JoltWorld>();
+                world.body(id).ok().map(|body| body.motion_type())
+            });
+            if moving.is_some_and(|motion| motion != oxijolt::MotionType::Static) {
+                scene.moving_commits += 1;
+            }
         }
     }
     support::collected::<DetachFailed>(app)[seen..]
@@ -403,6 +420,7 @@ fn corpus(substeps: u32) {
     let mut commands = 0;
     let mut partial_batches = 0;
     let mut requeues = 0;
+    let mut moving_commits = 0;
     for seed in SEEDS {
         let mut rng = Rng::new(seed);
         let mut app = compounds_support::app_with(WAIT, false, substeps);
@@ -454,6 +472,7 @@ fn corpus(substeps: u32) {
         commits += scene.committed.len();
         commands += scene.targets.len();
         requeues += scene.requeued.len();
+        moving_commits += scene.moving_commits;
         d5.extend(
             support::check_d5(&mut app)
                 .into_iter()
@@ -474,7 +493,6 @@ fn corpus(substeps: u32) {
         "ParentNotRoot",
         "TargetGone",
         "DestinationNotEmpty",
-        "MovingParent",
         "ScaledCollider",
         "Native",
     ] {
@@ -490,5 +508,9 @@ fn corpus(substeps: u32) {
     assert!(
         requeues > 0,
         "GATE broken: no refused command of the corpus was queued again"
+    );
+    assert!(
+        moving_commits > 0,
+        "GATE broken: no command of the corpus committed from a natively moving parent"
     );
 }

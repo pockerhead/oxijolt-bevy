@@ -56,6 +56,12 @@ fn log_detach_profile(report: &PrepareReport) {
         create_ns = nanos(profile.create),
         set_shape_ns = nanos(profile.set_shape),
         remainder_ns = nanos(profile.remainder),
+        check_ns = nanos(profile.check),
+        checks = profile.checks,
+        body_check_ns = nanos(profile.body_check),
+        body_checks = profile.body_checks,
+        fallback_commits = profile.fallback_commits,
+        fallback_outputs = profile.fallback_outputs,
         optimize_ns = nanos(profile.optimize),
         "detach batches"
     );

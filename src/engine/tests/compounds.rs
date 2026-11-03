@@ -363,6 +363,7 @@ fn detach_leaf(
         parts: Arc::from(Vec::new()),
         planned: revision(2, &remaining)?,
         certified: false,
+        whole_mass: None,
         outputs: vec![DetachOutput {
             owner: child.owner,
             key: (key(None, child.owner), SpawnSeq(child.owner)),
@@ -370,6 +371,8 @@ fn detach_leaf(
             shape: DetachShape::Leaf(shape),
             settings,
             local: (child.position, child.rotation),
+            is_static: false,
+            inherit_mass: false,
         }],
     })
 }
@@ -505,33 +508,6 @@ fn a_failed_detach_changes_nothing() -> TestResult {
 }
 
 #[test]
-fn detach_refuses_moving_parents_per_motion_type() -> TestResult {
-    for (settings, motion) in [
-        (BodySettings::new_dynamic(), MotionType::Dynamic),
-        (BodySettings::new_kinematic(), MotionType::Kinematic),
-    ] {
-        let mut sim = Sim::new(false)?;
-        let children = detach_scene(&mut sim, settings)?;
-        let txn = detach_leaf(
-            &children,
-            2,
-            Arc::clone(&children[2].shape),
-            BodySettings::new_dynamic(),
-        )?;
-        sim.engine.queue_detach(txn);
-        let report = sim.engine.prepare();
-        assert_eq!(
-            report.detach_batches[0].outputs[0].result,
-            Err(CompoundCommitError::MovingParent(motion))
-        );
-        assert_eq!(sim.engine.world().body_count(), 1);
-        let parent = sim.id(PARENT)?;
-        assert_eq!(sim.engine.compound_of(parent).map(|r| r.revision), Some(1));
-    }
-    Ok(())
-}
-
-#[test]
 fn detach_refuses_stale_empty_taken_missing_and_constrained_parents() -> TestResult {
     let mut sim = Sim::new(false)?;
     let children = detach_scene(&mut sim, BodySettings::new_static())?;
@@ -619,6 +595,7 @@ fn an_island_is_one_compound_body_at_the_parent_pose() -> TestResult {
         parts: Arc::from(Vec::new()),
         planned: revision(2, &[copy(&children[0])])?,
         certified: false,
+        whole_mass: None,
         outputs: vec![DetachOutput {
             owner: 50,
             key: (key(None, 50), SpawnSeq(50)),
@@ -626,6 +603,8 @@ fn an_island_is_one_compound_body_at_the_parent_pose() -> TestResult {
             shape: DetachShape::Island(Arc::clone(&island)),
             settings: BodySettings::new_static(),
             local: (Vec3::ZERO, Quat::IDENTITY),
+            is_static: true,
+            inherit_mass: false,
         }],
     };
     sim.engine.queue_detach(txn);

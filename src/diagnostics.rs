@@ -58,6 +58,8 @@ pub struct JoltDiagnostics {
     pub(crate) stale_compound_builds: u64,
     pub(crate) late_compound_builds: u64,
     pub(crate) compound_children_scanned: usize,
+    pub(crate) detach_fallback_commits: u64,
+    pub(crate) detach_fallback_outputs: u64,
 }
 
 impl JoltDiagnostics {
@@ -88,6 +90,24 @@ impl JoltDiagnostics {
     /// Unchanged on updates without a `Prepare`.
     pub fn compound_children_scanned(&self) -> usize {
         self.compound_children_scanned
+    }
+
+    /// How many detach batches from a dynamic or kinematic parent went through the output-by-output
+    /// fallback since the plugin was built: batches whose final remainder (the parent without
+    /// every output that passed its settings check and fit) the parent refused. A fallback in
+    /// which every output is refused counts too. Batches whose final remainder was accepted, and
+    /// detaches from static parents, add nothing. See
+    /// [`DetachError::RemainderRefused`](crate::DetachError::RemainderRefused).
+    pub fn detach_fallback_commits(&self) -> u64 {
+        self.detach_fallback_commits
+    }
+
+    /// How many detach commands those fallbacks examined since the plugin was built, one per
+    /// command per fallback, refused and created ones alike (commands refused by their settings
+    /// before the fallback are not examined). The fallback builds and checks up to one remainder
+    /// per examined command, so this measures its cost.
+    pub fn detach_fallback_outputs(&self) -> u64 {
+        self.detach_fallback_outputs
     }
 
     /// How many breakable joints the last executed break pass evaluated: registered, enabled, and

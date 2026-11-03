@@ -829,7 +829,11 @@ pub(crate) fn apply_compound_outcomes(
         apply_batch(world, detach, outcome, &mut detach_failed);
     }
 
-    world.resource_mut::<JoltDiagnostics>().compound_rebuilds += rebuilds;
+    let profile = &report.detach_profile;
+    let mut diagnostics = world.resource_mut::<JoltDiagnostics>();
+    diagnostics.compound_rebuilds += rebuilds;
+    diagnostics.detach_fallback_commits += u64::from(profile.fallback_commits);
+    diagnostics.detach_fallback_outputs += u64::from(profile.fallback_outputs);
     CompoundMessages {
         detach_failed,
         rebuild_failed,

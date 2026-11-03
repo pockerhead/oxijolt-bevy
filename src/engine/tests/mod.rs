@@ -8,6 +8,8 @@ mod contacts;
 mod contacts_overflow;
 mod contacts_sleep;
 mod detach_batch;
+mod detach_motion;
+mod detach_moving;
 mod joint_solver;
 mod joints;
 mod ordering;

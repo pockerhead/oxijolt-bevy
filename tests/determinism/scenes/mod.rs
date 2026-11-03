@@ -10,6 +10,7 @@ mod forces_and_impulses;
 mod joints;
 mod kinematic_and_teleport;
 mod live_properties;
+mod moving_compounds;
 mod parallel_spawners;
 
 use std::num::NonZeroU32;
@@ -37,6 +38,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::Joints => joints::install(app),
         Scene::BreakableTower => breakable_tower::install(app),
         Scene::Compounds => compounds::install(app, request),
+        Scene::MovingCompounds => moving_compounds::install(app),
     }
 }
 
@@ -53,6 +55,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::Joints => joints::expected(step),
         Scene::BreakableTower => breakable_tower::expected(step),
         Scene::Compounds => compounds::expected(step),
+        Scene::MovingCompounds => moving_compounds::expected(step),
     };
     labels.sort_unstable();
     labels
@@ -94,7 +97,11 @@ pub fn max_breaks_per_step(scene: Scene) -> Option<u32> {
 /// The compound build latency a scene sets through `JoltSettings::with_compound_latency`, `None`
 /// for the default.
 pub fn compound_latency(scene: Scene) -> Option<NonZeroU32> {
-    (scene == Scene::Compounds).then(compounds::latency)
+    match scene {
+        Scene::Compounds => Some(compounds::latency()),
+        Scene::MovingCompounds => Some(moving_compounds::latency()),
+        _ => None,
+    }
 }
 
 /// The scene's power witnesses over the compared rows of one substeps group; `rows[0]` is the
@@ -118,6 +125,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::Joints => joints::witnesses(rows),
         Scene::BreakableTower => breakable_tower::witnesses(rows),
         Scene::Compounds => compounds::witnesses(rows),
+        Scene::MovingCompounds => moving_compounds::witnesses(rows),
     }
 }
 

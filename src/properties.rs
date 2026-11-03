@@ -178,6 +178,11 @@ pub struct CollisionGroup(pub oxijolt::CollisionGroup);
 /// reads no mass back for a kinematic body); ignored on a body created
 /// [`RigidBody::Static`](crate::RigidBody::Static).
 ///
+/// On a compound root it is the mass of the whole. A detach from a moving root rewrites it to the
+/// share of the children the root keeps (unless the component was changed or removed while the
+/// detach waited) and gives each detached body without its own `Mass` a `Mass` with its share
+/// ([`DetachCollider`'s moving parents](crate::DetachCollider#moving-parents)).
+///
 /// A live change or removal gives the body the mass properties of a body created with its
 /// creation-time [`Collider`](crate::Collider) and this mass (oxijolt `BodyMut::set_shape` with
 /// the same shape): velocities and forces are kept, the body and the non-static bodies near it

@@ -14,6 +14,13 @@
 //! when only some were, none when no output was created. Several outputs need an
 //! extent-certified transaction (every subset of the parent's children builds), so the inline
 //! remainder cannot fail; no supported path removes a created body.
+//!
+//! A parent that can move (dynamic or kinematic) runs [`detach_moving`]: every output's settings
+//! are checked first, then one final remainder; the outputs get the parent's point velocities and,
+//! with a parent mass override, shares of it ([`detach_motion`]).
+//!
+//! [`detach_moving`]: super::detach_moving
+//! [`detach_motion`]: super::detach_motion
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -27,6 +34,7 @@ use oxijolt::{
 };
 
 use super::compound_parts::CompoundPart;
+use super::detach_motion::ParentMotion;
 use super::order::{OrderKey, SpawnSeq};
 use super::report::PrepareReport;
 use super::world::Engine;
@@ -116,15 +124,21 @@ pub(crate) enum DetachShape {
     Island(Arc<CompoundRevision>),
 }
 
-/// Takes children off a static compound body into new bodies, one per output, at the next prepare.
+/// Takes children off a compound body (static, dynamic or kinematic) into new bodies, one per
+/// output, at the next prepare.
 ///
 /// The transaction creates the outputs first, one by one in `key` order, and then gives the parent
 /// the remainder of the outputs it created, in one `set_shape`. A failed creation changes nothing
-/// and fails only its output. The parent's `set_shape` cannot fail after the prechecks (a static
-/// body that cannot move, held by no constraint, accepts any compound of primitives), and the
-/// inline remainder of a partial batch cannot fail for a certified transaction; if either fails
-/// anyway, the bodies created by the transaction are removed again and every outcome is flagged as
-/// a breach.
+/// and fails only its output. For a static parent the `set_shape` cannot fail after the prechecks
+/// (a static body held by no constraint accepts any compound of primitives). For a parent that can
+/// move, the outputs' settings and the remainder are checked natively before any creation
+/// ([`detach_moving`](super::detach_moving)); no body is created and then removed on a supported
+/// path. The inline remainder of a partial batch cannot fail for a certified transaction; if it or
+/// the parent's `set_shape` fails anyway, or a checked creation fails after an accepted final
+/// remainder (a native allocation), the bodies created by the transaction are removed again and
+/// every outcome is flagged. A checked creation that fails in the moving fallback fails its output
+/// alone and the others go ahead; that outcome is flagged only for a breach, not for
+/// `AllocationFailed`.
 #[derive(Clone, Debug)]
 pub(crate) struct DetachTxn {
     /// The owner of the parent body.
@@ -143,6 +157,9 @@ pub(crate) struct DetachTxn {
     /// Whether every subset of `parts` builds (the extent certificate). A transaction of several
     /// outputs must be certified.
     pub(crate) certified: bool,
+    /// The parent's accepted mass override in kg, the mass of the whole for the shares of a
+    /// detach from a moving parent; ignored when the native parent is static.
+    pub(crate) whole_mass: Option<f32>,
     /// The new bodies; the engine runs them in `key` order whatever the order here.
     pub(crate) outputs: Vec<DetachOutput>,
 }
@@ -164,6 +181,11 @@ pub(crate) struct DetachOutput {
     /// The new body's pose in the parent frame: a child's local translation (meters) and
     /// rotation; identity for an island, which takes the parent's pose.
     pub(crate) local: (Vec3, Quat),
+    /// Whether the new body is static: it gets zero velocities whatever its parent does.
+    pub(crate) is_static: bool,
+    /// Whether the new body takes its share of the parent's mass override: it can move and has
+    /// no mass of its own.
+    pub(crate) inherit_mass: bool,
 }
 
 /// A constraint that blocks the shape change of a body, with its owner when the engine owns it.
@@ -186,8 +208,12 @@ pub(crate) enum CompoundCommitError {
         /// The body's current revision, `None` for a leaf body.
         current: Option<u64>,
     },
-    /// A detach whose parent can move (its native motion type).
-    MovingParent(MotionType),
+    /// The parent carries a mass override but its shape has no positive native mass, so the mass
+    /// shares are undefined. Nothing changed.
+    MassShareUnknown,
+    /// The moving parent refuses the remainder it would keep with this output gone
+    /// (`BodyMut::check_shape`); the output was not created.
+    RemainderRefused(BodyError),
     /// Constraints use the body, ascending by raw id.
     UsedByConstraint(Vec<Blocker>),
     /// The owner of the new body already holds a body.
@@ -219,9 +245,14 @@ pub(crate) struct DetachOutcome {
     pub(crate) owner: u64,
     /// The new body, or why it was not created.
     pub(crate) result: Result<BodyId, CompoundCommitError>,
-    /// True when the parent's remainder failed (inline build or `set_shape`) after outputs were
-    /// created: an invariant breach, not a supported path. The bodies the transaction created
-    /// were removed again.
+    /// The inherited mass share (kg) the new body was created with; `None` when it has its own
+    /// mass, its shape's, or was not created.
+    pub(crate) mass: Option<f32>,
+    /// True when the transaction failed after its checks: the parent's remainder (inline build
+    /// or `set_shape`) or a checked creation. An invariant breach, or a native allocation failure
+    /// when the error is `Native(AllocationFailed)`; not a supported path. The bodies the
+    /// transaction created were removed again, except in the moving fallback, where only the
+    /// breached output failed (its `AllocationFailed` is not flagged).
     pub(crate) breach: bool,
 }
 
@@ -235,6 +266,13 @@ pub(crate) struct DetachBatchOutcome {
     pub(crate) published: Option<Arc<CompoundRevision>>,
     /// One outcome per output.
     pub(crate) outputs: Vec<DetachOutcome>,
+    /// The mass share (kg) the parent's remainder took; `Some` only when it was published, the
+    /// parent can move and the transaction carried a `whole_mass`.
+    pub(crate) remainder_mass: Option<f32>,
+    /// True when the transaction failed after its checks and removed the bodies it had created
+    /// again. False for a checked creation that failed alone in the moving fallback (its outcome
+    /// is flagged, nothing is removed).
+    pub(crate) contained: bool,
 }
 
 /// Where the detach transactions of one prepare spent their time, for profiling. Wall-clock
@@ -251,22 +289,36 @@ pub(crate) struct DetachProfile {
     pub(crate) create: Duration,
     /// The parents' `set_shape` calls.
     pub(crate) set_shape: Duration,
-    /// The inline remainder builds of partial batches.
+    /// The inline remainder builds of partial batches, and the remainders a moving parent is
+    /// checked against.
     pub(crate) remainder: Duration,
+    /// The native remainder checks of moving parents (`BodyMut::check_shape`).
+    pub(crate) check: Duration,
+    /// The number of those checks.
+    pub(crate) checks: u32,
+    /// The native settings checks of moving parents' outputs (`PhysicsWorld::check_body`).
+    pub(crate) body_check: Duration,
+    /// The number of those checks.
+    pub(crate) body_checks: u32,
+    /// The moving transactions whose final remainder was refused and that went through the
+    /// output-by-output fallback.
+    pub(crate) fallback_commits: u32,
+    /// The outputs those fallbacks examined, refused ones included.
+    pub(crate) fallback_outputs: u32,
     /// The broad-phase optimization at the end of the prepare.
     pub(crate) optimize: Duration,
 }
 
 /// An output created by a transaction whose parent has not taken its remainder yet.
-struct Created {
+pub(super) struct Created {
     /// The output's index in the sorted outputs.
-    index: usize,
+    pub(super) index: usize,
     /// The new body.
-    id: BodyId,
+    pub(super) id: BodyId,
     /// The body's shape, for its record.
-    shape: Arc<Shape>,
+    pub(super) shape: Arc<Shape>,
     /// The body's compound revision, for an island.
-    compound: Option<Arc<CompoundRevision>>,
+    pub(super) compound: Option<Arc<CompoundRevision>>,
 }
 
 /// The message of the engine contract a transaction of several uncertified outputs breaks.
@@ -389,32 +441,14 @@ impl Engine {
     /// A failed precheck fails every output and changes nothing. A failed creation fails only its
     /// output (`create_body` changes nothing when it fails); once the world is full, every later
     /// output fails with `TooManyBodies` without a native call. With no output created the parent
-    /// is not touched. The remainder is the planned one when every output was created, otherwise
-    /// it is built inline from the parts the created outputs do not take.
-    fn detach(&mut self, txn: DetachTxn, profile: &mut DetachProfile) -> DetachBatchOutcome {
-        let mut outputs = txn.outputs;
+    /// is not touched. The parent's motion is read natively once, before any mutation: a static
+    /// parent runs [`detach_from_static`](Self::detach_from_static), a dynamic or kinematic one
+    /// [`detach_from_moving`](Self::detach_from_moving).
+    fn detach(&mut self, mut txn: DetachTxn, profile: &mut DetachProfile) -> DetachBatchOutcome {
+        let mut outputs = mem::take(&mut txn.outputs);
         outputs.sort_by_key(|output| output.key);
         profile.batches += 1;
         profile.outputs += u32::try_from(outputs.len()).unwrap_or(u32::MAX);
-        let outcome = |outputs: &[DetachOutput],
-                       results: Vec<Result<BodyId, CompoundCommitError>>,
-                       breach: bool,
-                       published: Option<Arc<CompoundRevision>>| {
-            DetachBatchOutcome {
-                parent: txn.parent,
-                published,
-                outputs: outputs
-                    .iter()
-                    .zip(results)
-                    .map(|(output, result)| DetachOutcome {
-                        parent: txn.parent,
-                        owner: output.owner,
-                        result,
-                        breach,
-                    })
-                    .collect(),
-            }
-        };
         let all = |error: CompoundCommitError| vec![Err(error); outputs.len()];
 
         // Engine contract: only a certified parent can take a partial remainder of several
@@ -422,20 +456,30 @@ impl Engine {
         debug_assert!(txn.certified || outputs.len() <= 1, "{UNCERTIFIED_BATCH}");
         if !txn.certified && outputs.len() > 1 {
             let error = CompoundCommitError::Remainder(ShapeError::InvalidValue(UNCERTIFIED_BATCH));
-            return outcome(&outputs, all(error), true, None);
+            return batch_outcome(&txn, &outputs, all(error), &[], true);
         }
-        let parent = match self.check_parent(txn.parent, txn.base) {
+        let (parent, motion) = match self.check_parent(txn.parent, txn.base) {
             Ok(parent) => parent,
-            Err(error) => return outcome(&outputs, all(error), false, None),
+            Err(error) => return batch_outcome(&txn, &outputs, all(error), &[], false),
         };
-        let (position, rotation) = match self.world.body(parent) {
-            Ok(body) => (body.position(), body.rotation()),
-            Err(error) => {
-                let error = CompoundCommitError::Native(error);
-                return outcome(&outputs, all(error), false, None);
-            }
-        };
+        if motion.motion == MotionType::Static {
+            self.detach_from_static(&txn, &outputs, parent, &motion, profile)
+        } else {
+            self.detach_from_moving(&txn, &outputs, parent, &motion, profile)
+        }
+    }
 
+    /// The detach from a static parent: every output is created with zero velocities, then the
+    /// parent takes the planned remainder when every output was created, otherwise one built
+    /// inline from the parts the created outputs do not take, without waking.
+    fn detach_from_static(
+        &mut self,
+        txn: &DetachTxn,
+        outputs: &[DetachOutput],
+        parent: BodyId,
+        motion: &ParentMotion,
+        profile: &mut DetachProfile,
+    ) -> DetachBatchOutcome {
         // Creation first, in `key` order: a failed `create_body` changes nothing.
         let start = Instant::now();
         let mut results = Vec::with_capacity(outputs.len());
@@ -454,7 +498,7 @@ impl Engine {
                 results.push(Err(CompoundCommitError::Native(BodyError::TooManyBodies)));
                 continue;
             }
-            let (position, rotation) = compose(position, rotation, output.local);
+            let (position, rotation) = compose(motion.position, motion.rotation, output.local);
             let settings = output
                 .settings
                 .clone()
@@ -463,12 +507,7 @@ impl Engine {
                 .linear_velocity(Vec3::ZERO)
                 .angular_velocity(Vec3::ZERO)
                 .user_data(output.owner);
-            let (shape, compound) = match &output.shape {
-                DetachShape::Leaf(shape) => (Arc::clone(shape), None),
-                DetachShape::Island(revision) => {
-                    (Arc::clone(&revision.shape), Some(Arc::clone(revision)))
-                }
-            };
+            let (shape, compound) = output_shape(output);
             match self.world.create_body(&shape, &settings) {
                 Ok(id) => {
                     created_owners.insert(output.owner);
@@ -488,32 +527,25 @@ impl Engine {
         }
         profile.create += start.elapsed();
         if created.is_empty() {
-            return outcome(&outputs, results, false, None);
+            return batch_outcome(txn, outputs, results, &[], false);
         }
 
         let remainder = if created.len() == outputs.len() {
             Arc::clone(&txn.planned)
         } else {
             let start = Instant::now();
-            let taken: BTreeSet<usize> = created
-                .iter()
-                .flat_map(|c| outputs[c.index].parts.iter().copied())
-                .collect();
-            let built = CompoundRevision::from_parts(
-                txn.parts
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| !taken.contains(index))
-                    .map(|(_, part)| part),
-                txn.revision,
-            );
+            let mut taken = vec![false; txn.parts.len()];
+            for part in created.iter().flat_map(|c| &outputs[c.index].parts) {
+                taken[*part] = true;
+            }
+            let built = remainder_without(txn, &taken);
             profile.remainder += start.elapsed();
             match built {
                 Ok(remainder) => remainder,
                 Err(error) => {
                     let error = CompoundCommitError::Remainder(error);
                     let results = self.undo_creations(&created, results, &error);
-                    return outcome(&outputs, results, true, None);
+                    return batch_outcome(txn, outputs, results, &[], true);
                 }
             }
         };
@@ -527,9 +559,23 @@ impl Engine {
         if let Err(error) = committed {
             let error = CompoundCommitError::Native(error);
             let results = self.undo_creations(&created, results, &error);
-            return outcome(&outputs, results, true, None);
+            return batch_outcome(txn, outputs, results, &[], true);
         }
 
+        self.register_created(created, outputs, profile);
+        self.publish_shape(parent, Arc::clone(&remainder));
+        let mut outcome = batch_outcome(txn, outputs, results, &[], false);
+        outcome.published = Some(remainder);
+        outcome
+    }
+
+    /// Records the bodies a transaction created, once its parent took the remainder.
+    pub(super) fn register_created(
+        &mut self,
+        created: Vec<Created>,
+        outputs: &[DetachOutput],
+        profile: &mut DetachProfile,
+    ) {
         profile.created += u32::try_from(created.len()).unwrap_or(u32::MAX);
         for created in created {
             let is_static = self
@@ -551,13 +597,14 @@ impl Engine {
             }
             self.statics_dirty |= is_static;
         }
-        self.publish_shape(parent, Arc::clone(&remainder));
-        outcome(&outputs, results, false, Some(remainder))
     }
 
-    /// The breach path: removes the bodies a transaction created, in reverse creation order, and
-    /// gives each of their outputs `error`. Unreachable under the prechecks and the certificate.
-    fn undo_creations(
+    /// The containment path: removes the bodies a transaction created, in reverse creation order,
+    /// and gives each of their outputs `error`. Unreachable under the prechecks and the
+    /// certificate, except for a native allocation failure. The removals wake bodies near the
+    /// removed ones and change the world's structure: this contains the failure, it does not undo
+    /// every side effect.
+    pub(super) fn undo_creations(
         &mut self,
         created: &[Created],
         mut results: Vec<Result<BodyId, CompoundCommitError>>,
@@ -571,8 +618,12 @@ impl Engine {
     }
 
     /// The prechecks of a detach transaction's parent `owner` built against revision `base`,
-    /// without any mutation; the parent's live body on success.
-    fn check_parent(&self, owner: u64, base: Option<u64>) -> Result<BodyId, CompoundCommitError> {
+    /// without any mutation; the parent's live body and its native motion on success.
+    fn check_parent(
+        &self,
+        owner: u64,
+        base: Option<u64>,
+    ) -> Result<(BodyId, ParentMotion), CompoundCommitError> {
         let parent = self
             .bodies
             .body_of(owner)
@@ -588,13 +639,10 @@ impl Engine {
         let motion = self
             .world
             .body(parent)
-            .map_err(CompoundCommitError::Native)?
-            .motion_type();
-        if !slot.is_static || motion != MotionType::Static {
-            return Err(CompoundCommitError::MovingParent(motion));
-        }
+            .map(|body| ParentMotion::read(&body))
+            .map_err(CompoundCommitError::Native)?;
         self.check_unconstrained(parent)?;
-        Ok(parent)
+        Ok((parent, motion))
     }
 
     /// `UsedByConstraint` with the blockers when any constraint uses `id`.
@@ -608,7 +656,7 @@ impl Engine {
     }
 
     /// Records a revision the native body `id` now has.
-    fn publish_shape(&mut self, id: BodyId, revision: Arc<CompoundRevision>) {
+    pub(super) fn publish_shape(&mut self, id: BodyId, revision: Arc<CompoundRevision>) {
         if let Some(slot) = self.bodies.get_mut(id) {
             slot.shape = Arc::clone(&revision.shape);
             slot.compound = Some(revision);
@@ -662,6 +710,59 @@ impl Engine {
         }
         revisions
     }
+}
+
+/// The outcome of a detach transaction from one result per output (in `outputs` order) and the
+/// inherited masses of the created ones (missing entries are `None`), unpublished.
+pub(super) fn batch_outcome(
+    txn: &DetachTxn,
+    outputs: &[DetachOutput],
+    results: Vec<Result<BodyId, CompoundCommitError>>,
+    masses: &[Option<f32>],
+    breach: bool,
+) -> DetachBatchOutcome {
+    DetachBatchOutcome {
+        parent: txn.parent,
+        published: None,
+        outputs: outputs
+            .iter()
+            .zip(results)
+            .enumerate()
+            .map(|(index, (output, result))| DetachOutcome {
+                parent: txn.parent,
+                owner: output.owner,
+                result,
+                mass: masses.get(index).copied().flatten(),
+                breach,
+            })
+            .collect(),
+        remainder_mass: None,
+        contained: breach,
+    }
+}
+
+/// The native shape of an output, with its compound revision for an island.
+pub(super) fn output_shape(output: &DetachOutput) -> (Arc<Shape>, Option<Arc<CompoundRevision>>) {
+    match &output.shape {
+        DetachShape::Leaf(shape) => (Arc::clone(shape), None),
+        DetachShape::Island(revision) => (Arc::clone(&revision.shape), Some(Arc::clone(revision))),
+    }
+}
+
+/// The parent's remainder without the parts marked in `taken` (indexed like `txn.parts`), built
+/// inline as the transaction's remainder revision.
+pub(super) fn remainder_without(
+    txn: &DetachTxn,
+    taken: &[bool],
+) -> Result<Arc<CompoundRevision>, ShapeError> {
+    CompoundRevision::from_parts(
+        txn.parts
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !taken[*index])
+            .map(|(_, part)| part),
+        txn.revision,
+    )
 }
 
 /// The world pose of a child at `local` in a body at `position`, `rotation`: the translation is

@@ -17,7 +17,7 @@ use bevy::ecs::world::{DeferredWorld, World};
 use bevy::log::error;
 use bevy::math::Vec3;
 use bevy::transform::components::Transform;
-use oxijolt::{BodyId, BodySettings, MotionType, ShapeError};
+use oxijolt::{BodyError, BodyId, BodySettings, ShapeError};
 
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
 use crate::compound_sync::{
@@ -28,12 +28,13 @@ use crate::compounds::{
     CompoundError, ConstraintBlocker, DetachError, DetachFailed, DetachQueue, DetachRequest,
     FixedChildPoses,
 };
-use crate::convert::{quat_from_jolt, translation_from_jolt};
+use crate::convert::{quat_from_jolt, translation_from_jolt, vec3_from_jolt};
 use crate::engine::{
-    Blocker, CompoundCommitError, CompoundRevision, DetachBatchOutcome, DetachOutput, DetachShape,
-    DetachTxn, OrderKey, SpawnSeq,
+    Blocker, CompoundCommitError, CompoundRevision, DetachBatchOutcome, DetachOutcome,
+    DetachOutput, DetachShape, DetachTxn, OrderKey, SpawnSeq,
 };
 use crate::ownership::{BodyHandle, BodySync, SpawnOrder, assign_spawn_seq};
+use crate::properties::Mass;
 use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::systems::prepare::creation_signature;
@@ -47,6 +48,9 @@ pub(crate) struct PendingDetach {
     pub(crate) snapshot: Snapshot,
     /// The outputs, in captured order.
     pub(crate) outputs: Vec<PendingOutput>,
+    /// The bits of the parent's accepted mass when the transaction was queued: its `Mass` is
+    /// rewritten to the remainder's share only while it still holds them.
+    pub(crate) accepted_mass_before: Option<u32>,
 }
 
 /// One output of a [`PendingDetach`].
@@ -177,10 +181,8 @@ fn check_detach(
             },
         ));
     }
-    match world.get::<RigidBody>(parent) {
-        Some(RigidBody::Static) => {}
-        Some(&motion) => return Err((Some(parent), DetachError::MovingParent(motion))),
-        None => return Err((Some(parent), DetachError::NotCompoundChild(children[0]))),
+    if world.get::<RigidBody>(parent).is_none() {
+        return Err((Some(parent), DetachError::NotCompoundChild(children[0])));
     }
     if let Some(entity) = std::iter::once(target)
         .chain(children.iter().copied())
@@ -200,8 +202,7 @@ fn check_detach(
 }
 
 /// Why a queued detach of `root` can no longer run, checked against its current members (the
-/// inputs its build reads, by entity), its `ChildOf`, its motion type and the island's
-/// destination.
+/// inputs its build reads, by entity), its `ChildOf` and the island's destination.
 pub(crate) fn revalidate(
     world: &World,
     root: Entity,
@@ -231,11 +232,6 @@ pub(crate) fn revalidate(
             child: *child,
             scale,
         });
-    }
-    if let Some(&motion) = world.get::<RigidBody>(root)
-        && motion != RigidBody::Static
-    {
-        return Some(DetachError::MovingParent(motion));
     }
     match request {
         DetachRequest::Island { destination, .. } if !is_empty_destination(world, *destination) => {
@@ -280,6 +276,10 @@ pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mu
         .engine()
         .compound_of(body)
         .map(|revision| revision.revision);
+    // A static parent resolves no mass; the engine ignores it for a natively static one anyway.
+    let accepted_mass = world
+        .get::<BodySync>(root)
+        .and_then(|sync| sync.properties.accepted.mass);
     let mut query = world.query::<PropertyQuery>();
     let mut outputs = Vec::new();
     let mut pending = Vec::new();
@@ -311,6 +311,8 @@ pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mu
             shape: output.shape,
             settings,
             local: output.local,
+            is_static: motion == RigidBody::Static,
+            inherit_mass: motion != RigidBody::Static && properties.mass.is_none(),
         });
         pending.push(PendingOutput {
             request,
@@ -373,12 +375,14 @@ pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mu
         parts: built.parts,
         planned,
         certified: built.certified,
+        whole_mass: accepted_mass.map(f32::from_bits),
         outputs,
     });
     batch.pending.push(PendingDetach {
         root,
         snapshot,
         outputs: pending,
+        accepted_mass_before: accepted_mass,
     });
 }
 
@@ -407,15 +411,6 @@ pub(crate) fn detach_error(error: CompoundError, target: Entity) -> DetachError 
         CompoundError::UsedByConstraint(blockers) => DetachError::UsedByConstraint(blockers),
         CompoundError::Native(error) => DetachError::Native(error),
         CompoundError::NotRoot => DetachError::ParentNotRoot,
-    }
-}
-
-/// The plugin's motion type for a native one.
-pub(crate) fn motion_of(motion: MotionType) -> RigidBody {
-    match motion {
-        MotionType::Static => RigidBody::Static,
-        MotionType::Kinematic => RigidBody::Kinematic,
-        MotionType::Dynamic => RigidBody::Dynamic,
     }
 }
 
@@ -455,16 +450,15 @@ pub(crate) fn apply_batch(
         breach |= result.breach;
         let error = match &result.result {
             Ok(id) => {
-                committed.push((output, *id));
+                committed.push((output, result, *id));
                 done.insert(target);
                 continue;
             }
             Err(error) => error,
         };
         let error = match error {
-            CompoundCommitError::MovingParent(motion) => {
-                DetachError::MovingParent(motion_of(*motion))
-            }
+            CompoundCommitError::MassShareUnknown => DetachError::MassShareUnknown,
+            CompoundCommitError::RemainderRefused(error) => DetachError::RemainderRefused(*error),
             CompoundCommitError::UsedByConstraint(list) => {
                 DetachError::UsedByConstraint(public_blockers(list))
             }
@@ -486,10 +480,25 @@ pub(crate) fn apply_batch(
         });
     }
     if breach {
-        error!(
-            "detach from {root}: the parent refused its remainder after new bodies were created; \
-             the new bodies were removed again"
-        );
+        let allocation = outcome.outputs.iter().any(|o| {
+            o.breach && o.result == Err(CompoundCommitError::Native(BodyError::AllocationFailed))
+        });
+        let what = if allocation {
+            "a native allocation failed (a resource failure, not a refusal)"
+        } else {
+            "a native call failed (a breach of the extent certificate or of a native check)"
+        };
+        if outcome.contained {
+            error!(
+                "detach from {root}: {what} after the checks passed; the bodies created for this \
+                 batch were removed again and its commands failed"
+            );
+        } else {
+            error!(
+                "detach from {root}: {what} after the checks passed, in the remainder fallback; \
+                 only the commands that failed this way failed, nothing was removed"
+            );
+        }
     }
     if let Some(mut state) = world.get_mut::<CompoundRoot>(root) {
         state.detaches.retain(|r| !done.contains(&r.target()));
@@ -497,29 +506,89 @@ pub(crate) fn apply_batch(
         if let Some(published) = &outcome.published {
             let children: BTreeSet<Entity> = committed
                 .iter()
-                .flat_map(|(output, _)| output.request.children())
+                .flat_map(|(output, _, _)| output.request.children())
                 .collect();
             let remainder = pending.snapshot.without(&children);
             state.snapshot = remainder.clone();
             state.latest = Some((remainder, Arc::clone(published)));
         }
     }
+    if outcome.published.is_some() {
+        apply_remainder_motion(world, pending, outcome);
+    }
     world.resource_mut::<DirtyCompounds>().0.insert(root);
-    for (output, id) in committed {
-        apply_output(world, output, id);
+    for (output, result, id) in committed {
+        apply_output(world, output, result, id);
     }
 }
 
-/// The ECS side of a committed output: the target becomes a body at its native pose with zero
-/// velocities, and an island's children move to it.
-fn apply_output(world: &mut World, detach: &PendingOutput, id: BodyId) {
-    let pose = world
+/// The ECS side of a published remainder of a moving parent: its mass share becomes the accepted
+/// mass (and its `Mass`, unless that was changed or removed while the detach waited), and a
+/// dynamic parent's corrected linear velocity is read back (unless `LinearVelocity` was changed).
+fn apply_remainder_motion(
+    world: &mut World,
+    pending: &PendingDetach,
+    outcome: &DetachBatchOutcome,
+) {
+    let root = pending.root;
+    let Some((dynamic, cached_linear)) = world
+        .get::<BodySync>(root)
+        .map(|sync| (sync.motion == RigidBody::Dynamic, sync.linear))
+    else {
+        return;
+    };
+    let mass_unchanged =
+        world.get::<Mass>(root).map(|mass| mass.0.to_bits()) == pending.accepted_mass_before;
+    let linear = if dynamic {
+        let id = world.get::<BodyHandle>(root).map(|handle| handle.0);
+        let engine = world.resource::<JoltWorld>().engine();
+        id.and_then(|id| engine.world().body(id).ok())
+            .map(|body| vec3_from_jolt(body.linear_velocity()))
+    } else {
+        None
+    };
+    let linear_unchanged = world
+        .get::<LinearVelocity>(root)
+        .is_some_and(|v| v.0.to_array().map(f32::to_bits) == cached_linear);
+    let mut entity = world.entity_mut(root);
+    if let Some(share) = outcome.remainder_mass {
+        if let Some(mut sync) = entity.get_mut::<BodySync>() {
+            sync.properties.accepted.mass = Some(share.to_bits());
+            sync.properties.rejected.mass = None;
+        }
+        if mass_unchanged && let Some(mut mass) = entity.get_mut::<Mass>() {
+            mass.0 = share;
+        }
+    }
+    if let Some(linear) = linear
+        && linear_unchanged
+    {
+        if let Some(mut velocity) = entity.get_mut::<LinearVelocity>() {
+            velocity.0 = linear;
+        }
+        if let Some(mut sync) = entity.get_mut::<BodySync>() {
+            sync.linear = linear.to_array().map(f32::to_bits);
+        }
+    }
+}
+
+/// The ECS side of a committed output: the target becomes a body at its native pose with its
+/// native velocities (and its inherited `Mass`, if any), and an island's children move to it.
+fn apply_output(world: &mut World, detach: &PendingOutput, outcome: &DetachOutcome, id: BodyId) {
+    let state = world
         .resource::<JoltWorld>()
         .engine()
         .world()
         .body(id)
-        .map(|body| (body.position(), body.rotation()));
-    let Ok((position, rotation)) = pose else {
+        .map(|body| {
+            (
+                body.position(),
+                body.rotation(),
+                body.linear_velocity(),
+                body.angular_velocity(),
+            )
+        });
+    let Ok((position, rotation, linear, angular)) = state else {
         error!("detached body {id:?} cannot be read back");
         return;
     };
@@ -530,7 +599,14 @@ fn apply_output(world: &mut World, detach: &PendingOutput, id: BodyId) {
     };
     let motion = detach.request.motion();
     let target = detach.request.target();
-    let velocities = (LinearVelocity(Vec3::ZERO), AngularVelocity(Vec3::ZERO));
+    let velocities = (
+        LinearVelocity(vec3_from_jolt(linear)),
+        AngularVelocity(vec3_from_jolt(angular)),
+    );
+    let mut properties = detach.properties.clone();
+    if let Some(mass) = outcome.mass {
+        properties.mass = Some(mass.to_bits());
+    }
     let order = world.get::<SpawnOrder>(target).map(|o| SpawnOrder(o.0));
     let stable = world.get::<StableId>(target).copied();
     let Some(order) = order else {
@@ -548,7 +624,7 @@ fn apply_output(world: &mut World, detach: &PendingOutput, id: BodyId) {
         &order,
         stable.as_ref(),
         false,
-        detach.properties.clone(),
+        properties,
         compound,
     );
     let sync = BodySync::created(&signature);
@@ -569,6 +645,9 @@ fn apply_output(world: &mut World, detach: &PendingOutput, id: BodyId) {
                 BodyHandle(id),
                 sync,
             ));
+            if let Some(mass) = outcome.mass {
+                entity.insert(Mass(mass));
+            }
         }
         Some((snapshot, revision)) => {
             world.entity_mut(target).insert((
@@ -586,6 +665,9 @@ fn apply_output(world: &mut World, detach: &PendingOutput, id: BodyId) {
                     ..CompoundRoot::default()
                 },
             ));
+            if let Some(mass) = outcome.mass {
+                world.entity_mut(target).insert(Mass(mass));
+            }
             // The same watch policy as a rescan, so the next one changes nothing.
             let fixed = world.get::<FixedChildPoses>(target).is_some();
             for member in &snapshot.members {

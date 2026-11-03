@@ -3,6 +3,8 @@
 
 #![allow(dead_code, reason = "each law-8 file uses a subset of the helpers")]
 
+pub mod moving;
+
 use std::num::NonZeroU32;
 
 use bevy::ecs::system::RunSystemOnce;
