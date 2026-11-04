@@ -665,6 +665,38 @@ jobs:
           done
           bash ci/exact-test.sh scale_oracle_native_compounds_equal_the_reference_after_every_edit --test law_compounds_scale_oracle || exit 1
 
+      - name: Law 8 inline compound builds
+        run: |
+          for name in systems::prepare_compounds::inline_tests::a_marked_root_requests_an_inline_build_at_the_request_step \
+            systems::prepare_compounds::inline_tests::an_unmarked_root_waits_for_the_latency \
+            systems::prepare_compounds::inline_tests::a_marker_inserted_after_a_request_keeps_the_waiting_build \
+            engine::tests::detach_batch::publish_whole_gives_a_static_parent_all_its_parts_when_nothing_was_created; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+          for name in law_8_inline_a_swap_leaves_no_tick_without_geometry \
+            law_8_inline_several_swaps_give_one_build_and_a_first_body_is_created_at_once \
+            law_8_inline_detach_batches_commit_with_a_swap_of_the_same_flush \
+            law_8_inline_a_failing_native_detach_still_publishes_the_swap \
+            law_8_inline_a_build_refused_island_still_publishes_the_swap \
+            law_8_inline_a_partial_batch_publishes_one_remainder_with_the_swap \
+            law_8_inline_a_failing_detach_without_an_edit_publishes_nothing \
+            law_8_inline_a_refused_edit_publishes_with_a_failing_detach_once_its_blocker_is_gone \
+            law_8_inline_an_invalid_swapped_child_with_a_failing_detach_is_reported_once \
+            law_8_inline_the_failing_detach_fallback_is_for_marked_roots_only \
+            law_8_inline_diagnostics_count_every_inline_build_and_time_the_last_prepare; do
+            bash ci/exact-test.sh "$name" --test law_compounds_inline || exit 1
+          done
+          for name in law_8_inline_a_waiting_build_keeps_its_tick_when_the_marker_is_inserted \
+            law_8_inline_an_edit_after_the_marker_supersedes_the_waiting_build \
+            law_8_inline_waiting_detaches_whose_inputs_change_end_once \
+            law_8_inline_a_paused_prepare_publishes_and_no_prepare_publishes_nothing \
+            law_8_inline_refusals_keep_their_types_and_recover_at_the_repair \
+            law_8_inline_hull_children_are_ready_in_the_prepare_that_builds_them; do
+            bash ci/exact-test.sh "$name" --test law_compounds_inline_lifecycle || exit 1
+          done
+          bash ci/exact-test.sh law_8_every_detach_in_the_inline_corpus_ends_once --test law_compounds_corpus || exit 1
+          bash ci/exact-test.sh law_8_every_detach_in_the_inline_corpus_ends_once_at_two_substeps --test law_compounds_corpus || exit 1
+
       - name: Law 3 no orphans with compounds
         run: bash ci/exact-test.sh seeded_compound_sequences_keep_the_no_orphans_law --test law_no_orphans_compounds
 

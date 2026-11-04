@@ -1,11 +1,15 @@
-//! The growth rows: one child added to a live static compound, and the sleepers it wakes.
+//! The growth rows: one child added to a live static compound, and the sleepers it wakes; with
+//! `InlineCompoundBuilds` on the root, the child is published in the update that adds it.
 
 use std::time::{Duration, Instant};
 
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use oxijolt::{QueryFilter, RVec3, RayCast, Real};
-use oxijolt_bevy::{Collider, JoltEntities, JoltWorld, PhysicsSystems, RigidBody};
+use oxijolt_bevy::{
+    Collider, InlineCompoundBuilds, JoltDiagnostics, JoltEntities, JoltWorld, PhysicsSystems,
+    RigidBody,
+};
 
 use crate::{
     BUILD_SPAN, BUILD_WAIT, Error, HALF, PITCH, PREPARE_SPAN, PRIME_CAP, SLEEPER_HALF,
@@ -86,7 +90,16 @@ fn body_of(app: &mut App, entity: Entity) -> Result<Option<oxijolt::BodyId>, Err
         .map_err(|error| format!("{error:?}").into())
 }
 
-pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
+/// The inline builds so far and the inline build time of the last `Prepare`.
+fn inline_counters(app: &App) -> (u64, Duration) {
+    let d = app.world().resource::<JoltDiagnostics>();
+    (
+        d.inline_compound_builds(),
+        d.last_inline_compound_build_duration(),
+    )
+}
+
+pub(crate) fn grow(n: usize, wait: bool, inline: bool) -> Result<(Scalars, String), Error> {
     let trace = install_trace()?;
     let mut app = plugin_app(true)?;
     app.init_resource::<WakeProbe>().add_systems(
@@ -110,6 +123,11 @@ pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
         .world_mut()
         .spawn((RigidBody::Static, Transform::IDENTITY))
         .id();
+    if inline {
+        app.world_mut()
+            .entity_mut(root)
+            .insert(InlineCompoundBuilds);
+    }
     {
         let cube = cube.clone();
         app.world_mut().spawn_batch((0..n).map(move |i| {
@@ -185,9 +203,10 @@ pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
     let root_body = body_of(&mut app, root)?.ok_or("GATE broken: the root has no body")?;
     let native = app.world().resource::<JoltWorld>().body_count();
     let (_, rebuilds, late, _) = counters(&app);
+    let (inline_before, _) = inline_counters(&app);
     take_spans(&trace, BUILD_SPAN);
 
-    // 2. The request update: one child added.
+    // 2. The request update: one child added. On an inline root it is the commit update (4).
     let added = app
         .world_mut()
         .spawn((
@@ -196,15 +215,18 @@ pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
             ChildOf(root),
         ))
         .id();
-    let request_prepare = {
+    let request_prepare = if inline {
+        0
+    } else {
         let (prepares, ..) = counters(&app);
         app.update();
         let (after, ..) = counters(&app);
         if after != prepares + 1 {
             return Err("GATE broken: the request update ran no single Prepare".into());
         }
-        let t = trace.lock().expect("trace");
-        let spans: Vec<Duration> = t
+        let spans: Vec<Duration> = trace
+            .lock()
+            .expect("trace")
             .closed
             .iter()
             .filter(|c| c.name == PREPARE_SPAN)
@@ -213,27 +235,27 @@ pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
         let [prepare] = spans[..] else {
             return Err(format!("GATE broken: {} Prepare spans", spans.len()).into());
         };
+        // Keep the build spans, drop the request's Prepare span.
+        trace
+            .lock()
+            .expect("trace")
+            .closed
+            .retain(|c| c.name == BUILD_SPAN);
+        if asleep(&mut app, &sleepers)? != Some(sleepers.len()) {
+            return Err("GATE broken: a sleeper woke before the commit".into());
+        }
+        // 3. Wait for the off-thread build.
+        if wait {
+            let started = Instant::now();
+            while closed_count(&trace, BUILD_SPAN) == 0 {
+                if started.elapsed() > BUILD_WAIT {
+                    return Err("GATE broken: the build never finished off-thread".into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         nanos(prepare)
     };
-    // Keep the build spans, drop the request's Prepare span.
-    trace
-        .lock()
-        .expect("trace")
-        .closed
-        .retain(|c| c.name == BUILD_SPAN);
-    if asleep(&mut app, &sleepers)? != Some(sleepers.len()) {
-        return Err("GATE broken: a sleeper woke before the commit".into());
-    }
-    // 3. Wait for the off-thread build.
-    if wait {
-        let started = Instant::now();
-        while closed_count(&trace, BUILD_SPAN) == 0 {
-            if started.elapsed() > BUILD_WAIT {
-                return Err("GATE broken: the build never finished off-thread".into());
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
     // 4. The commit update, with the wake probes armed.
     app.world_mut().resource_mut::<WakeProbe>().cohorts = cohorts.clone();
     app.world_mut().resource_mut::<WakeProbe>().armed = true;
@@ -248,7 +270,7 @@ pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
     }
     // The build spans by execution: the off-thread task (entered on a pool thread) and the inline
     // fallback of a late build (entered on the thread that runs `Prepare`).
-    let (commit_prepare, offthread, inline) = {
+    let (commit_prepare, offthread, inline_spans) = {
         let t = trace.lock().expect("trace");
         let pick = |name: &str, pooled: Option<bool>| -> Vec<Duration> {
             t.closed
@@ -267,11 +289,20 @@ pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
             pick(BUILD_SPAN, Some(false)),
         )
     };
-    if offthread.is_empty() && inline.is_empty() {
+    if offthread.is_empty() && inline_spans.is_empty() {
         return Err("GATE broken: no build span".into());
     }
-    if wait && (late_after != late || offthread.len() != 1 || !inline.is_empty()) {
+    if wait && (late_after != late || offthread.len() != 1 || !inline_spans.is_empty()) {
         return Err("GATE broken: the waited build was late or not off-thread".into());
+    }
+    let (inline_after, inline_duration) = inline_counters(&app);
+    if inline
+        && (late_after != late
+            || !offthread.is_empty()
+            || inline_spans.len() != 1
+            || inline_after - inline_before != 1)
+    {
+        return Err("GATE broken: the inline root's build was not one inline build".into());
     }
     let total = |spans: &[Duration]| spans.iter().map(|&d| nanos(d)).sum::<u64>();
     let probe = app.world().resource::<WakeProbe>();
@@ -328,8 +359,8 @@ pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
             ("request_prepare_ns", request_prepare.to_string()),
             ("build_offthread_ns", total(&offthread).to_string()),
             ("builds_offthread", offthread.len().to_string()),
-            ("build_inline_ns", total(&inline).to_string()),
-            ("builds_inline", inline.len().to_string()),
+            ("build_inline_ns", total(&inline_spans).to_string()),
+            ("builds_inline", inline_spans.len().to_string()),
             ("commit_prepare_ns", nanos(commit_prepare).to_string()),
             ("commit_update_ns", commit_update.to_string()),
             ("rebuilds_delta", (rebuilds_after - rebuilds).to_string()),
@@ -343,6 +374,8 @@ pub(crate) fn grow(n: usize, wait: bool) -> Result<(Scalars, String), Error> {
             ("post_near_woken", after_step[0].to_string()),
             ("post_far_woken", after_step[1].to_string()),
             ("post_remote_woken", after_step[2].to_string()),
+            ("inline_delta", (inline_after - inline_before).to_string()),
+            ("inline_duration_ns", nanos(inline_duration).to_string()),
         ],
         String::new(),
     ))

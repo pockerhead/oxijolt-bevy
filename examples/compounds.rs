@@ -13,18 +13,24 @@
 //! - A spinning, falling crate (a dynamic compound) gives its lid away too: the lid leaves with
 //!   the crate's velocity at the lid's centre of mass, `v + ω × (c − c0)`, read in the `Prepare`
 //!   that commits the detach.
+//! - A settled piece of debris is merged into a static rubble heap with `InlineCompoundBuilds`: in
+//!   one flush its `RigidBody` goes and it becomes a child of the heap, and the heap publishes it in
+//!   the same `Prepare` that removes the debris body, so a ray straight down still hits it, now as
+//!   a child of the heap.
 //!
 //! Exits with an error unless every step behaves as described.
 
 use std::error::Error;
 
+use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use oxijolt_bevy::oxijolt::{FixedConstraintSettings, RVec3, Real, Vec3 as JoltVec3};
 use oxijolt_bevy::{
     AngularVelocity, Collider, CollisionEventsEnabled, CollisionStart, DetachCollider, DetachError,
-    DetachFailed, DetachIsland, FixedChildPoses, FixedJoint, JoltDiagnostics, JoltEntities,
-    JoltPlugin, JoltSettings, JoltWorld, LinearVelocity, PhysicsSystems, RigidBody,
+    DetachFailed, DetachIsland, FixedChildPoses, FixedJoint, InlineCompoundBuilds, JoltDiagnostics,
+    JoltEntities, JoltPlugin, JoltSettings, JoltWorld, LinearVelocity, PhysicsSystems, RigidBody,
+    SpatialQuery, SpatialQueryFilter,
 };
 
 /// Half extent of a block, m.
@@ -364,5 +370,66 @@ fn main() -> Result<(), Box<dyn Error>> {
     if rebuilds != 3 {
         return Err(format!("expected 3 publications, got {rebuilds}").into());
     }
+
+    // Debris settles on the ground beside a static rubble heap that builds inline.
+    let heap_at = Vec3::new(-5.0, 0.0, 0.0);
+    let heap = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            InlineCompoundBuilds,
+            Transform::from_translation(heap_at),
+        ))
+        .id();
+    let rubble = Collider::cuboid(Vec3::splat(HALF))?;
+    app.world_mut().spawn((
+        rubble.clone(),
+        Transform::from_xyz(0.0, HALF, 0.0),
+        ChildOf(heap),
+    ));
+    let debris = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            rubble,
+            Transform::from_xyz(-4.0, HALF, 0.0),
+        ))
+        .id();
+    run(&mut app, 8);
+    // One flush: the debris body goes and the same entity becomes a child of the heap at its
+    // settled pose, relative to the heap. One fixed tick runs.
+    let mut pose = *app
+        .world()
+        .get::<Transform>(debris)
+        .ok_or("the debris has no Transform")?;
+    pose.translation -= heap_at;
+    app.world_mut()
+        .entity_mut(debris)
+        .remove::<RigidBody>()
+        .insert((pose, ChildOf(heap)));
+    app.insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+    app.update();
+    let hit = app
+        .world_mut()
+        .run_system_once(|query: SpatialQuery| {
+            query.cast_ray(
+                Vec3::new(-4.0, 3.0, 0.0),
+                Dir3::NEG_Y,
+                2.8,
+                SpatialQueryFilter::new(),
+            )
+        })
+        .map_err(|error| format!("{error:?}"))??
+        .ok_or("nothing below: the merged debris left a gap")?;
+    if (hit.entity, hit.collider) != (heap, debris) {
+        return Err(format!("the ray hit {hit:?}, not the debris in the heap").into());
+    }
+    let inline = app
+        .world()
+        .resource::<JoltDiagnostics>()
+        .inline_compound_builds();
+    println!(
+        "debris {debris} merged into heap {heap} in the same Prepare ({inline} inline builds)"
+    );
     Ok(())
 }

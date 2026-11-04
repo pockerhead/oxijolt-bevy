@@ -1,8 +1,9 @@
 //! Law 8 at scale, the lifecycle oracle: over seeded sequences of edits on a small world of three
-//! static roots, some with `FixedChildPoses` and some without, the native compound geometry of
-//! every root equals a reference computed from scratch after each edit. The reference takes the
-//! members from `Children` and the components (a `Collider`, no `RigidBody`), orders them by
-//! `StableId` and then by the order in which the test first gave each entity a `Collider`, and
+//! static roots, some with `FixedChildPoses` and some without, one of them with
+//! `InlineCompoundBuilds` (chosen by the seed, outside the edit stream), the native compound
+//! geometry of every root equals a reference computed from scratch after each edit. The reference
+//! takes the members from `Children` and the components (a `Collider`, no `RigidBody`), orders them
+//! by `StableId` and then by the order in which the test first gave each entity a `Collider`, and
 //! reads every pose and size from the test's own record. An edit that leaves a root invalid (a
 //! member without `Transform`, a held root, a root without members) keeps the last committed
 //! geometry and reports exactly one typed failure; the sequence then restores it. Every edit kind
@@ -15,7 +16,8 @@ use std::collections::BTreeMap;
 
 use bevy::prelude::*;
 use oxijolt_bevy::{
-    Collider, CompoundError, CompoundRebuildFailed, FixedChildPoses, RigidBody, StableId,
+    Collider, CompoundError, CompoundRebuildFailed, FixedChildPoses, InlineCompoundBuilds,
+    RigidBody, StableId,
 };
 
 use compounds_support::{cube, ray, tick, ticks};
@@ -562,7 +564,8 @@ fn edit(
     true
 }
 
-fn run(seed: u64, counts: &mut BTreeMap<Kind, usize>) {
+/// Runs the sequence of `seed`; returns the inline builds it made.
+fn run(seed: u64, counts: &mut BTreeMap<Kind, usize>) -> u64 {
     let latency = if seed.is_multiple_of(2) { 1 } else { 3 };
     let mut rng = Rng::new(seed);
     let mut app = compounds_support::app(latency, false);
@@ -578,6 +581,10 @@ fn run(seed: u64, counts: &mut BTreeMap<Kind, usize>) {
         .world_mut()
         .spawn(Transform::from_xyz(0.0, 0.0, -50.0))
         .id();
+    // One marked root per seed, chosen without the edit stream.
+    app.world_mut()
+        .entity_mut(roots[(seed % ROOTS as u64) as usize])
+        .insert(InlineCompoundBuilds);
     let mut w = World3 {
         roots,
         anchor,
@@ -627,14 +634,17 @@ fn run(seed: u64, counts: &mut BTreeMap<Kind, usize>) {
         latency,
         &format!("seed {seed}: final"),
     );
+    compounds_support::diagnostics(&app).inline_compound_builds()
 }
 
 #[test]
 fn scale_oracle_native_compounds_equal_the_reference_after_every_edit() {
     let mut counts = BTreeMap::new();
+    let mut inline = 0;
     for seed in SEEDS {
-        run(seed, &mut counts);
+        inline += run(seed, &mut counts);
     }
+    assert!(inline > 0, "GATE broken: no inline build ran");
     for kind in KINDS {
         assert!(
             counts.get(&kind).copied().unwrap_or(0) > 0,

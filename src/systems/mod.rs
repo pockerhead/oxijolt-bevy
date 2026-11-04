@@ -15,6 +15,7 @@ mod prepare_breakables;
 mod prepare_compounds;
 mod prepare_detach;
 pub(crate) mod prepare_hulls;
+mod prepare_inline;
 mod prepare_joint_solver;
 mod prepare_joints;
 mod properties;

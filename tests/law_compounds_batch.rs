@@ -929,7 +929,10 @@ fn detach_profile_event_reports_the_batch() {
         "check_ns",
         "body_check_ns",
         "optimize_ns",
+        "whole_ns",
     ];
+    // Outputs were created, so no whole publication was built.
+    assert_eq!(profile.get("whole_ns"), Some(&0), "{profile:?}");
     let mut expected: Vec<&str> = counts.iter().map(|(field, _)| *field).collect();
     expected.extend(durations);
     expected.sort_unstable();

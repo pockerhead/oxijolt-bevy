@@ -11,7 +11,8 @@
 //! remainder once. Outputs are created one by one in their `(key, spawn)` order; a failed creation
 //! changes nothing and fails only that output. The parent then gets the remainder of the outputs
 //! that were created: the planned one when all were, one built inline from the transaction's parts
-//! when only some were, none when no output was created. Several outputs need an
+//! when only some were, none when no output was created (except a static parent with
+//! `DetachTxn::publish_whole`, which then takes all of its parts). Several outputs need an
 //! extent-certified transaction (every subset of the parent's children builds), so the inline
 //! remainder cannot fail; no supported path removes a created body.
 //!
@@ -170,6 +171,10 @@ pub(crate) struct DetachTxn {
     pub(crate) whole_mass: Option<f32>,
     /// The new bodies; the engine runs them in `key` order whatever the order here.
     pub(crate) outputs: Vec<DetachOutput>,
+    /// With no output created, a static parent takes all of `parts` (revision `revision`). Set
+    /// when the batch was built from children that differ from the published geometry of a root
+    /// that builds inline, so that edit is published in this prepare.
+    pub(crate) publish_whole: bool,
 }
 
 /// One new body of a detach transaction.
@@ -270,7 +275,8 @@ pub(crate) struct DetachOutcome {
 pub(crate) struct DetachBatchOutcome {
     /// The owner of the parent body.
     pub(crate) parent: u64,
-    /// The parent's new geometry; `None` when no output was created (the parent is unchanged).
+    /// The parent's new geometry; `None` when no output was created (the parent is unchanged),
+    /// except for a static parent with `DetachTxn::publish_whole` whose whole parts it took.
     pub(crate) published: Option<Arc<CompoundRevision>>,
     /// One outcome per output.
     pub(crate) outputs: Vec<DetachOutcome>,
@@ -315,6 +321,9 @@ pub(crate) struct DetachProfile {
     pub(crate) fallback_outputs: u32,
     /// The broad-phase optimization at the end of the prepare.
     pub(crate) optimize: Duration,
+    /// The whole-parent builds of static transactions that created nothing
+    /// (`DetachTxn::publish_whole`).
+    pub(crate) whole: Duration,
 }
 
 /// An output created by a transaction whose parent has not taken its remainder yet.
@@ -446,7 +455,8 @@ impl Engine {
     /// A failed precheck fails every output and changes nothing. A failed creation fails only its
     /// output (`create_body` changes nothing when it fails); once the world is full, every later
     /// output fails with `TooManyBodies` without a native call. With no output created the parent
-    /// is not touched. The parent's motion is read natively once, before any mutation: a static
+    /// is not touched, except a static parent with `publish_whole`, which takes all of its parts.
+    /// The parent's motion is read natively once, before any mutation: a static
     /// parent runs [`detach_from_static`](Self::detach_from_static), a dynamic or kinematic one
     /// [`detach_from_moving`](Self::detach_from_moving).
     fn detach(&mut self, mut txn: DetachTxn, profile: &mut DetachProfile) -> DetachBatchOutcome {
@@ -476,7 +486,9 @@ impl Engine {
 
     /// The detach from a static parent: every output is created with zero velocities, then the
     /// parent takes the planned remainder when every output was created, otherwise one built
-    /// inline from the parts the created outputs do not take, without waking.
+    /// inline from the parts the created outputs do not take, without waking. With none created
+    /// the parent is unchanged, unless `publish_whole` asks it to take all of its parts; a failure
+    /// of that build or `set_shape` publishes nothing.
     fn detach_from_static(
         &mut self,
         txn: &DetachTxn,
@@ -532,7 +544,11 @@ impl Engine {
         }
         profile.create += start.elapsed();
         if created.is_empty() {
-            return batch_outcome(txn, outputs, results, &[], false);
+            let mut outcome = batch_outcome(txn, outputs, results, &[], false);
+            if txn.publish_whole {
+                outcome.published = self.publish_parts(txn, parent, profile);
+            }
+            return outcome;
         }
 
         let remainder = if created.len() == outputs.len() {
@@ -572,6 +588,26 @@ impl Engine {
         let mut outcome = batch_outcome(txn, outputs, results, &[], false);
         outcome.published = Some(remainder);
         outcome
+    }
+
+    /// Gives the static `parent` all of the transaction's parts as revision `txn.revision`. `None`
+    /// when the build or `set_shape` fails: nothing changed.
+    fn publish_parts(
+        &mut self,
+        txn: &DetachTxn,
+        parent: BodyId,
+        profile: &mut DetachProfile,
+    ) -> Option<Arc<CompoundRevision>> {
+        let start = Instant::now();
+        let whole = remainder_without(txn, &vec![false; txn.parts.len()]);
+        profile.whole += start.elapsed();
+        let whole = whole.ok()?;
+        self.world
+            .body_mut(parent)
+            .and_then(|mut body| body.set_shape(&whole.shape, None, Activation::DontActivate))
+            .ok()?;
+        self.publish_shape(parent, Arc::clone(&whole));
+        Some(whole)
     }
 
     /// Records the bodies a transaction created, once its parent took the remainder.

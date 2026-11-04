@@ -26,7 +26,8 @@
 //!
 //! An entity with a [`RigidBody`] and a [`Collider`] becomes a Jolt body at the next fixed tick (a
 //! convex hull this world has not cooked yet first waits
-//! [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps) and then moves
+//! [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps, as does a
+//! compound body's geometry unless its root has [`InlineCompoundBuilds`]) and then moves
 //! under Jolt's simulation in `FixedPostUpdate` (see [`PhysicsSystems`]):
 //!
 //! ```
@@ -210,7 +211,7 @@ pub use components::{
 /// Compound colliders: the detach commands and the typed failures.
 pub use compounds::{
     CompoundError, CompoundRebuildFailed, ConstraintBlocker, DetachCollider, DetachError,
-    DetachFailed, DetachIsland, FixedChildPoses,
+    DetachFailed, DetachIsland, FixedChildPoses, InlineCompoundBuilds,
 };
 /// Diagnostics, failure messages and the ownership check.
 pub use diagnostics::{

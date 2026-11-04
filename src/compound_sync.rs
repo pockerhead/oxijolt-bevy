@@ -630,7 +630,10 @@ fn parts_of(snapshot: &Snapshot) -> Result<Vec<CompoundPart>, CompoundError> {
 
 /// The compound of `snapshot` with revision `revision`: its parts in order, `user_data` the slot
 /// index.
-fn compound(snapshot: &Snapshot, revision: u64) -> Result<Arc<CompoundRevision>, CompoundError> {
+pub(crate) fn compound(
+    snapshot: &Snapshot,
+    revision: u64,
+) -> Result<Arc<CompoundRevision>, CompoundError> {
     if snapshot.is_empty() {
         return Err(CompoundError::EmptyParent);
     }
@@ -649,8 +652,11 @@ pub(crate) struct Build {
     pub(crate) eligible: u64,
     /// The inputs, shared with the task.
     pub(crate) inputs: Arc<BuildInputs>,
-    /// The task on `AsyncComputeTaskPool`; `None` without a pool.
+    /// The task on `AsyncComputeTaskPool`; `None` without a pool, and for an inline build.
     pub(crate) task: Option<Task<Result<Built, CompoundError>>>,
+    /// The root had [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) when the build was
+    /// requested: it is eligible at its request step and built in that `Prepare`, with no task.
+    pub(crate) inline: bool,
 }
 
 /// What a root asked to be built last.

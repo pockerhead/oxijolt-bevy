@@ -5,7 +5,9 @@
 //! records it as pending, eligible at `PhysicsStep + latency`, whatever the shared cell already
 //! holds, so creation times never depend on another world or on thread timing. A cook is spawned
 //! on `AsyncComputeTaskPool` when the cell is empty; at eligibility the cell's shape is taken, or
-//! the same pure cook runs inline. The worker never touches this state.
+//! the same pure cook runs inline. A compound build applied at its eligibility tick also makes its
+//! hulls ready (`mark_built_ready`); for a root with `InlineCompoundBuilds` that is the `Prepare`
+//! of the request. The worker never touches this state.
 //!
 //! Each leaf request that waits is recorded by entity with its collider generation and source.
 //! It ends with exactly one outcome: its body, one creation failure, or, when its inputs moved on

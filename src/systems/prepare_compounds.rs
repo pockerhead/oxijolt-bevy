@@ -12,7 +12,9 @@
 //!    on a root is checked again (target, members, scaled parent, parent motion, destination);
 //!    each invalid one is refused by target, the others stay;
 //! 3. every rescanned root whose wanted geometry changed requests one build on
-//!    `AsyncComputeTaskPool`, eligible at `PhysicsStep + latency`. A root with a body and queued
+//!    `AsyncComputeTaskPool`, eligible at `PhysicsStep + latency` (a root with
+//!    `InlineCompoundBuilds` at request time: no task, eligible at `PhysicsStep`, built in step 4
+//!    of this `Prepare`). A root with a body and queued
 //!    detaches requests one batch build for all of them, keyed by each target's `(key, spawn)`
 //!    read now; a detach accepted while that build is in flight waits for the next batch, unless
 //!    the members change or a request of the batch is refused, which replaces the build;
@@ -27,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::{ChildOf, Children};
@@ -45,7 +48,7 @@ use crate::compound_sync::{
 };
 use crate::compounds::{
     CompoundError, CompoundRebuildFailed, DetachError, DetachFailed, DetachQueue, DetachRequest,
-    FixedChildPoses,
+    FixedChildPoses, InlineCompoundBuilds,
 };
 use crate::diagnostics::{BodyCreationError, JoltDiagnostics};
 use crate::engine::{
@@ -60,6 +63,7 @@ use crate::systems::prepare_detach::{
     revalidate, validate_detaches,
 };
 use crate::systems::prepare_hulls::mark_built_ready;
+use crate::systems::prepare_inline::{independent_edit, publish_edits, published_revision};
 
 /// Watched members whose `Transform` changed since the last `Prepare`. Every other compound input
 /// is pushed into [`DirtyCompounds`] by hooks and observers.
@@ -115,6 +119,10 @@ pub(crate) struct CompoundBatch {
     rebuild_failed: Vec<CompoundRebuildFailed>,
     stale: u64,
     late: u64,
+    /// The inline builds applied (roots with `InlineCompoundBuilds`).
+    inline: u64,
+    /// The wall time of the inline builds and their full-snapshot fallbacks.
+    pub(crate) inline_time: Duration,
 }
 
 /// The compound messages of one `Prepare`, written after the native pass.
@@ -190,6 +198,9 @@ pub(crate) fn prepare_compounds(
     let mut diagnostics = world.resource_mut::<JoltDiagnostics>();
     diagnostics.stale_compound_builds += batch.stale;
     diagnostics.late_compound_builds += batch.late;
+    diagnostics.inline_compound_builds += batch.inline;
+    // Assigned: a `Prepare` without inline builds reads zero. The engine's part is added later.
+    diagnostics.last_inline_compound_build_duration = batch.inline_time;
     diagnostics.compound_children_scanned = scanned;
     batch
 }
@@ -410,6 +421,7 @@ fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut
     let has_handle = world.get::<BodyHandle>(root).is_some();
     let held = is_held(world, root);
     let scaled = is_scaled_root(world, root);
+    let inline = world.get::<InlineCompoundBuilds>(root).is_some();
     // The batch, each request keyed by its target's `(key, spawn)` read now.
     let mut detaches: Vec<(DetachRequest, (OrderKey, SpawnSeq))> =
         match world.get::<CompoundRoot>(root) {
@@ -515,17 +527,24 @@ fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut
         latest,
         batch: detaches,
     });
-    let task = AsyncComputeTaskPool::try_get().map(|pool| {
-        let inputs = Arc::clone(&inputs);
-        pool.spawn(async move { build(&inputs) })
-    });
+    // An inline build runs in this `Prepare`'s admission: no task.
+    let (task, eligible) = if inline {
+        (None, step)
+    } else {
+        let task = AsyncComputeTaskPool::try_get().map(|pool| {
+            let inputs = Arc::clone(&inputs);
+            pool.spawn(async move { build(&inputs) })
+        });
+        (task, step + latency)
+    };
     let incarnation = state.incarnation;
     state.builds.push(Build {
         incarnation,
         revision,
-        eligible: step + latency,
+        eligible,
         inputs,
         task,
+        inline,
     });
     let snapshot = state.snapshot.clone();
     state.wanted = Some(Wanted {
@@ -547,15 +566,21 @@ fn admit(
 ) {
     let mut admitted = Vec::new();
     let mut retry = Vec::new();
+    // Inline batches with an independent edit: published whole if they queue no transaction.
+    let mut fallback = Vec::new();
     // The hull sources of the chosen builds: built, so ready in this world from now on.
     let mut sources = Vec::new();
     for &(order, root) in ordered {
+        if world
+            .get::<CompoundRoot>(root)
+            .is_none_or(|state| state.builds.iter().all(|b| b.eligible > step))
+        {
+            continue;
+        }
+        let published = published_revision(world, root);
         let Some(mut state) = world.get_mut::<CompoundRoot>(root) else {
             continue;
         };
-        if state.builds.iter().all(|b| b.eligible > step) {
-            continue;
-        }
         let incarnation = state.incarnation;
         let wanted = state
             .wanted
@@ -578,15 +603,27 @@ fn admit(
             continue;
         };
         sources.extend(hull_sources(&chosen.inputs.snapshot).cloned());
-        let ready = chosen
-            .task
-            .as_mut()
-            .filter(|task| task.is_finished())
-            .and_then(check_ready);
-        let result = ready.unwrap_or_else(|| {
-            batch.late += 1;
-            build(&chosen.inputs)
-        });
+        let result = if chosen.inline {
+            batch.inline += 1;
+            let start = Instant::now();
+            let result = build(&chosen.inputs);
+            batch.inline_time += start.elapsed();
+            result
+        } else {
+            let ready = chosen
+                .task
+                .as_mut()
+                .filter(|task| task.is_finished())
+                .and_then(check_ready);
+            ready.unwrap_or_else(|| {
+                batch.late += 1;
+                build(&chosen.inputs)
+            })
+        };
+        let inline_edit = independent_edit(&chosen, published);
+        if inline_edit {
+            fallback.push((root, Arc::clone(&chosen.inputs)));
+        }
         if let Some(wanted) = state.wanted.as_mut() {
             wanted.resolved = true;
         }
@@ -630,6 +667,7 @@ fn admit(
                         requests: batch_requests.iter().map(|(r, _)| r.clone()).collect(),
                         snapshot: chosen.inputs.snapshot.clone(),
                         built,
+                        inline_edit,
                     });
                 }
             }
@@ -653,9 +691,15 @@ fn admit(
     }
     world.resource_mut::<DirtyCompounds>().0.extend(retry);
     mark_built_ready(world, sources);
+    let mut queued = BTreeSet::new();
     for admitted in admitted {
-        queue_batch(world, admitted, batch);
+        let root = admitted.root;
+        if queue_batch(world, admitted, batch) {
+            queued.insert(root);
+        }
     }
+    fallback.retain(|(root, _)| !queued.contains(root));
+    publish_edits(world, fallback, batch);
 }
 
 /// Queues a shape commit for every root whose body lacks its newest geometry, and a creation
@@ -865,8 +909,12 @@ pub(crate) fn apply_compound_outcomes(
     diagnostics.compound_rebuilds += rebuilds;
     diagnostics.detach_fallback_commits += u64::from(profile.fallback_commits);
     diagnostics.detach_fallback_outputs += u64::from(profile.fallback_outputs);
+    diagnostics.last_inline_compound_build_duration += profile.whole;
     CompoundMessages {
         detach_failed,
         rebuild_failed,
     }
 }
+
+#[cfg(test)]
+mod inline_tests;

@@ -237,6 +237,9 @@ pub(crate) struct AdmittedBatch {
     /// The parent's members the batch was built from.
     pub(crate) snapshot: Snapshot,
     pub(crate) built: BuiltBatch,
+    /// An inline build from children that differ from the root's published geometry: a static
+    /// parent whose outputs all fail publishes them whole (`DetachTxn::publish_whole`).
+    pub(crate) inline_edit: bool,
 }
 
 /// Builds the one transaction of an admitted batch, an output per accepted command.
@@ -244,19 +247,25 @@ pub(crate) struct AdmittedBatch {
 /// A target whose properties cannot be read (it was despawned, which revalidation excludes) fails
 /// alone with [`DetachError::TargetGone`]; the planned remainder is then rebuilt for the outputs
 /// that stay. A root that lost its body this tick queues nothing: its next incarnation asks again.
-pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mut CompoundBatch) {
+/// Returns whether a transaction was queued.
+pub(crate) fn queue_batch(
+    world: &mut World,
+    admitted: AdmittedBatch,
+    batch: &mut CompoundBatch,
+) -> bool {
     let AdmittedBatch {
         root,
         order,
         requests,
         snapshot,
         built,
+        inline_edit,
     } = admitted;
     let Some(mut planned) = built.planned else {
-        return;
+        return false;
     };
     let Some(body) = world.get::<BodyHandle>(root).map(|handle| handle.0) else {
-        return;
+        return false;
     };
     let base = world
         .resource::<JoltWorld>()
@@ -357,7 +366,7 @@ pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mu
         world.resource_mut::<DirtyCompounds>().0.insert(root);
     }
     if outputs.is_empty() {
-        return;
+        return false;
     }
     batch
         .incoming
@@ -372,6 +381,7 @@ pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mu
         certified: built.certified,
         whole_mass: accepted_mass.map(f32::from_bits),
         outputs,
+        publish_whole: inline_edit,
     });
     batch.pending.push(PendingDetach {
         root,
@@ -379,6 +389,7 @@ pub(crate) fn queue_batch(world: &mut World, admitted: AdmittedBatch, batch: &mu
         outputs: pending,
         accepted_mass_before: accepted_mass,
     });
+    true
 }
 
 /// The creation settings of a body of motion type `motion`, before properties and pose.

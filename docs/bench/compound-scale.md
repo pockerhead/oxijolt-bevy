@@ -226,6 +226,46 @@ Wake at `e054be4`, every repetition agrees: near 25/25, far 25/25, remote 0/50 r
 - The wake rule is unchanged: one rebuild still wakes every sleeper on the heap; the region-limited wake of #14
   (`set_shape_waking_in`) is on main but the plugin does not use it yet.
 
+## Inline builds (`InlineCompoundBuilds`) at oxijolt `f17f220`
+
+A root with `InlineCompoundBuilds` builds its geometry synchronously in the `Prepare` that requests it, so the
+build moves into the frame. The rows `grow_1k_inline`, `grow_4k_inline` and `grow_16k_inline` measure that cost
+next to the waited rows of the same size.
+
+- Rows: `grow_1k`, `grow_1k_inline`, `grow_4k`, `grow_4k_inline`, `grow_16k`, `grow_16k_inline`, five repetitions,
+  repetition-major, each row in a fresh child process of the executable built by
+  `cargo +1.98.1 bench --locked --bench compound_scale --no-run` (`OXIJOLT_BEVY_BENCH=<row>`; the parent has no
+  row filter). Same machine, toolchain and profile as above; features default, single precision. Run alone: no
+  other build ran on the machine during the run.
+- Source: the sources of the change that adds `InlineCompoundBuilds` (on top of `f4bb7e0`, oxijolt pinned at
+  `f17f220`).
+- An inline row adds the child to a root that has the marker from its spawn; the update that adds it is the
+  commit update, measured with the wake probes armed. It must run one `Prepare`, one inline build span and no
+  pooled one, `inline_compound_builds` +1, no late build, one rebuild, the same `BodyId` and body count, and a ray
+  hit on the added child, or the row is `GATE broken`. "last inline duration" is
+  `JoltDiagnostics::last_inline_compound_build_duration` after that update.
+
+| row | request Prepare | build off-thread | build inline | last inline duration | commit Prepare | commit update | rebuilds | late | inline builds |
+|---|---|---|---|---|---|---|---|---|---|
+| grow_1k | 0.267 (0.191-0.299) | 0.236 | - | 0 | 0.120 (0.086-0.135) | 0.640 | 1 | 0 | 0 |
+| grow_1k_inline | - | - | 0.169 (0.155-0.190) | 0.170 (0.157-0.191) | 0.446 (0.439-0.507) | 0.778 | 1 | 0 | 1 |
+| grow_4k | 0.743 (0.728-0.988) | 0.831 | - | 0 | 0.352 (0.326-0.481) | 0.939 | 1 | 0 | 0 |
+| grow_4k_inline | - | - | 0.793 (0.742-0.940) | 0.796 (0.744-0.945) | 2.013 (1.664-2.357) | 2.439 | 1 | 0 | 1 |
+| grow_16k | 3.015 (2.884-3.669) | 3.504 | - | 0 | 0.919 (0.773-1.094) | 1.628 | 1 | 0 | 0 |
+| grow_16k_inline | - | - | 3.017 (2.863-3.260) | 3.021 (2.869-3.266) | 6.974 (6.729-7.273) | 7.548 | 1 | 0 | 1 |
+
+Milliseconds, medians over the five repetitions, ranges in parentheses. Wake, every repetition agrees in every
+row: near 25/25, far 25/25, remote 0/50 right after the commit `Prepare`, and 25 / 25 / 0 after its `Step`.
+
+- An inline commit `Prepare` pays what a waited root pays in two: the scan of the request `Prepare` (about the
+  waited row's request `Prepare`), the build itself (about the off-thread build) and the commit. At 16k children
+  that is about 7 ms in one tick, against about 3 ms and 0.9 ms in two ticks plus 3.5 ms on a pool thread.
+- The cost grows with the root's children, not with the size of the edit: a build makes the whole compound
+  (oxijolt documents `MutableCompound::to_shape` as O(n log n) plus the mass properties,
+  `shape/mutable.rs` 51-53). There is no cap and no gate on it. Splitting a heap into several roots helps only when
+  fewer of their children change per tick; `last_inline_compound_build_duration` shows the game what it pays.
+- The wake is the same as for a waited build: the publication is the same `set_shape`.
+
 ## Limits
 
 One machine, five repetitions per run, cubes on grids only; six runs for the storage comparison, two of them on

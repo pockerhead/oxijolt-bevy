@@ -135,6 +135,7 @@ pub(super) fn txn(
         certified,
         whole_mass: None,
         outputs,
+        publish_whole: false,
     })
 }
 
@@ -361,6 +362,69 @@ fn failures_at_both_ends_and_all_failed() -> TestResult {
     assert!(!sim.engine.world().body(ball)?.is_active());
     sim.tick()?;
     assert!(!sim.engine.world().body(ball)?.is_active());
+    Ok(())
+}
+
+#[test]
+fn publish_whole_gives_a_static_parent_all_its_parts_when_nothing_was_created() -> TestResult {
+    let parts = six_cubes()?;
+    let all_failing = || {
+        vec![
+            leaf(&parts, 1, 10, massless()),
+            leaf(&parts, 4, 11, massless()),
+        ]
+    };
+
+    // Without the flag nothing is published.
+    let mut sim = parent_sim(&parts, BodySettings::new_static(), weightless())?;
+    let parent = sim.id(PARENT)?;
+    let outcome = run(&mut sim, txn(&parts, all_failing(), true)?)?;
+    assert!(
+        outcome.outputs.iter().all(|o| o.result.is_err()),
+        "GATE broken"
+    );
+    assert_eq!(outcome.published, None);
+    assert_eq!(sim.engine.compound_of(parent).map(|r| r.revision), Some(1));
+
+    // With it the parent takes every part as the transaction's revision, the failed children
+    // included, and each output still fails alone.
+    let mut sim = parent_sim(&parts, BodySettings::new_static(), weightless())?;
+    let parent = sim.id(PARENT)?;
+    let count = sim.engine.world().body_count();
+    let mut whole = txn(&parts, all_failing(), true)?;
+    whole.publish_whole = true;
+    let outcome = run(&mut sim, whole)?;
+    assert!(outcome.outputs.iter().all(|o| matches!(
+        o.result,
+        Err(CompoundCommitError::Native(BodyError::InvalidValue(_)))
+    ) && !o.breach));
+    let published = outcome.published.as_ref().ok_or("nothing published")?;
+    assert_eq!(published.revision, 2);
+    assert_eq!(
+        published.slots,
+        [CHILD, CHILD + 1, CHILD + 2, CHILD + 3, CHILD + 4, CHILD + 5]
+    );
+    assert_eq!(sim.engine.compound_of(parent), Some(published));
+    for i in 0..6u8 {
+        assert_eq!(
+            hit_below(&sim, x_of(i))?,
+            Some((parent, CHILD + u64::from(i)))
+        );
+    }
+    assert_eq!(sim.engine.world().body_count(), count);
+
+    // A moving parent is not covered: nothing is published.
+    let mut sim = parent_sim(&parts, BodySettings::new_dynamic(), weightless())?;
+    let parent = sim.id(PARENT)?;
+    let mut whole = txn(&parts, all_failing(), true)?;
+    whole.publish_whole = true;
+    let outcome = run(&mut sim, whole)?;
+    assert!(
+        outcome.outputs.iter().all(|o| o.result.is_err()),
+        "GATE broken"
+    );
+    assert_eq!(outcome.published, None);
+    assert_eq!(sim.engine.compound_of(parent).map(|r| r.revision), Some(1));
     Ok(())
 }
 

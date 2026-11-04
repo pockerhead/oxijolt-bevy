@@ -3,8 +3,10 @@
 //! spawn, despawn, clone, the `FixedChildPoses` marker) ends in exactly one publication at the
 //! request tick plus the build latency, on roots with and without `FixedChildPoses`, also when the
 //! edit is made while `Time<Virtual>` is paused, while updates run no fixed tick, or under
-//! `PhysicsPaused`. `JoltDiagnostics::compound_children_scanned` is zero for a settled world of
-//! fixed roots. A body that loses its `ChildOf` becomes a compound root of its children.
+//! `PhysicsPaused`. Roots with `InlineCompoundBuilds` publish the same edits at the request tick
+//! (inside the paused ticks under `PhysicsPaused`); a reparent from a marked to an unmarked root
+//! publishes at both ticks. `JoltDiagnostics::compound_children_scanned` is zero for a settled
+//! world of fixed roots. A body that loses its `ChildOf` becomes a compound root of its children.
 
 mod compounds_support;
 mod support;
@@ -13,7 +15,7 @@ use bevy::prelude::*;
 use oxijolt::BodyId;
 use oxijolt_bevy::{
     Collider, CompoundError, CompoundRebuildFailed, DetachCollider, DetachIsland, FixedChildPoses,
-    PhysicsPaused, RigidBody, StableId,
+    InlineCompoundBuilds, PhysicsPaused, RigidBody, StableId,
 };
 
 use compounds_support::{
@@ -642,8 +644,31 @@ enum Gap {
     PhysicsPaused,
 }
 
-/// Runs the updates of `gap`.
-fn pass_gap(app: &mut App, gap: Gap) {
+/// Which roots of a gap row build inline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Roots {
+    /// Neither: every publication waits for the latency.
+    Latent,
+    /// Both scenes' roots carry `InlineCompoundBuilds`.
+    Inline,
+    /// Only the first scene's root carries it.
+    Mixed,
+}
+
+impl Roots {
+    /// The latency of the first scene's root.
+    fn latency(self, latency: u32) -> u64 {
+        if self == Roots::Latent {
+            u64::from(latency)
+        } else {
+            0
+        }
+    }
+}
+
+/// Runs the updates of `gap` and returns the publications seen in them; only an inline root
+/// publishes there (under `PhysicsPaused`, whose ticks run `Prepare`).
+fn pass_gap(app: &mut App, gap: Gap, roots: Roots) -> Vec<(u64, u64)> {
     match gap {
         Gap::VirtualPaused => {
             app.world_mut().resource_mut::<Time<Virtual>>().pause();
@@ -652,51 +677,77 @@ fn pass_gap(app: &mut App, gap: Gap) {
             }
             app.world_mut().resource_mut::<Time<Virtual>>().unpause();
             support::update(app, 0, 0);
+            Vec::new()
         }
         Gap::ZeroTick => {
             for _ in 0..3 {
                 support::update(app, 0, 0);
             }
+            Vec::new()
         }
         Gap::PhysicsPaused => {
             app.insert_resource(PhysicsPaused(true));
             let steps = step(app);
             let seen = publications(app, 3);
-            assert_eq!(
-                seen,
-                [],
-                "GATE broken: a publication while the step is paused"
-            );
+            if roots == Roots::Latent {
+                assert_eq!(
+                    seen,
+                    [],
+                    "GATE broken: a publication while the step is paused"
+                );
+            }
             assert_eq!(step(app), steps, "GATE broken: a step ran while paused");
             app.insert_resource(PhysicsPaused(false));
+            seen
         }
     }
 }
 
+/// Marks the roots of a gap row that build inline.
+fn mark(app: &mut App, roots: Roots, root: Entity, other: Entity) {
+    if roots != Roots::Latent {
+        app.world_mut()
+            .entity_mut(root)
+            .insert(InlineCompoundBuilds);
+    }
+    if roots == Roots::Inline {
+        app.world_mut()
+            .entity_mut(other)
+            .insert(InlineCompoundBuilds);
+    }
+}
+
 /// One row of the gap matrix: `edit` is made, the gap passes, and the publication lands at the
-/// request step plus the latency; `check` then reads the geometry.
+/// request step plus the latency (the request step on inline roots; a mixed row publishes one
+/// geometry per root); `check` then reads the geometry.
 fn gap_row(
-    gap: Gap,
-    latency: u32,
-    fixed: bool,
+    (gap, latency, fixed, roots): (Gap, u32, bool, Roots),
     what: &str,
     edit: impl FnOnce(&mut App, Entity, &[Entity]) -> u64,
     check: impl FnOnce(&mut App, Entity, &[Entity]) -> bool,
 ) {
-    let what = format!("{what}, {gap:?}, latency {latency}, {}", mode(fixed));
+    let what = format!(
+        "{what}, {gap:?}, latency {latency}, {}, {roots:?}",
+        mode(fixed)
+    );
     let mut app = app(latency, false);
     let (root, children) = scene(&mut app, 0.0, fixed);
     let (other, _) = scene(&mut app, 10.0, fixed);
+    mark(&mut app, roots, root, other);
     let mut all = children.clone();
     all.push(other);
     let count = edit(&mut app, root, &all);
     let request = step(&app);
-    pass_gap(&mut app, gap);
-    let seen = publications(&mut app, latency + 4);
+    let mut seen = pass_gap(&mut app, gap, roots);
+    seen.extend(publications(&mut app, latency + 4));
+    let expected = if roots == Roots::Mixed {
+        vec![(request, 1), (request + u64::from(latency), count - 1)]
+    } else {
+        vec![(request + roots.latency(latency), count)]
+    };
     assert_eq!(
-        seen,
-        [(request + u64::from(latency), count)],
-        "{what}: one publication at the request step plus the latency"
+        seen, expected,
+        "{what}: one publication per root at the request step plus its latency"
     );
     assert!(check(&mut app, root, &all), "{what}: the new geometry");
     assert!(failures(&app).is_empty(), "{what}: {:?}", failures(&app));
@@ -705,22 +756,12 @@ fn gap_row(
 fn gap_matrix(gap: Gap) {
     for latency in LATENCIES {
         for fixed in [true, false] {
+            for roots in [Roots::Latent, Roots::Inline] {
+                gap_rows((gap, latency, fixed, roots));
+            }
             gap_row(
-                gap,
-                latency,
-                fixed,
-                "Collider replaced",
-                |app, _, c| {
-                    app.world_mut().entity_mut(c[1]).insert(cube(0.5));
-                    1
-                },
-                |app, _, c| is_top(app, 2.0, 0.0, c[1], 0.5),
-            );
-            gap_row(
-                gap,
-                latency,
-                fixed,
-                "reparented",
+                (gap, latency, fixed, Roots::Mixed),
+                "reparented from a marked root",
                 |app, _, c| {
                     app.world_mut().entity_mut(c[1]).insert(ChildOf(c[3]));
                     2
@@ -729,79 +770,102 @@ fn gap_matrix(gap: Gap) {
                     collider_below(app, 2.0, 0.0).is_none() && is_top(app, 2.0, 10.0, c[1], 0.25)
                 },
             );
-            gap_row(
-                gap,
-                latency,
-                fixed,
-                "marker inserted after a fixed move",
-                |app, root, c| {
-                    if !fixed {
-                        app.world_mut().entity_mut(root).insert(FixedChildPoses);
-                        ticks(app, latency + 3);
-                    }
-                    move_in_place(app, c[1], 1.0);
-                    ticks(app, 4);
-                    assert!(
-                        is_top(app, 2.0, 0.0, c[1], 0.25),
-                        "GATE broken: moved early"
-                    );
-                    app.world_mut().entity_mut(root).insert(FixedChildPoses);
-                    1
-                },
-                |app, _, c| is_top(app, 2.0, 0.0, c[1], 1.25),
-            );
-            gap_row(
-                gap,
-                latency,
-                fixed,
-                "marker removed after a fixed move",
-                |app, root, c| {
-                    if !fixed {
-                        app.world_mut().entity_mut(root).insert(FixedChildPoses);
-                        ticks(app, latency + 3);
-                    }
-                    move_in_place(app, c[1], 1.0);
-                    ticks(app, 4);
-                    assert!(
-                        is_top(app, 2.0, 0.0, c[1], 0.25),
-                        "GATE broken: moved early"
-                    );
-                    app.world_mut().entity_mut(root).remove::<FixedChildPoses>();
-                    1
-                },
-                |app, _, c| is_top(app, 2.0, 0.0, c[1], 1.25),
-            );
-            if !fixed {
-                gap_row(
-                    gap,
-                    latency,
-                    fixed,
-                    "watched move",
-                    |app, _, c| {
-                        move_in_place(app, c[1], 1.0);
-                        1
-                    },
-                    |app, _, c| is_top(app, 2.0, 0.0, c[1], 1.25),
-                );
-            }
-            transform_row(gap, latency, fixed);
         }
     }
 }
 
+/// The rows of the gap matrix for one root mode.
+fn gap_rows(row: (Gap, u32, bool, Roots)) {
+    let (_, latency, fixed, _) = row;
+    gap_row(
+        row,
+        "Collider replaced",
+        |app, _, c| {
+            app.world_mut().entity_mut(c[1]).insert(cube(0.5));
+            1
+        },
+        |app, _, c| is_top(app, 2.0, 0.0, c[1], 0.5),
+    );
+    gap_row(
+        row,
+        "reparented",
+        |app, _, c| {
+            app.world_mut().entity_mut(c[1]).insert(ChildOf(c[3]));
+            2
+        },
+        |app, _, c| collider_below(app, 2.0, 0.0).is_none() && is_top(app, 2.0, 10.0, c[1], 0.25),
+    );
+    gap_row(
+        row,
+        "marker inserted after a fixed move",
+        |app, root, c| {
+            if !fixed {
+                app.world_mut().entity_mut(root).insert(FixedChildPoses);
+                ticks(app, latency + 3);
+            }
+            move_in_place(app, c[1], 1.0);
+            ticks(app, 4);
+            assert!(
+                is_top(app, 2.0, 0.0, c[1], 0.25),
+                "GATE broken: moved early"
+            );
+            app.world_mut().entity_mut(root).insert(FixedChildPoses);
+            1
+        },
+        |app, _, c| is_top(app, 2.0, 0.0, c[1], 1.25),
+    );
+    gap_row(
+        row,
+        "marker removed after a fixed move",
+        |app, root, c| {
+            if !fixed {
+                app.world_mut().entity_mut(root).insert(FixedChildPoses);
+                ticks(app, latency + 3);
+            }
+            move_in_place(app, c[1], 1.0);
+            ticks(app, 4);
+            assert!(
+                is_top(app, 2.0, 0.0, c[1], 0.25),
+                "GATE broken: moved early"
+            );
+            app.world_mut().entity_mut(root).remove::<FixedChildPoses>();
+            1
+        },
+        |app, _, c| is_top(app, 2.0, 0.0, c[1], 1.25),
+    );
+    if !fixed {
+        gap_row(
+            row,
+            "watched move",
+            |app, _, c| {
+                move_in_place(app, c[1], 1.0);
+                1
+            },
+            |app, _, c| is_top(app, 2.0, 0.0, c[1], 1.25),
+        );
+    }
+    transform_row(row);
+}
+
 /// The `Transform` of a member is removed across a gap (one failure, old geometry kept), then
 /// inserted again across a gap (one publication).
-fn transform_row(gap: Gap, latency: u32, fixed: bool) {
+fn transform_row((gap, latency, fixed, roots): (Gap, u32, bool, Roots)) {
     let what = format!(
-        "Transform removed, {gap:?}, latency {latency}, {}",
+        "Transform removed, {gap:?}, latency {latency}, {}, {roots:?}",
         mode(fixed)
     );
     let mut app = app(latency, false);
     let (root, children) = scene(&mut app, 0.0, fixed);
+    if roots != Roots::Latent {
+        app.world_mut()
+            .entity_mut(root)
+            .insert(InlineCompoundBuilds);
+    }
     app.world_mut()
         .entity_mut(children[1])
         .remove::<Transform>();
-    pass_gap(&mut app, gap);
+    let seen = pass_gap(&mut app, gap, roots);
+    assert_eq!(seen, [], "{what}: no publication");
     expect_none(&mut app, latency + 4, &what);
     assert_eq!(
         failures(&app),
@@ -816,11 +880,11 @@ fn transform_row(gap: Gap, latency: u32, fixed: bool) {
         .entity_mut(children[1])
         .insert(at(2.0, 0.5, 0.0));
     let request = step(&app);
-    pass_gap(&mut app, gap);
-    let seen = publications(&mut app, latency + 4);
+    let mut seen = pass_gap(&mut app, gap, roots);
+    seen.extend(publications(&mut app, latency + 4));
     assert_eq!(
         seen,
-        [(request + u64::from(latency), 1)],
+        [(request + roots.latency(latency), 1)],
         "{what}: inserted again"
     );
     assert!(is_top(&mut app, 2.0, 0.0, children[1], 0.75), "{what}");

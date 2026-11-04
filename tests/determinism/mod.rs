@@ -54,11 +54,12 @@ pub enum Scene {
     MovingCompounds,
     Hulls,
     Queries,
+    InlineCompounds,
 }
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 13] = [
+    pub const ALL: [Scene; 14] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
@@ -72,6 +73,7 @@ impl Scene {
         Scene::MovingCompounds,
         Scene::Hulls,
         Scene::Queries,
+        Scene::InlineCompounds,
     ];
 
     pub fn name(self) -> &'static str {
@@ -89,6 +91,7 @@ impl Scene {
             Scene::MovingCompounds => "moving_compounds",
             Scene::Hulls => "hulls",
             Scene::Queries => "queries",
+            Scene::InlineCompounds => "inline_compounds",
         }
     }
 

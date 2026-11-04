@@ -216,8 +216,27 @@ All notable changes to this crate are documented here. The format follows
 - Example `spatial_queries` (a ground probe filtered by layer and excluding its own body, and a laser that
   names the compound child it hits) and benchmark `spatial_queries` (`benches/spatial_queries.rs`, results in
   `docs/bench/spatial-queries.md`): per-query cost on a scene of 2000 bodies and 20 compounds of 75 children.
+- `InlineCompoundBuilds`, a marker for a compound root: every build of the root (a rebuild, its first body, a
+  detach batch) runs synchronously in the `Prepare` that requests it and is published there, also under
+  `PhysicsPaused` or an invalid timestep, instead of `JoltSettings::compound_latency` steps later. A body
+  removed and its shape added as a child of a marked static root in one flush leave no tick without either.
+  A build requested before the marker was inserted keeps its tick; removing it makes later requests wait
+  again. The cost grows with the root's children and is not capped (about 3 ms at 16k children,
+  `docs/bench/compound-scale.md`).
+- `JoltDiagnostics::inline_compound_builds()` (inline builds applied, cumulative) and
+  `last_inline_compound_build_duration()` (the wall time of the inline builds of the last executed
+  `Prepare`; diagnostic only).
+- Law 8 gains `tests/law_compounds_inline.rs` and `tests/law_compounds_inline_lifecycle.rs`; law 4's corpus
+  gains the scene `inline_compounds`; the benchmark `compound_scale` gains the rows `grow_1k_inline`,
+  `grow_4k_inline` and `grow_16k_inline`.
 
 ### Changed
+
+- On a static root with `InlineCompoundBuilds`, a detach batch whose commands all fail no longer leaves a
+  change of the root's children unpublished: when the children differ from the published geometry, the root
+  publishes them in that `Prepare` (an ordinary rebuild, counted in `compound_rebuilds`), and every command
+  still gets its one `DetachFailed`. Unmarked roots and moving parents keep the previous rule (the change is
+  published by the next build).
 
 - `SpatialQuery::cast_shape` is derived from every hit of the cast (oxijolt's `cast_shape_all`,
   pockerhead/oxijolt#20), as `cast_ray` is from every hit of the ray: it returns the nearest hit on a live

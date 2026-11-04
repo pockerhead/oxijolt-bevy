@@ -100,7 +100,9 @@ pub enum RigidBody {
 /// (through any clone), its body is created
 /// [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) physics steps later,
 /// whether or not another world or [`cook`](Self::cook) already cooked it (a compound build that
-/// holds the hull counts as that wait, and makes the hull ready for later bodies); a cook that
+/// holds the hull counts as that wait, and makes the hull ready for later bodies; on a root with
+/// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) that build, and so the hull, is ready in
+/// the `Prepare` that requests it); a cook that
 /// has not finished by then runs inside `Prepare` instead, so creation never depends on thread
 /// timing. (Built without `bevy_tasks/multi_threaded`, the task pool runs a spawned cook to the
 /// end inside `Prepare` at first sight; creation steps are the same.) After that, bodies of the same hull in that world are created at once, each with its
@@ -125,7 +127,8 @@ pub enum RigidBody {
 /// compound's build, so it appears with that build. Adding, removing, moving or replacing a child
 /// rebuilds the compound after
 /// [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps; a body whose
-/// first geometry is a compound is created then too. A child that cannot be built refuses the
+/// first geometry is a compound is created then too. A root with
+/// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) does both in the `Prepare` of the edit. A child that cannot be built refuses the
 /// whole geometry with [`CompoundRebuildFailed`](crate::CompoundRebuildFailed), and the body keeps
 /// its last one. Children take every property from the body. On a root with
 /// [`FixedChildPoses`](crate::FixedChildPoses), moving a child in place does not rebuild.
@@ -367,7 +370,8 @@ impl Collider {
     /// This changes only how much work is left for a late cook inside `Prepare`. It never changes
     /// when a body appears in any [`JoltWorld`](crate::JoltWorld): the first use of a hull in a
     /// world still waits [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency)
-    /// steps. Call it on a loading thread to keep cooking out of the frame.
+    /// steps, unless a compound root with
+    /// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) builds it first. Call it on a loading thread to keep cooking out of the frame.
     ///
     /// # Errors
     ///

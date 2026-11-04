@@ -28,7 +28,8 @@ use crate::hulls::ColliderError;
 /// removed, replaced, reparented, or a [`StableId`](crate::StableId) change. Inserting
 /// `FixedChildPoses` again (even when it is already present) requests that rescan too, so a moved
 /// child is published after [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency)
-/// steps. Removing it restores in-place watching. A child without a `Transform` stays watched, so
+/// steps (in that `Prepare` with [`InlineCompoundBuilds`], which changes when edits are published,
+/// never which edits are seen). Removing it restores in-place watching. A child without a `Transform` stays watched, so
 /// inserting its `Transform` is seen. The body created by
 /// [`DetachIsland`] does not inherit it; put it on that body yourself.
 ///
@@ -47,6 +48,71 @@ use crate::hulls::ColliderError;
 #[component(on_insert = fixed_child_poses_changed, on_remove = fixed_child_poses_changed)]
 pub struct FixedChildPoses;
 
+/// Put on a compound root: its compound builds run synchronously in `Prepare` and publish in the
+/// same [`PhysicsSystems::Prepare`](crate::PhysicsSystems::Prepare) as the edit that requests them,
+/// instead of [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps later.
+///
+/// It has an effect only on a compound root (a body entity with child colliders); on a member or a
+/// leaf body it does nothing. It is read when a build is requested, and covers every build of the
+/// root: a rebuild after a child changed, the root's first geometry (its body is created in that
+/// `Prepare`) and the build of a [`DetachCollider`] / [`DetachIsland`] batch. Such a build runs even
+/// while [`PhysicsPaused`](crate::PhysicsPaused) holds or the timestep is invalid: the geometry is
+/// published in the first `Prepare` after the edit, and the next step that runs sees it.
+///
+/// So a body removed and replaced by a child with the same `Collider` of a marked static root in one
+/// command flush leaves no step in which neither exists: `Prepare` removes the body, then publishes
+/// the root's new geometry, before the step. This holds also when a detach of the same root fails in
+/// that `Prepare`: on a static root whose children differ from its published geometry, a batch whose
+/// commands all fail still publishes the root's full current children once (the refused children
+/// stay). When the detach transaction of a dynamic or kinematic root creates no body, its edit
+/// is published at the next `Prepare` instead.
+///
+/// Cost: the whole compound is built in `Prepare`, O(n log n) in the root's children plus its mass
+/// properties, every time the root changes; there is no child cap. See `docs/bench/compound-scale.md`
+/// for measurements and [`JoltDiagnostics::last_inline_compound_build_duration`](crate::JoltDiagnostics::last_inline_compound_build_duration)
+/// for the cost in your own world.
+///
+/// Inserting or removing the marker requests nothing. A build requested before it was inserted
+/// keeps its tick; after it is removed, later requests wait for the latency again. It changes
+/// scheduling only: what counts as an edit is unchanged (with [`FixedChildPoses`], moving a child in
+/// place is still not seen), and so are the refusals ([`CompoundRebuildFailed`] for invalid
+/// geometry, a constrained, held or scaled root, a missing `Transform`). The body created by
+/// [`DetachIsland`] does not inherit it.
+///
+/// ```
+/// use bevy::prelude::*;
+/// use bevy::time::TimeUpdateStrategy;
+/// use oxijolt_bevy::{
+///     Collider, InlineCompoundBuilds, JoltDiagnostics, JoltPlugin, JoltSettings, RigidBody,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut app = App::new();
+/// app.add_plugins(MinimalPlugins)
+///     .add_plugins(JoltPlugin::new(JoltSettings::default())?)
+///     .insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+/// app.update(); // the first update only starts the clock
+///
+/// let heap = app
+///     .world_mut()
+///     .spawn((RigidBody::Static, Transform::default(), InlineCompoundBuilds))
+///     .id();
+/// app.world_mut().spawn((
+///     Collider::cuboid(Vec3::splat(0.5))?,
+///     Transform::default(),
+///     ChildOf(heap),
+/// ));
+/// app.update(); // one fixed tick: the root is built and created in this `Prepare`
+///
+/// let diagnostics = app.world().resource::<JoltDiagnostics>();
+/// assert_eq!(diagnostics.inline_compound_builds(), 1);
+/// assert_eq!(diagnostics.late_compound_builds(), 0);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InlineCompoundBuilds;
+
 /// Detaches one compound child into its own body of motion type `motion`.
 ///
 /// Queue it on the child: `commands.entity(child).queue(DetachCollider { motion })`. The child
@@ -62,7 +128,10 @@ pub struct FixedChildPoses;
 /// own property components, with defaults otherwise. A detach that fails commits nothing and is
 /// reported as one [`DetachFailed`]; the command is consumed, so retry by queueing it again. Every
 /// command accepted by a `Prepare` ends in exactly one of the two, whatever changes while it waits
-/// (the child, the parent, a destination).
+/// (the child, the parent, a destination). On a parent with [`InlineCompoundBuilds`] the batch is
+/// built in the `Prepare` that requests it, so the detach runs there; when every command of such a
+/// batch fails on a static parent whose children differ from its published geometry, the parent
+/// still publishes its current children in that `Prepare` (an ordinary rebuild, not a commit).
 ///
 /// Batches: every valid [`DetachCollider`] and [`DetachIsland`] queued on one parent when its
 /// geometry build is requested runs in the same `Prepare`, with one parent rebuild (counted once

@@ -374,6 +374,7 @@ fn detach_leaf(
             is_static: false,
             inherit_mass: false,
         }],
+        publish_whole: false,
     })
 }
 
@@ -606,6 +607,7 @@ fn an_island_is_one_compound_body_at_the_parent_pose() -> TestResult {
             is_static: true,
             inherit_mass: false,
         }],
+        publish_whole: false,
     };
     sim.engine.queue_detach(txn);
     let report = sim.engine.prepare();

@@ -58,6 +58,8 @@ pub struct JoltDiagnostics {
     pub(crate) compound_rebuilds: u64,
     pub(crate) stale_compound_builds: u64,
     pub(crate) late_compound_builds: u64,
+    pub(crate) inline_compound_builds: u64,
+    pub(crate) last_inline_compound_build_duration: Duration,
     pub(crate) compound_children_scanned: usize,
     pub(crate) detach_fallback_commits: u64,
     pub(crate) detach_fallback_outputs: u64,
@@ -85,6 +87,27 @@ impl JoltDiagnostics {
     /// [`JoltSettings::with_compound_latency`](crate::JoltSettings::with_compound_latency)).
     pub fn late_compound_builds(&self) -> u64 {
         self.late_compound_builds
+    }
+
+    /// How many compound builds of roots with
+    /// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) were applied in the `Prepare` that
+    /// requested them since the plugin was built: one per applied request, whether it built or
+    /// failed, and whether it was a rebuild, a root's first geometry or a detach batch. These are
+    /// not counted in [`late_compound_builds`](Self::late_compound_builds). A diagnostic only:
+    /// physics never reads it.
+    pub fn inline_compound_builds(&self) -> u64 {
+        self.inline_compound_builds
+    }
+
+    /// The summed wall time of the inline compound builds of the last executed `Prepare` (see
+    /// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds)): the builds themselves and the full
+    /// rebuilds of a root whose detach batch failed. `Duration::ZERO` after a `Prepare` without
+    /// any; unchanged on updates without a `Prepare`; with several fixed ticks in one update, the
+    /// last `Prepare`'s value. The member scans, native shape commits and body creations are not
+    /// included, so this is not the whole cost of `Prepare`. Wall-clock time, different on every
+    /// run: physics never reads it.
+    pub fn last_inline_compound_build_duration(&self) -> Duration {
+        self.last_inline_compound_build_duration
     }
 
     /// How many compound children the last executed `Prepare` examined: children of roots

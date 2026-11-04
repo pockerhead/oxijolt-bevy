@@ -8,6 +8,7 @@ mod deferred_colliders;
 mod despawn_after_events;
 mod forces_and_impulses;
 mod hulls;
+mod inline_compounds;
 mod joints;
 mod kinematic_and_teleport;
 mod live_properties;
@@ -43,6 +44,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::MovingCompounds => moving_compounds::install(app),
         Scene::Hulls => hulls::install(app, request),
         Scene::Queries => queries::install(app),
+        Scene::InlineCompounds => inline_compounds::install(app, request),
     }
 }
 
@@ -62,6 +64,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::MovingCompounds => moving_compounds::expected(step),
         Scene::Hulls => hulls::expected(step),
         Scene::Queries => queries::expected(step),
+        Scene::InlineCompounds => inline_compounds::expected(step),
     };
     labels.sort_unstable();
     labels
@@ -108,6 +111,7 @@ pub fn compound_latency(scene: Scene) -> Option<NonZeroU32> {
         Scene::MovingCompounds => Some(moving_compounds::latency()),
         Scene::Hulls => Some(hulls::latency()),
         Scene::Queries => Some(queries::latency()),
+        Scene::InlineCompounds => Some(inline_compounds::latency()),
         _ => None,
     }
 }
@@ -136,6 +140,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::MovingCompounds => moving_compounds::witnesses(rows),
         Scene::Hulls => hulls::witnesses(rows),
         Scene::Queries => queries::witnesses(rows),
+        Scene::InlineCompounds => inline_compounds::witnesses(rows),
     }
 }
 

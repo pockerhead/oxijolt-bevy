@@ -356,6 +356,34 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
   root per tick. Paused or invalid-dt ticks do not advance `PhysicsStep`, so nothing becomes eligible on them.
   A compound root's body is created at its first eligible build. Without Bevy's `multi_threaded` feature the
   task pool runs a spawned task inside `spawn`, so the build happens in `Prepare` there.
+- **Inline builds (amended; alternative (d) accepted as opt-in per root).** A build requested for a root that
+  has `InlineCompoundBuilds` at request time is eligible at the same `PhysicsStep`, spawns no task and runs the
+  same pure build in that `Prepare`, in the compound pass before the native pass. This covers every build the
+  root requests: rebuilds, its first geometry (its body is created in that `Prepare`) and detach batches.
+  Paused and invalid-dt `Prepare`s are included: there "nothing becomes eligible" holds only for unmarked
+  roots, and a marked root publishes in the first `Prepare` after the edit. The apply tick is still a function
+  of the inputs only (the marker's presence at request time and `PhysicsStep`). The native pass removes bodies
+  before it creates bodies and commits shapes, so a body removed and replaced by a child of a marked static
+  root in one command flush leaves no step in which neither exists. The marker changes scheduling only, never
+  edit detection: `FixedChildPoses` still suppresses in-place `Transform` watching, and inserting or removing
+  the marker requests nothing. A build already waiting when the marker is inserted keeps its tick; removing the
+  marker makes later requests latent again. A `DetachIsland` destination does not inherit it. There is no child
+  cap: the cost is the root's whole build, O(n log n) in its children plus mass properties, measured in
+  [docs/bench/compound-scale.md](../bench/compound-scale.md) and not bounded.
+  `JoltDiagnostics::inline_compound_builds` counts the inline requests applied and
+  `last_inline_compound_build_duration` gives the wall time of the inline builds of the last executed `Prepare`;
+  both are diagnostics only and never read by physics. Refusals are unchanged (invalid geometry, constrained,
+  held or scaled root, missing transform). Unmarked roots never build synchronously except for a late task.
+  - *Failing detach plus an edit.* "A failed detach commits nothing" stays true. On a marked static root, when
+    the outputs of a batch all fail and the children the batch was built from differ from the published
+    geometry (an independent edit), the root publishes its full current children once, keeping every refused
+    child: a rebuild, not a detach commit, so the edit still appears in that `Prepare`. When the batch queues no
+    transaction (the build refused every command), the plugin commits the full children as an ordinary shape
+    commit; when the transaction creates no output, the engine builds the whole from the transaction's parts.
+    A full build that fails there reports nothing; the next `Prepare` requests an ordinary rebuild, which
+    reports one `CompoundRebuildFailed`. Each detach command still ends in exactly one outcome. The engine
+    part covers static parents only: when the transaction of a moving parent creates nothing, the edit
+    publishes at the next `Prepare`, as before.
 - **Change detection at scale (amended for 500k children).** `Prepare` does not scan the children. Every
   input of a compound reaches it as a push signal that marks the root in a persistent dirty set:
   `Collider` and `StableId` are immutable components, so every change is an insert, and their `on_insert`
@@ -443,7 +471,8 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
     one by one in key order (a moving parent follows the three phases of *Moving parents* below). A failed `create_body` changes nothing and fails only that output (`Native`); once the world is
     full every later output fails with `Native(TooManyBodies)`, so the commands that fit commit in order. The
     parent then gets one `set_shape`: the planned remainder when every output was created, a remainder built
-    inline from the same parts when only some were (certified, so it builds), none when none was. No
+    inline from the same parts when only some were (certified, so it builds), none when none was (except the
+    full children of a marked static root with an independent edit, *Inline builds* above). No
     supported path removes a created body: there is no create-then-remove rollback, which would wake
     neighbours. The breach path (the inline remainder or `set_shape` fails anyway) removes the batch's bodies
     and reports every output as a failure with an `error!`; only a forged certificate reaches it.
@@ -514,12 +543,15 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
 - (b) One body per child joined by fixed constraints: the game's measured variant creeps above about ten
   floors.
 - (c) Incremental `remove_shape`: O(n) per child; possible later as an internal optimisation.
-- (d) Synchronous rebuild in `Prepare`: an unbounded hot path.
+- (d) Synchronous rebuild in `Prepare`: an unbounded hot path. Accepted as opt-in per root
+  (`InlineCompoundBuilds`, *Inline builds* above): no child cap, the cost measured in
+  [docs/bench/compound-scale.md](../bench/compound-scale.md), not bounded. Unmarked roots still never build
+  synchronously except for a late task.
 
 **Consequences.** Async readiness becomes an input the determinism harness must control; with eligibility by
 step and inline completion it is controlled by construction (law 4 parks the async pool in its chunk-7 rows).
 Compound roots appear `latency` steps after they are spawned, and rebuilds publish `latency` steps after the
-edit. Scaled compound roots and nested hierarchies wait for later milestones.
+edit, except for roots with `InlineCompoundBuilds`, which publish in the `Prepare` of the request. Scaled compound roots and nested hierarchies wait for later milestones.
 Contact messages and raw batches name the child collider (`CollisionStart::collider1/2`,
 `StepEvents::collider`, `JoltEntities::collider_of`).
 
@@ -583,8 +615,10 @@ different non-uniform scales.
   `BodyCreationError::Collider`, `CompoundError::Child` and `DetachError::Child`.
 
 **Gate.** Law 8 (`tests/law_compounds.rs`; moving parents in `tests/law_compounds_moving.rs`,
-`law_compounds_moving_policy.rs` and `law_compounds_moving_waiting.rs`); law 4's corpus includes compound
-children, detach, controlled async readiness and detach from moving parents (scene `moving_compounds`).
+`law_compounds_moving_policy.rs` and `law_compounds_moving_waiting.rs`; inline builds in
+`tests/law_compounds_inline.rs` and `law_compounds_inline_lifecycle.rs`); law 4's corpus includes compound
+children, detach, controlled async readiness, detach from moving parents (scene `moving_compounds`) and
+inline builds next to latent ones (scene `inline_compounds`).
 Convex hulls: `tests/law_hulls.rs`, `law_hulls_lifecycle.rs`, `law_hulls_scale.rs` and `law_hulls_worlds.rs`,
 and law 4's scene `hulls` (shared and fresh hulls, scaled and mirrored bodies, a hull compound and a detach,
 the native hull bytes and masses checked after the equality verdict).

@@ -214,7 +214,9 @@ impl JoltSettings {
     /// the tick it lands on depend only on the inputs, never on thread timing. A longer latency
     /// gives the pool more time; with 1, a compound body appears, and an edit reaches Jolt, one
     /// step after it was made. Without Bevy's `multi_threaded` feature the task pool runs a task
-    /// inside `spawn`, so the build happens in the `Prepare` that requests it.
+    /// inside `spawn`, so the build happens in the `Prepare` that requests it. A root with
+    /// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) does not wait: each of its builds runs
+    /// synchronously in the `Prepare` that requests it and is published there.
     ///
     /// ```
     /// use std::num::NonZeroU32;

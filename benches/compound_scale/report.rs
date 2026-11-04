@@ -618,8 +618,9 @@ fn grow_table(runs: &[Run], out: &mut String) -> Result<(), Error> {
     out.push_str(
         "\n## Growth: one child added to a live static compound\n\n| row | children | waited | \
          request Prepare | build off-thread (spans) | build inline (spans) | commit Prepare | commit \
-         update | rebuilds | late | near woken | far woken | remote woken | post-step near / far / \
-         remote |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+         update | rebuilds | late | inline builds | last inline duration | near woken | far woken | \
+         remote woken | post-step near / far / remote |\n|---|---|---|---|---|---|---|---|---|---|\
+         ---|---|---|---|---|---|\n",
     );
     for row in ROWS {
         let Spec::Grow { .. } = spec(row)? else {
@@ -654,8 +655,8 @@ fn grow_table(runs: &[Run], out: &mut String) -> Result<(), Error> {
         };
         writeln!(
             out,
-            "| {row} | {} | {} | {} | {} ({}) | {} ({}) | {} | {} | {} | {} | {} | {} | {} | {} / {} / \
-             {} |",
+            "| {row} | {} | {} | {} | {} ({}) | {} ({}) | {} | {} | {} | {} | {} | {} | {} | {} | {} | \
+             {} / {} / {} |",
             first.get("children"),
             first.get("waited"),
             ms(med("request_prepare_ns")),
@@ -667,6 +668,8 @@ fn grow_table(runs: &[Run], out: &mut String) -> Result<(), Error> {
             ms(med("commit_update_ns")),
             list("rebuilds_delta"),
             list("late_delta"),
+            list("inline_delta"),
+            ms(med("inline_duration_ns")),
             counts("near_woken", "near_total"),
             counts("far_woken", "far_total"),
             counts("remote_woken", "remote_total"),

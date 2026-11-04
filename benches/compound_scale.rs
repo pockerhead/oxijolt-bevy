@@ -22,6 +22,10 @@
 //!   counted per cohort.
 //! - `grow_16k_natural`: as `grow_16k`, but the commit update runs right after the request update
 //!   without waiting for the build.
+//! - `grow_1k_inline`, `grow_4k_inline`, `grow_16k_inline`: as `grow_1k` .. `grow_16k`, with
+//!   `InlineCompoundBuilds` on the root: the update that adds the child is the commit update (one
+//!   `Prepare`, one inline build span, no pooled one), measured with the wake probes armed, and
+//!   `JoltDiagnostics::last_inline_compound_build_duration` is recorded.
 //!
 //! Every measured update runs exactly one fixed tick (`TimeUpdateStrategy::ManualDuration` of the
 //! fixed timestep; `JoltDiagnostics::prepares` must advance by one). `Prepare` and the compound build
@@ -60,7 +64,7 @@ mod report;
 
 const SPEC_ENV: &str = "OXIJOLT_BEVY_BENCH";
 const OUT_ENV: &str = "OXIJOLT_BEVY_BENCH_OUT";
-const ROWS: [&str; 11] = [
+const ROWS: [&str; 14] = [
     "steady_50k_watched",
     "steady_500k_watched",
     "steady_50k_fixed",
@@ -72,6 +76,9 @@ const ROWS: [&str; 11] = [
     "grow_4k",
     "grow_16k",
     "grow_16k_natural",
+    "grow_1k_inline",
+    "grow_4k_inline",
+    "grow_16k_inline",
 ];
 const REPETITIONS: usize = 5;
 const ROOTS: usize = 1217;
@@ -121,7 +128,7 @@ const CREATE_KEYS: [&str; 6] = [
 /// Columns of a creation series line: update index, cumulative children, spawn, update, Prepare,
 /// late builds in this update.
 const SERIES_COLUMNS: usize = 6;
-const GROW_KEYS: [&str; 28] = [
+const GROW_KEYS: [&str; 30] = [
     "row",
     "children",
     "latency",
@@ -150,6 +157,8 @@ const GROW_KEYS: [&str; 28] = [
     "post_near_woken",
     "post_far_woken",
     "post_remote_woken",
+    "inline_delta",
+    "inline_duration_ns",
 ];
 const TEXT_KEYS: [&str; 6] = [
     "row",
@@ -197,6 +206,7 @@ enum Spec {
     Grow {
         children: usize,
         wait: bool,
+        inline: bool,
     },
 }
 
@@ -236,18 +246,37 @@ fn spec(row: &str) -> Result<Spec, Error> {
         "grow_1k" => Spec::Grow {
             children: 1000,
             wait: true,
+            inline: false,
         },
         "grow_4k" => Spec::Grow {
             children: 4000,
             wait: true,
+            inline: false,
         },
         "grow_16k" => Spec::Grow {
             children: 16000,
             wait: true,
+            inline: false,
         },
         "grow_16k_natural" => Spec::Grow {
             children: 16000,
             wait: false,
+            inline: false,
+        },
+        "grow_1k_inline" => Spec::Grow {
+            children: 1000,
+            wait: false,
+            inline: true,
+        },
+        "grow_4k_inline" => Spec::Grow {
+            children: 4000,
+            wait: false,
+            inline: true,
+        },
+        "grow_16k_inline" => Spec::Grow {
+            children: 16000,
+            wait: false,
+            inline: true,
         },
         _ => return Err(format!("unknown row {row}").into()),
     })
@@ -516,7 +545,11 @@ fn child(row: &str) -> Result<String, Error> {
             bare,
             fixed,
         } => create(per_root, bare, fixed)?,
-        Spec::Grow { children, wait } => grow::grow(children, wait)?,
+        Spec::Grow {
+            children,
+            wait,
+            inline,
+        } => grow::grow(children, wait, inline)?,
     };
     let mut text = format!("{MAGIC}\nrow {row}\n");
     for (key, value) in scalars {

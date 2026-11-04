@@ -59,6 +59,7 @@ fn log_detach_profile(report: &PrepareReport) {
         create_ns = nanos(profile.create),
         set_shape_ns = nanos(profile.set_shape),
         remainder_ns = nanos(profile.remainder),
+        whole_ns = nanos(profile.whole),
         check_ns = nanos(profile.check),
         checks = profile.checks,
         body_check_ns = nanos(profile.body_check),

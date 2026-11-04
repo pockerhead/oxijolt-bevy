@@ -10,7 +10,8 @@
 //! part of the mix, and a collider detach refused while the sequence edits is queued once more in
 //! the update that reported the refusal; then each command on a target ends once, so the target
 //! ends as many times as it was targeted. The corpus runs at one and at two collision steps per
-//! tick.
+//! tick, and once more with `InlineCompoundBuilds` toggled on random roots by a stream of its own
+//! (the edit stream is the same), so commands also end in the `Prepare` that requests them.
 
 mod compounds_support;
 mod support;
@@ -18,7 +19,9 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::prelude::*;
-use oxijolt_bevy::{DetachCollider, DetachError, DetachFailed, DetachIsland, Mass, RigidBody};
+use oxijolt_bevy::{
+    DetachCollider, DetachError, DetachFailed, DetachIsland, InlineCompoundBuilds, Mass, RigidBody,
+};
 
 use compounds_support::{cube, spawn_compound, tick};
 
@@ -343,6 +346,21 @@ fn island(app: &mut App, scene: &mut Scene, children: Vec<Entity>) {
         });
 }
 
+/// Inserts or removes `InlineCompoundBuilds` on a random live root, half of the time.
+fn toggle_marker(app: &mut App, scene: &Scene, rng: &mut Rng) {
+    let roots = Scene::alive(app, &scene.roots);
+    if rng.below(2) == 0
+        && let Some(root) = rng.pick(&roots)
+    {
+        let mut entity = app.world_mut().entity_mut(root);
+        if entity.contains::<InlineCompoundBuilds>() {
+            entity.remove::<InlineCompoundBuilds>();
+        } else {
+            entity.insert(InlineCompoundBuilds);
+        }
+    }
+}
+
 /// Queues once more the collider detach of every child refused in `failures` that is still a
 /// child, at most once per child.
 fn requeue_refused(app: &mut App, scene: &mut Scene, failures: &[DetachFailed]) {
@@ -403,16 +421,27 @@ fn kind(error: &DetachError) -> String {
 
 #[test]
 fn law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once() {
-    corpus(1);
+    corpus(1, false);
 }
 
 #[test]
 fn law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once_at_two_substeps() {
-    corpus(2);
+    corpus(2, false);
 }
 
-/// The corpus at `substeps` collision steps per tick.
-fn corpus(substeps: u32) {
+#[test]
+fn law_8_every_detach_in_the_inline_corpus_ends_once() {
+    corpus(1, true);
+}
+
+#[test]
+fn law_8_every_detach_in_the_inline_corpus_ends_once_at_two_substeps() {
+    corpus(2, true);
+}
+
+/// The corpus at `substeps` collision steps per tick; with `inline`, a second stream toggles
+/// `InlineCompoundBuilds` on the roots before each edit tick.
+fn corpus(substeps: u32, inline: bool) {
     let mut violations = Vec::new();
     let mut d5 = Vec::new();
     let mut kinds: BTreeMap<String, u32> = BTreeMap::new();
@@ -421,8 +450,10 @@ fn corpus(substeps: u32) {
     let mut partial_batches = 0;
     let mut requeues = 0;
     let mut moving_commits = 0;
+    let mut inline_builds = 0;
     for seed in SEEDS {
         let mut rng = Rng::new(seed);
+        let mut markers = Rng::new(seed ^ 0x5bd1_e995_0000_0000);
         let mut app = compounds_support::app_with(WAIT, false, substeps);
         let mut scene = Scene::default();
         spawn_root(&mut app, &mut scene, 0.0, 6, 1.0, false);
@@ -434,6 +465,9 @@ fn corpus(substeps: u32) {
             record(&mut app, &mut scene);
         }
         for _ in 0..EDIT_TICKS {
+            if inline {
+                toggle_marker(&mut app, &scene, &mut markers);
+            }
             for _ in 0..rng.below(3) {
                 edit(&mut app, &mut scene, &mut rng);
             }
@@ -473,6 +507,7 @@ fn corpus(substeps: u32) {
         commands += scene.targets.len();
         requeues += scene.requeued.len();
         moving_commits += scene.moving_commits;
+        inline_builds += compounds_support::diagnostics(&app).inline_compound_builds();
         d5.extend(
             support::check_d5(&mut app)
                 .into_iter()
@@ -496,6 +531,11 @@ fn corpus(substeps: u32) {
         "Child",
         "Native",
     ] {
+        // Inline roots run a command in the `Prepare` that requests it, before a later scale
+        // edit can make a child unbuildable.
+        if inline && expected == "Child" {
+            continue;
+        }
         assert!(
             kinds.contains_key(expected),
             "GATE broken: the corpus never produced {expected}: {kinds:?} ({commands} commands)"
@@ -512,5 +552,10 @@ fn corpus(substeps: u32) {
     assert!(
         moving_commits > 0,
         "GATE broken: no command of the corpus committed from a natively moving parent"
+    );
+    assert_eq!(
+        inline_builds > 0,
+        inline,
+        "GATE broken: inline builds {inline_builds} in a corpus with inline {inline}"
     );
 }
