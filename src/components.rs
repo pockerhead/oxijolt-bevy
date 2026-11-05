@@ -424,6 +424,12 @@ impl fmt::Debug for Collider {
 /// [`JoltDiagnostics::duplicate_stable_ids`](crate::JoltDiagnostics::duplicate_stable_ids).
 /// Uniqueness across batches is not checked.
 ///
+/// Under a creation budget ([`JoltSettings::with_creation_budget`](crate::JoltSettings::with_creation_budget))
+/// the same order picks the requests each `Prepare` creates, so a steady stream of `StableId`
+/// requests above the budget delays the ones without a `StableId`. A group sharing a `StableId`
+/// that the budget splits across two `Prepare`s is two batches and is not reported as a
+/// duplicate.
+///
 /// The component is immutable: change it by inserting a new value.
 ///
 /// ```

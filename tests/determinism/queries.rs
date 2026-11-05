@@ -343,6 +343,8 @@ mod tests {
             events: Vec::new(),
             joints: Vec::new(),
             queries,
+            deferred: 0,
+            optimizations: 0,
         };
         Report {
             request: Request {

@@ -249,7 +249,7 @@ fn a_body_check_refusal_fails_only_its_output() -> TestResult {
 /// origin, a cube of half 0.004 (T, 5.1e-4 kg, `CHILD + 1`) at x = 1 and, with `with_d`, a cube
 /// of half 0.003 (D, `CHILD + 2`) at x = -1. Every remainder without A weighs less than
 /// `MIN_MASS`, so a dynamic parent refuses it.
-fn tiny_parts(with_d: bool) -> Result<Arc<[CompoundPart]>, Box<dyn Error>> {
+pub(super) fn tiny_parts(with_d: bool) -> Result<Arc<[CompoundPart]>, Box<dyn Error>> {
     let a = Arc::new(Shape::new_box(Vec3::new(0.25, 0.25, 0.25))?);
     let t = Arc::new(Shape::new_box(Vec3::new(0.004, 0.004, 0.004))?);
     let d = Arc::new(Shape::new_box(Vec3::new(0.003, 0.003, 0.003))?);
@@ -269,7 +269,7 @@ fn tiny_parts(with_d: bool) -> Result<Arc<[CompoundPart]>, Box<dyn Error>> {
 }
 
 /// The native verdicts the fallback fixtures rest on, checked on `sim`'s parent.
-fn check_tiny_fixture(sim: &mut Sim, parts: &[CompoundPart]) -> TestResult {
+pub(super) fn check_tiny_fixture(sim: &mut Sim, parts: &[CompoundPart]) -> TestResult {
     let parent = sim.id(PARENT)?;
     let without = |taken: &[usize]| {
         crate::engine::compounds::CompoundRevision::from_parts(

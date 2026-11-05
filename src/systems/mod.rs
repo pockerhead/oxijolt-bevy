@@ -4,6 +4,8 @@
 mod breakable_tests;
 mod breakables;
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod compound_scan_tests;
 #[cfg(test)]
 mod compound_tests;
@@ -12,6 +14,7 @@ mod events;
 mod joint_tests;
 mod prepare;
 mod prepare_breakables;
+pub(crate) mod prepare_budget;
 mod prepare_compounds;
 mod prepare_detach;
 pub(crate) mod prepare_hulls;

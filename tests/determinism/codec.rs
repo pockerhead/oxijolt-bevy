@@ -27,6 +27,7 @@ impl Report {
                 tick.queries.len(),
                 tick.characters.len()
             );
+            let _ = writeln!(out, "budget {} {}", tick.deferred, tick.optimizations);
             for b in &tick.bodies {
                 let _ = write!(out, "body {:08x}", b.raw);
                 for p in b.position {
@@ -190,6 +191,14 @@ impl Report {
             if step != expected {
                 return Err(format!("line {at}: tick {step}, expected {expected}"));
             }
+            let (at, budget) = next("a budget record")?;
+            let (deferred, optimizations) = match budget[..] {
+                ["budget", deferred, optimizations] => (
+                    decimal(deferred).map_err(|err| format!("line {at}: {err}"))?,
+                    decimal(optimizations).map_err(|err| format!("line {at}: {err}"))?,
+                ),
+                _ => return Err(format!("line {at}: bad budget record {budget:?}")),
+            };
             let mut bodies: Vec<BodyDigest> = Vec::new();
             for _ in 0..count {
                 let (at, f) = next("a body record")?;
@@ -251,6 +260,8 @@ impl Report {
                 joints: joint_digests,
                 queries: query_digests,
                 characters: character_digests,
+                deferred,
+                optimizations,
             });
         }
 

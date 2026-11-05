@@ -67,6 +67,8 @@ pub struct JoltDiagnostics {
     pub(crate) detach_fallback_outputs: u64,
     pub(crate) hull_cooks: u64,
     pub(crate) late_hull_cooks: u64,
+    pub(crate) broad_phase_optimizations: u64,
+    pub(crate) deferred_body_creations: usize,
     #[cfg(feature = "character")]
     pub(crate) duplicate_character_stable_ids: Vec<(StableId, Vec<Entity>)>,
 }
@@ -380,10 +382,12 @@ pub enum BodyCreationError {
     /// The [`Collider`](crate::Collider) has no native shape: its convex hull could not be built.
     /// Retried only after a creation input changes.
     Collider(ColliderError),
-    /// The request was accepted while its convex hull cooked, and its entity was despawned, lost
-    /// `RigidBody` or `Collider`, got another `Collider` (a clone of the same one included) or
-    /// became a compound root before the body could be created. Ends that request; a new
-    /// `Collider` or `RigidBody` makes a new one.
+    /// The request was accepted while its convex hull cooked, or deferred by the creation budget
+    /// ([`JoltSettings::with_creation_budget`](crate::JoltSettings::with_creation_budget)), and its
+    /// entity was despawned, lost `RigidBody` or `Collider`, got another `Collider` (a clone of the
+    /// same one included), got a new `RigidBody` or became a compound root before the body could
+    /// be created. Ends that request; a new `Collider` or `RigidBody` makes
+    /// a new one.
     RequestInvalidated,
 }
 
@@ -431,7 +435,8 @@ impl fmt::Display for BodyCreationError {
             Self::Collider(error) => write!(f, "the collider has no shape: {error}"),
             Self::RequestInvalidated => write!(
                 f,
-                "the body request ended while its convex hull cooked: the entity changed"
+                "the body request ended while it waited (convex hull or creation budget): the \
+                 entity changed"
             ),
         }
     }

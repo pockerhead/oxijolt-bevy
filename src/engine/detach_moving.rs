@@ -232,6 +232,7 @@ impl Engine {
                 profile.create += start.elapsed();
                 match result {
                     Ok(id) => {
+                        self.count_creation();
                         results[index] = Some(Ok(id));
                         created.push((ready.mass, created_of(index, id, ready)));
                     }
@@ -320,6 +321,7 @@ impl Engine {
             profile.create += start.elapsed();
             match result {
                 Ok(id) => {
+                    self.count_creation();
                     owners.insert(output.owner);
                     results[index] = Some(Ok(id));
                     created.push((ready.mass, created_of(index, id, ready)));

@@ -1,6 +1,7 @@
 //! Queueing, the prepare pass that applies the queues natively, and the ownership check.
 
 use std::mem;
+use std::num::NonZeroU32;
 use std::time::Instant;
 
 use oxijolt::{
@@ -92,10 +93,17 @@ impl Engine {
     /// bodies and the joints, compound shape commits and detach transactions run, each in the
     /// parent's `(key, spawn)` order (see the `compounds` module), so joints can name a detached
     /// body in the same prepare. A detach transaction carries every output of its parent and
-    /// publishes the parent's geometry once. Failed creations are consumed, not retried. When a static body was created, removed or moved since
-    /// the last optimization, the broad phase is optimized once at the end.
+    /// publishes the parent's geometry once. Failed creations are consumed, not retried.
+    ///
+    /// At the end the broad phase is optimized at most once (`should_optimize`): when this
+    /// prepare created at least the configured threshold of native bodies (detach outputs
+    /// included), or when a static body was created, removed or moved since the last optimization
+    /// and at least the configured interval of prepares passed since it. A skipped dirty change
+    /// stays dirty, so a later prepare catches up. Every prepare counts, whether its tick steps or
+    /// not; with interval 1 and no threshold every dirty prepare optimizes.
     pub(crate) fn prepare(&mut self) -> PrepareReport {
         let mut report = PrepareReport::default();
+        self.created_this_prepare = 0;
 
         let plan = removal_closure(
             &self.world,
@@ -112,8 +120,14 @@ impl Engine {
         for &id in plan.couplings.iter().chain(&plan.constraints) {
             self.remove_joint(id, &mut report);
         }
-        for &id in &plan.bodies {
-            self.remove_body(id, &mut report);
+        // Timed only when there is work, so an empty prepare reports the default profile.
+        if !plan.bodies.is_empty() {
+            let start = Instant::now();
+            for &id in &plan.bodies {
+                self.remove_body(id, &mut report);
+            }
+            report.body_profile.remove = start.elapsed();
+            report.body_profile.removed = count(report.removed_bodies.len());
         }
         #[cfg(feature = "character")]
         self.remove_characters(&mut report);
@@ -126,8 +140,13 @@ impl Engine {
                 .map(|r| (r.key, r.spawn, r.owner))
                 .collect::<Vec<_>>(),
         );
-        for request in batch {
-            self.create_body(request, &mut report);
+        if !batch.is_empty() {
+            let start = Instant::now();
+            for request in batch {
+                self.create_body(request, &mut report);
+            }
+            report.body_profile.create = start.elapsed();
+            report.body_profile.created = count(report.created_bodies.len());
         }
 
         self.commit_shapes(&mut report);
@@ -163,17 +182,34 @@ impl Engine {
             report.pending_after |= self.characters_pending();
         }
 
-        if mem::take(&mut self.statics_dirty) {
+        report.body_profile.created_native = self.created_this_prepare;
+        self.prepares_since_optimize = self.prepares_since_optimize.saturating_add(1);
+        if should_optimize(
+            self.statics_dirty,
+            self.prepares_since_optimize,
+            self.created_this_prepare,
+            self.optimize_interval,
+            self.optimize_after,
+        ) {
             let start = Instant::now();
             self.world.optimize_broad_phase();
-            report.detach_profile.optimize += start.elapsed();
+            let elapsed = start.elapsed();
+            report.detach_profile.optimize += elapsed;
+            report.body_profile.optimize = elapsed;
+            report.body_profile.optimized = true;
+            self.statics_dirty = false;
+            self.prepares_since_optimize = 0;
             self.broad_phase_optimizations += 1;
         }
         report
     }
 
+    /// Counts one native body created by the running prepare.
+    pub(super) fn count_creation(&mut self) {
+        self.created_this_prepare = self.created_this_prepare.saturating_add(1);
+    }
+
     /// How many times prepare optimized the broad phase.
-    #[cfg(test)]
     pub(crate) fn broad_phase_optimizations(&self) -> u64 {
         self.broad_phase_optimizations
     }
@@ -283,6 +319,7 @@ impl Engine {
         let settings = request.settings.user_data(owner);
         match self.world.create_body(&request.shape, &settings) {
             Ok(id) => {
+                self.count_creation();
                 // `body` cannot fail for an id `create_body` just returned.
                 let is_static = self
                     .world
@@ -422,4 +459,21 @@ impl Engine {
             kind: id.kind(),
         })
     }
+}
+
+/// Whether a prepare ends with a broad-phase optimization: it created at least `threshold` native
+/// bodies, or statics are `dirty` and `since` (this prepare included) reached `interval`.
+pub(super) fn should_optimize(
+    dirty: bool,
+    since: u32,
+    created: u32,
+    interval: NonZeroU32,
+    threshold: Option<NonZeroU32>,
+) -> bool {
+    threshold.is_some_and(|m| created >= m.get()) || (dirty && since >= interval.get())
+}
+
+/// A list length as a profile count.
+fn count(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
 }

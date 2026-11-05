@@ -211,6 +211,7 @@ mod compound_sync;
 mod compounds;
 mod convert;
 mod diagnostics;
+mod diagnostics_budget;
 mod entities;
 mod error;
 mod events;

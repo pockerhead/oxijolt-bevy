@@ -1,6 +1,7 @@
 //! The law-4 corpus: what each scene spawns and drives, the labels it expects mapped after every
 //! tick, and the power witnesses the parent checks after the equality verdict.
 
+mod body_budget;
 mod box_stack;
 mod breakable_tower;
 #[cfg(feature = "character")]
@@ -22,7 +23,7 @@ use std::num::NonZeroU32;
 
 use bevy::prelude::*;
 use oxijolt::CollisionLayers;
-use oxijolt_bevy::{Collider, RigidBody};
+use oxijolt_bevy::{Collider, JoltSettings, RigidBody};
 
 use super::record::Label;
 use super::{Diag, Jobs, Report, Request, Scene};
@@ -47,6 +48,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::Hulls => hulls::install(app, request),
         Scene::Queries => queries::install(app),
         Scene::InlineCompounds => inline_compounds::install(app, request),
+        Scene::BodyBudget => body_budget::install(app, request),
         #[cfg(feature = "character")]
         Scene::Characters => characters::install(app, request),
     }
@@ -69,6 +71,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::Hulls => hulls::expected(step),
         Scene::Queries => queries::expected(step),
         Scene::InlineCompounds => inline_compounds::expected(step),
+        Scene::BodyBudget => body_budget::expected(step),
         #[cfg(feature = "character")]
         Scene::Characters => characters::expected(step),
     };
@@ -122,6 +125,24 @@ pub fn compound_latency(scene: Scene) -> Option<NonZeroU32> {
     }
 }
 
+/// The creation budget a scene sets through `JoltSettings::with_creation_budget`, `None` for the
+/// default (no budget).
+pub fn creation_budget(scene: Scene) -> Option<NonZeroU32> {
+    (scene == Scene::BodyBudget).then(body_budget::budget)
+}
+
+/// The broad-phase optimize policy a scene sets: `settings` with the scene's interval and
+/// threshold, unchanged for the default policy.
+pub fn optimize_policy(scene: Scene, settings: JoltSettings) -> JoltSettings {
+    if scene == Scene::BodyBudget {
+        settings
+            .with_broad_phase_optimize_interval(body_budget::interval())
+            .with_broad_phase_optimize_after_bodies(body_budget::threshold())
+    } else {
+        settings
+    }
+}
+
 /// The scene's power witnesses over the compared rows of one substeps group; `rows[0]` is the
 /// reference.
 pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String> {
@@ -147,6 +168,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::Hulls => hulls::witnesses(rows),
         Scene::Queries => queries::witnesses(rows),
         Scene::InlineCompounds => inline_compounds::witnesses(rows),
+        Scene::BodyBudget => body_budget::witnesses(rows),
         #[cfg(feature = "character")]
         Scene::Characters => characters::witnesses(rows),
     }

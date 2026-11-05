@@ -702,6 +702,37 @@ jobs:
       - name: Law 3 no orphans with compounds
         run: bash ci/exact-test.sh seeded_compound_sequences_keep_the_no_orphans_law --test law_no_orphans_compounds
 
+      - name: Creation budget and broad-phase optimize policy
+        run: |
+          for name in should_optimize_table optimize_interval_skips_and_catches_up \
+            optimize_threshold_fires_at_m_not_below optimize_threshold_counts_detach_outputs \
+            optimize_threshold_counts_moving_fallback_outputs; do
+            bash ci/exact-test.sh "engine::tests::budget::$name" --lib || exit 1
+          done
+          bash ci/exact-test.sh systems::budget_tests::owner_taken_row_stays_deferred_until_the_old_body_goes --lib || exit 1
+          for name in budget_off_creates_every_candidate_in_one_prepare \
+            creation_budget_admits_exactly_n_in_key_order creation_budget_order_is_not_entity_order \
+            newcomers_and_carried_requests_share_key_order \
+            deferred_creation_drains_n_per_prepare_and_is_visible deferred_creation_drains_under_physics_paused \
+            virtual_pause_keeps_deferred rejection_does_not_consume_budget \
+            creation_budget_skips_compound_roots_and_detaches \
+            creation_budget_with_inline_leaf_to_child_has_no_overlap \
+            optimize_interval_runs_through_the_plugin optimize_threshold_runs_through_the_plugin \
+            threshold_optimize_clears_the_static_dirt threshold_optimize_restarts_the_interval \
+            body_profile_event_is_written; do
+            bash ci/exact-test.sh "$name" --test law_body_budget || exit 1
+          done
+          for name in despawn_invalidates_once rigid_body_removed_invalidates_once \
+            rigid_body_readded_in_one_flush_invalidates_the_old_request \
+            motion_type_edited_in_place_is_read_at_admission \
+            collider_replaced_invalidates_then_creates_the_new_shape collider_removed_invalidates_once \
+            becoming_a_latent_compound_root_invalidates_in_that_prepare \
+            child_of_added_fails_once_with_not_root transform_removed_fails_once_with_missing_components \
+            kept_edits_commit_with_the_new_values inputs_returning_to_a_failed_signature_fail_again_once \
+            hull_wait_moved_to_the_budget_then_despawned_invalidates_once; do
+            bash ci/exact-test.sh "$name" --test law_body_budget_lifecycle || exit 1
+          done
+
       - name: Law 9 interpolation
         run: |
           for name in interpolation::tests::blend_equal_endpoints_are_verbatim \
@@ -791,6 +822,9 @@ jobs:
       - name: Example spatial_queries
         run: cargo run --locked --example spatial_queries
 
+      - name: Example body_budget
+        run: cargo run --locked --example body_budget
+
       - name: Clippy (character)
         run: cargo clippy --locked --all-targets --features character -- -D warnings
 
@@ -844,6 +878,9 @@ jobs:
 
       - name: Law 3 with characters
         run: bash ci/exact-test.sh seeded_character_sequences_keep_the_no_orphans_law --test law_no_orphans --features character
+
+      - name: Creation budget with characters
+        run: bash ci/exact-test.sh a_character_gaining_a_rigid_body_waits_for_one_body --test law_body_budget_lifecycle --features character
 
       - name: Law 4 characters
         run: |

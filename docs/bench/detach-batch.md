@@ -80,7 +80,9 @@ expected late-build count, and a ray from below that still hits a remaining chil
 - The largest part is the ECS side ("rest", about 2.1 ms for 1000 commits).
 - The batch build itself (1000 leaf outputs, the 501-child remainder and the extent certificate) is about
   0.3 ms; off-thread it costs the commit tick nothing.
-- The following `Step`, with 1000 new dynamic bodies, took about 0.46 ms.
+- The following `Step`, with 1000 new dynamic bodies, took about 0.46 ms. Bodies are added one by one, so the
+  first step after a large burst also rebuilds the unoptimized broad phase: `docs/bench/body-budget.md` measures
+  1.5 ms after 2400 leaf adds against 0.3 ms after an optimize.
 
 ## Moving parents (oxijolt `0e6d94b`)
 

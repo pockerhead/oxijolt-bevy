@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::mem;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bevy::ecs::entity::Entity;
 use bevy::ecs::error::Result;
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::query::{Has, QueryState, Without};
+use bevy::ecs::query::{Has, QueryItem, QueryState, Without};
 use bevy::ecs::world::World;
 use bevy::log::{debug, error, info_span, warn};
 use bevy::math::Vec3;
@@ -34,10 +35,16 @@ use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsPaused, PhysicsStep, StepConfig, TickPlan};
 use crate::systems::prepare_breakables::{BreakableEntities, StaleBreakables, sync_breakables};
+use crate::systems::prepare_budget::{
+    Admission, GatherProfile, admit_within_budget, count, end_deferred, log_body_profile,
+    reconcile_deferred, record_deferred,
+};
 use crate::systems::prepare_compounds::{
     CompoundQueries, apply_compound_outcomes, prepare_compounds,
 };
-use crate::systems::prepare_hulls::{Waiting, admit_and_reconcile, end_records, record_waiting};
+use crate::systems::prepare_hulls::{
+    HullWorld, Waiting, admit_and_reconcile, end_records, record_waiting,
+};
 use crate::systems::prepare_joint_solver::{SolverJoints, StaleSolverJoints, sync_joint_solver};
 use crate::systems::prepare_joints::{
     JointCandidates, LiveJoints, apply_joint_outcomes, gather_joints, record_joint_diagnostics,
@@ -73,25 +80,147 @@ fn log_detach_profile(report: &PrepareReport) {
     );
 }
 
+/// The query items of a leaf body candidate.
+pub(crate) type CandidateData = (
+    Entity,
+    &'static RigidBody,
+    &'static Collider,
+    Option<&'static Transform>,
+    Option<&'static LinearVelocity>,
+    Option<&'static AngularVelocity>,
+    &'static SpawnOrder,
+    Option<&'static StableId>,
+    Has<ChildOf>,
+    Option<&'static CreationFailed>,
+    PropertyQuery,
+    Option<&'static ColliderGeneration>,
+);
+
 /// Entities with `RigidBody` and `Collider` and no native body yet; a missing creation input is
 /// reported.
-pub(crate) type Candidates = QueryState<
-    (
-        Entity,
-        &'static RigidBody,
-        &'static Collider,
-        Option<&'static Transform>,
-        Option<&'static LinearVelocity>,
-        Option<&'static AngularVelocity>,
-        &'static SpawnOrder,
-        Option<&'static StableId>,
-        Has<ChildOf>,
-        Option<&'static CreationFailed>,
-        PropertyQuery,
-        Option<&'static ColliderGeneration>,
-    ),
-    (Without<BodyHandle>, Without<CompoundRoot>),
->;
+pub(crate) type Candidates =
+    QueryState<CandidateData, (Without<BodyHandle>, Without<CompoundRoot>)>;
+
+/// One leaf body candidate.
+pub(crate) type CandidateRow<'w, 's> = QueryItem<'w, 's, CandidateData>;
+
+/// What the leaf candidates of one `Prepare` gave: requests (with the compound roots' requests
+/// queued before them), rejections and hull waits.
+pub(crate) struct LeafGather {
+    /// The owner key of every request, with its entity and creation signature.
+    pub(crate) owners: BTreeMap<u64, (Entity, CreationSignature)>,
+    pub(crate) requests: Vec<BodyRequest>,
+    pub(crate) rejections: Vec<(Entity, CreationSignature, BodyCreationError)>,
+    pub(crate) waiting: Vec<Waiting>,
+    /// The leaf requests queued.
+    pub(crate) admitted: u32,
+}
+
+impl LeafGather {
+    /// Turns one candidate into a request, a rejection or a hull wait, or skips it when its
+    /// inputs equal a recorded failure. Returns whether it queued a request.
+    pub(crate) fn row(&mut self, row: &CandidateRow<'_, '_>, hulls: &HullWorld) -> bool {
+        let &(
+            entity,
+            motion,
+            collider,
+            transform,
+            linear,
+            angular,
+            order,
+            stable,
+            has_parent,
+            failed,
+            _,
+            generation,
+        ) = row;
+        let signature = signature_of(row);
+        if failed.is_some_and(|failed| failed.0 == signature) {
+            return false;
+        }
+        let shape = match collider.shape_ref() {
+            ShapeRef::Ready(shape) => Arc::clone(shape),
+            ShapeRef::Hull(source) => {
+                let spawn = match precheck(order, has_parent, (transform, linear, angular)) {
+                    Ok((spawn, ..)) => spawn,
+                    Err(error) => {
+                        self.rejections.push((entity, signature, error));
+                        return false;
+                    }
+                };
+                if !hulls.is_ready(source.id()) {
+                    self.waiting.push(Waiting {
+                        entity,
+                        source: Arc::clone(source),
+                        generation: generation.map_or(0, |g| g.0),
+                        spawn,
+                    });
+                    return false;
+                }
+                match source.resolve() {
+                    Ok(shape) => shape,
+                    Err(error) => {
+                        self.rejections.push((
+                            entity,
+                            signature,
+                            BodyCreationError::Collider(error),
+                        ));
+                        return false;
+                    }
+                }
+            }
+        };
+        match attempt(
+            entity,
+            *motion,
+            (&shape, None),
+            (transform, linear, angular),
+            order,
+            stable,
+            has_parent,
+            &signature.properties,
+        ) {
+            Attempt::Request(request) => {
+                self.owners.insert(request.owner, (entity, signature));
+                self.requests.push(request);
+                self.admitted += 1;
+                true
+            }
+            Attempt::Rejected(error) => {
+                self.rejections.push((entity, signature, error));
+                false
+            }
+        }
+    }
+}
+
+/// The creation signature of a leaf candidate.
+pub(crate) fn signature_of(row: &CandidateRow<'_, '_>) -> CreationSignature {
+    let (
+        _,
+        motion,
+        collider,
+        transform,
+        linear,
+        angular,
+        order,
+        stable,
+        has_parent,
+        _,
+        properties,
+        _,
+    ) = row;
+    creation_signature(
+        **motion,
+        collider.desc_bits(),
+        (*transform, *linear, *angular),
+        order,
+        *stable,
+        *has_parent,
+        properties.resolve(**motion),
+        None,
+    )
+}
 
 /// One body creation the ECS side asks for, or a rejection found before any native call.
 pub(crate) enum Attempt {
@@ -128,6 +257,7 @@ pub(crate) fn prepare(
         .map_or(0.0, |time| time.timestep().as_secs_f32());
     let substeps = world.resource::<StepConfig>().substeps;
     let latency = u64::from(world.resource::<StepConfig>().compound_latency.get());
+    let budget = world.resource::<StepConfig>().creation_budget;
     let physics_step = world.resource::<PhysicsStep>().get();
     let check = Engine::check_step(dt, substeps);
     let steps = !paused && check.is_ok();
@@ -142,96 +272,53 @@ pub(crate) fn prepare(
     let mut compound = prepare_compounds(world, compound_queries, physics_step, latency);
 
     // Iteration order does not matter: the engine sorts by `(OrderKey, SpawnSeq)`, never by entity.
-    let mut owners: BTreeMap<u64, (Entity, CreationSignature)> = compound
-        .owners
-        .iter()
-        .map(|(owner, entity, signature)| (*owner, (*entity, signature.clone())))
-        .collect();
-    let mut requests = mem::take(&mut compound.bodies);
-    let mut rejections = mem::take(&mut compound.rejections);
-    let invalidated = admit_and_reconcile(world, physics_step);
-    let mut waiting = Vec::new();
-    let hulls = world.resource::<JoltWorld>().hulls();
-    for (
-        entity,
-        motion,
-        collider,
-        transform,
-        linear,
-        angular,
-        order,
-        stable,
-        has_parent,
-        failed,
-        properties,
-        generation,
-    ) in candidates.iter(world)
-    {
-        let signature = creation_signature(
-            *motion,
-            collider.desc_bits(),
-            (transform, linear, angular),
-            order,
-            stable,
-            has_parent,
-            properties.resolve(*motion),
-            None,
-        );
-        if failed.is_some_and(|failed| failed.0 == signature) {
-            continue;
-        }
-        let shape = match collider.shape_ref() {
-            ShapeRef::Ready(shape) => Arc::clone(shape),
-            ShapeRef::Hull(source) => {
-                let spawn = match precheck(order, has_parent, (transform, linear, angular)) {
-                    Ok((spawn, ..)) => spawn,
-                    Err(error) => {
-                        rejections.push((entity, signature, error));
-                        continue;
-                    }
-                };
-                if !hulls.is_ready(source.id()) {
-                    waiting.push(Waiting {
-                        entity,
-                        source: Arc::clone(source),
-                        generation: generation.map_or(0, |g| g.0),
-                        spawn,
-                    });
-                    continue;
+    let mut leaves = LeafGather {
+        owners: compound
+            .owners
+            .iter()
+            .map(|(owner, entity, signature)| (*owner, (*entity, signature.clone())))
+            .collect(),
+        requests: mem::take(&mut compound.bodies),
+        rejections: mem::take(&mut compound.rejections),
+        waiting: Vec::new(),
+        admitted: 0,
+    };
+    let compound_rejections = leaves.rejections.len();
+    let mut invalidated = admit_and_reconcile(world, physics_step);
+    invalidated.extend(reconcile_deferred(world));
+    let gather_start = Instant::now();
+    let mut gather = GatherProfile::default();
+    let admission = {
+        let hulls = world.resource::<JoltWorld>().hulls();
+        let rows = candidates.iter(world).inspect(|_| gather.candidates += 1);
+        match budget {
+            None => {
+                for row in rows {
+                    leaves.row(&row, hulls);
                 }
-                match source.resolve() {
-                    Ok(shape) => shape,
-                    Err(error) => {
-                        rejections.push((entity, signature, BodyCreationError::Collider(error)));
-                        continue;
-                    }
-                }
+                Admission::default()
             }
-        };
-        match attempt(
-            entity,
-            *motion,
-            (&shape, None),
-            (transform, linear, angular),
-            order,
-            stable,
-            has_parent,
-            &signature.properties,
-        ) {
-            Attempt::Request(request) => {
-                owners.insert(request.owner, (entity, signature));
-                requests.push(request);
-            }
-            Attempt::Rejected(error) => rejections.push((entity, signature, error)),
+            Some(budget) => admit_within_budget(rows, hulls, budget, &mut leaves),
         }
-    }
+    };
+    gather.gather = gather_start.elapsed();
+    gather.admitted = leaves.admitted;
+    gather.rejected = count(leaves.rejections.len() - compound_rejections);
+    let LeafGather {
+        owners,
+        requests,
+        mut rejections,
+        waiting,
+        ..
+    } = leaves;
     record_waiting(world, waiting, physics_step, latency);
+    record_deferred(world, admission.deferred);
 
     let mut joints = gather_joints(world, joint_candidates, &compound.incoming);
     #[cfg(feature = "character")]
     let characters = queue_characters(world, character_queries);
 
-    let report = {
+    let (report, optimizations) = {
         let mut jolt = world.resource_mut::<JoltWorld>();
         let engine = jolt.engine_mut();
         for request in requests {
@@ -250,10 +337,11 @@ pub(crate) fn prepare(
         if !steps {
             engine.drain_maintenance(physics_step);
         }
-        report
+        (report, engine.broad_phase_optimizations())
     };
     log_detach_profile(&report);
 
+    let apply_start = Instant::now();
     let mut ended = Vec::new();
     for &(owner, id) in &report.created_bodies {
         let Some((entity, signature)) = owners.get(&owner) else {
@@ -280,6 +368,7 @@ pub(crate) fn prepare(
             }
         }
     }
+    gather.apply = apply_start.elapsed();
 
     #[cfg(feature = "character")]
     apply_characters(world, characters, &report, physics_step);
@@ -287,6 +376,7 @@ pub(crate) fn prepare(
     let compound_messages = apply_compound_outcomes(world, compound, &report);
 
     let mut creation_failed = invalidated;
+    let mut owner_taken = Vec::new();
     for failure in &report.creation_failures {
         if failure.object != CreationObject::Body {
             continue;
@@ -299,8 +389,11 @@ pub(crate) fn prepare(
                 rejections.push((*entity, signature.clone(), BodyCreationError::Native(error)));
             }
             // No native call happened: the owner's previous body still waits for removal (that
-            // failure is reported on its own). Retried at the next `Prepare`.
-            CreationError::OwnerTaken => {}
+            // failure is reported on its own). Retried at the next `Prepare`; under a creation
+            // budget the request stays deferred until then.
+            CreationError::OwnerTaken => {
+                owner_taken.extend(admission.admitted.get(&failure.owner).copied());
+            }
             // Joint-only outcomes; a body request cannot produce them.
             CreationError::Joint(_)
             | CreationError::MissingBody { .. }
@@ -318,7 +411,11 @@ pub(crate) fn prepare(
         warn!("body of {entity} was not created: {error}");
         creation_failed.push(BodyCreationFailed { entity, error });
     }
-    end_records(world, ended);
+    record_deferred(world, owner_taken);
+    end_records(world, ended.iter().copied());
+    end_deferred(world, &ended);
+    let deferred = world.resource::<JoltWorld>().budget().len();
+    log_body_profile(&report, &gather, deferred);
 
     let failures: Vec<BodyRemovalFailure> = report
         .removal_failures
@@ -363,6 +460,8 @@ pub(crate) fn prepare(
         }
         diagnostics.duplicate_stable_ids = duplicates;
         diagnostics.prepares += 1;
+        diagnostics.broad_phase_optimizations = optimizations;
+        diagnostics.deferred_body_creations = deferred;
         new
     };
 
@@ -446,7 +545,7 @@ pub(crate) fn creation_signature(
 
 /// The checks of a candidate that need no shape: a spawn order, no parent, and the pose and
 /// velocity components, which it returns.
-fn precheck<'a>(
+pub(crate) fn precheck<'a>(
     order: &SpawnOrder,
     has_parent: bool,
     (transform, linear, angular): Motion<'a>,

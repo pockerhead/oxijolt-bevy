@@ -2,6 +2,7 @@
 //! events law (law 7), proven on a real `PhysicsWorld`.
 
 mod breakables;
+mod budget;
 #[cfg(feature = "character")]
 mod characters;
 mod compound_contacts;

@@ -56,6 +56,10 @@ harness = false
 name = "spatial_queries"
 harness = false
 
+[[bench]]
+name = "body_budget"
+harness = false
+
 [[example]]
 name = "character"
 required-features = ["character"]

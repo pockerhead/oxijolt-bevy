@@ -302,6 +302,7 @@ fn record(
     interpolated: Query<(Entity, &Transform), With<PhysicsInterpolation>>,
     mut poses: ResMut<TickPoses>,
     samples: Option<ResMut<queries::QuerySamples>>,
+    diagnostics: Res<JoltDiagnostics>,
     #[cfg(feature = "character")] statuses: Query<&oxijolt_bevy::CharacterStatus>,
 ) {
     poses.0 = interpolated
@@ -364,6 +365,8 @@ fn record(
         joints: joint_digests,
         queries,
         characters,
+        deferred: diagnostics.deferred_body_creations() as u64,
+        optimizations: diagnostics.broad_phase_optimizations(),
     });
     recording.meta.frames.push((step, frames.0));
     recording.meta.labels.push((step, labels));

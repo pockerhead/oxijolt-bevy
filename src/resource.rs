@@ -6,6 +6,7 @@ use bevy::ecs::resource::Resource;
 use oxijolt::PhysicsWorld;
 
 use crate::engine::Engine;
+use crate::systems::prepare_budget::BudgetWorld;
 use crate::systems::prepare_hulls::HullWorld;
 
 /// The physics world of the app, inserted by [`JoltPlugin`](crate::JoltPlugin) when it is built.
@@ -24,10 +25,15 @@ use crate::systems::prepare_hulls::HullWorld;
 /// A despawned body, or one whose entity lost its `RigidBody`, stays native until the next executed
 /// [`PhysicsSystems::Prepare`](crate::PhysicsSystems::Prepare) and is visible only through this
 /// read-only hatch: [`JoltEntities`](crate::JoltEntities) already maps it to `None`.
+///
+/// A body request deferred by the creation budget
+/// ([`JoltSettings::with_creation_budget`](crate::JoltSettings::with_creation_budget)) is not
+/// native yet: no query of this world sees it until a later `Prepare` creates it.
 #[derive(Resource, Debug)]
 pub struct JoltWorld {
     engine: Engine,
     hulls: HullWorld,
+    budget: BudgetWorld,
 }
 
 impl JoltWorld {
@@ -35,7 +41,18 @@ impl JoltWorld {
         Self {
             engine,
             hulls: HullWorld::default(),
+            budget: BudgetWorld::default(),
         }
+    }
+
+    /// The leaf body requests the creation budget deferred.
+    pub(crate) fn budget(&self) -> &BudgetWorld {
+        &self.budget
+    }
+
+    /// Mutable access to the deferred requests, for `Prepare`.
+    pub(crate) fn budget_mut(&mut self) -> &mut BudgetWorld {
+        &mut self.budget
     }
 
     /// Which convex hulls this world has waited for, and the body requests that wait.

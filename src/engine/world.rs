@@ -1,6 +1,7 @@
 //! The owner of the `PhysicsWorld`.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 
 use oxijolt::{AnyConstraintId, BodyId, EventSettings, PhysicsWorld};
 
@@ -45,6 +46,14 @@ pub(crate) struct Engine {
     pub(super) contacts: ActivePairs,
     /// How many times prepare optimized the broad phase.
     pub(super) broad_phase_optimizations: u64,
+    /// The fewest prepares between two optimizations caused by dirty statics.
+    pub(super) optimize_interval: NonZeroU32,
+    /// The native creations in one prepare that optimize the broad phase whatever the interval.
+    pub(super) optimize_after: Option<NonZeroU32>,
+    /// The prepares since the last optimization; `u32::MAX` before the first one.
+    pub(super) prepares_since_optimize: u32,
+    /// The native bodies created by the running prepare, detach outputs included.
+    pub(super) created_this_prepare: u32,
     /// The breakable registry and the joints the last step made eligible.
     pub(super) breakables: Breakables,
     /// Compound geometries waiting for the next prepare, in arrival order.
@@ -89,6 +98,10 @@ impl Engine {
             facts: Vec::new(),
             contacts: ActivePairs::default(),
             broad_phase_optimizations: 0,
+            optimize_interval: NonZeroU32::MIN,
+            optimize_after: None,
+            prepares_since_optimize: u32::MAX,
+            created_this_prepare: 0,
             breakables: Breakables::default(),
             shape_commits: Vec::new(),
             detaches: Vec::new(),
@@ -100,6 +113,17 @@ impl Engine {
             #[cfg(feature = "character")]
             character_removals: BTreeSet::new(),
         }
+    }
+
+    /// Sets the broad-phase optimize policy: optimize for dirty statics at most every `interval`
+    /// prepares, and after any prepare that created at least `threshold` native bodies.
+    pub(crate) fn configure_optimize(
+        &mut self,
+        interval: NonZeroU32,
+        threshold: Option<NonZeroU32>,
+    ) {
+        self.optimize_interval = interval;
+        self.optimize_after = threshold;
     }
 
     /// Every body record as `(owner, id, live)`, in index order; `live` is false while the body

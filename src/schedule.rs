@@ -10,8 +10,11 @@ use bevy::ecs::system::Res;
 ///
 /// Order your own systems against these sets, never against the plugin's systems:
 /// - `Prepare`: native removals (of despawned bodies and removed `RigidBody`s), then native
-///   creations, then one broad-phase optimization if static bodies changed. The only place native
-///   objects are created or removed.
+///   creations, then at most one broad-phase optimization (see
+///   [`JoltSettings::with_broad_phase_optimize_interval`](crate::JoltSettings::with_broad_phase_optimize_interval)).
+///   The only place native objects are created or removed. With
+///   [`JoltSettings::with_creation_budget`](crate::JoltSettings::with_creation_budget) it creates
+///   at most that many leaf bodies per run; the other leaf requests wait for a later `Prepare`.
 /// - `SyncToPhysics`: user inputs written to Jolt.
 /// - `Step`: one native step of `Time<Fixed>::timestep()` in
 ///   [`JoltSettings::substeps`](crate::JoltSettings::substeps) collision steps; the step report goes
@@ -110,13 +113,14 @@ impl PhysicsStep {
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PhysicsPaused(pub bool);
 
-/// The collision steps per physics step, the break cap and the compound build latency, from the
-/// plugin's settings.
+/// The collision steps per physics step, the break cap, the compound build latency and the leaf
+/// creation budget, from the plugin's settings.
 #[derive(Resource, Debug)]
 pub(crate) struct StepConfig {
     pub(crate) substeps: u32,
     pub(crate) max_breaks_per_step: u32,
     pub(crate) compound_latency: NonZeroU32,
+    pub(crate) creation_budget: Option<NonZeroU32>,
 }
 
 /// What the current tick does, decided by `Prepare`.

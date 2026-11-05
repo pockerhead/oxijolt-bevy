@@ -110,7 +110,14 @@ detection at `Error`, and a conflict with a Bevy system whose order cannot chang
    non-coupling joints, then couplings (gear and rack and pinion, the kinds that reference constraints; a
    pulley references none and is in the non-coupling tier, M8); (e) call `optimize_broad_phase` once if
    statics changed (oxijolt `world.rs` line 646 [src][oj-world]). This is the only place native objects are
-   created or removed. Amended for characters (D17): character removals run right after the body removals,
+   created or removed. Amended for the optimize policy: (e) runs when statics changed and at least
+   `broad_phase_optimize_interval` `Prepare`s (default 1, the rule above) passed since the last optimization,
+   or when the `Prepare` created at least `broad_phase_optimize_after_bodies` native bodies (leaves, roots and
+   detach outputs; opt-in, off by default). A skipped optimization keeps the dirt, so a later `Prepare` catches
+   up; every `Prepare` counts, paused or not. The cadence is part of the deterministic call history: a step
+   rebuilds at most one dirty broad-phase layer, round-robin (`BroadPhaseQuadTree::UpdatePrepare`), while
+   `OptimizeBroadPhase` rebuilds every layer and resets that round-robin (`BroadPhaseQuadTree.cpp` lines
+   71-128). Amended for characters (D17): character removals run right after the body removals,
    character creations right after the detach transactions and before joints.
 2. `SyncToPhysics`: `Transform` teleports, kinematic targets, velocities, forces, impulses (D10).
    Then `Characters` (D17): character teleports and holds on every tick, the character updates on stepping
@@ -184,7 +191,9 @@ Two pauses:
   oxijolt `constraint/world.rs` lines 648-649 [src][oj-cworld]; body removal wakes non-static bodies within the speculative
   contact distance, `body/access.rs` lines 167-168 [src][oj-access]). So a paused `Prepare` drains `take_events` into
   maintenance facts stamped with the current `PhysicsStep`; they are published at the next `Events` run,
-  flagged as maintenance facts, and the native queue stays bounded.
+  flagged as maintenance facts, and the native queue stays bounded. Leaf creations deferred by the creation
+  budget (D4) drain under `PhysicsPaused`, one budget per `Prepare`; under a paused `Time<Virtual>` no
+  `Prepare` runs and they keep waiting.
 
 **Alternatives.**
 - An Avian-style `Time<Physics>`: two clocks, gameplay drifts from physics.
@@ -231,7 +240,22 @@ inputs only.
   ([deferred_world.rs#L469](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_ecs/src/world/deferred_world.rs#L469))
   and marks the slot `PendingRemoval`. Removing `RigidBody` from a live entity queues
   `try_remove::<BodyHandle>()` through the hook's `commands()`. Re-adding `RigidBody` later creates a new body
-  (a new `BodyId`) at the next `Prepare`; this is documented, not hidden.
+  (a new `BodyId`) at the next `Prepare`, or later under the creation budget; this is documented, not hidden.
+- **Creation budget** (opt-in, `JoltSettings::with_creation_budget(n)`, fixed at construction). The unit is a
+  count of leaf body requests per `Prepare`, never time, so physics does not depend on wall time. The leaf
+  candidates are first sorted out in query order (a recorded failure with equal inputs is skipped, the checks
+  that need no shape reject, a hull that is not ready waits); the rest are walked in `(OrderKey, SpawnSeq)`
+  order and turned into requests until `n` were queued. A rejection uses no budget. Every candidate not
+  reached is deferred: recorded per world by entity with its collider generation and spawn sequence, read
+  again from its current components at the next `Prepare`, together with the newcomers, and visible through
+  `JoltEntities::creation_deferred` and `JoltDiagnostics::deferred_body_creations` (no message). Compound
+  roots, detach outputs, shape commits, characters, joints and removals are never budgeted; removal stays
+  immediate, so a dynamic piece and its static replacement never coexist. An admitted request whose owner
+  still holds a body waiting for removal (`OwnerTaken`) stays deferred and is retried each `Prepare`; without a
+  budget it is a silent retry as before. A steady stream of `StableId` requests above `n` delays the
+  `Spawn`-keyed ones (starvation is the user's dosing); a duplicate `StableId` group split by the budget across
+  two `Prepare`s is not reported as a duplicate (the check is per creation batch). Without a budget the
+  candidate loop and its message order (query order) are unchanged.
 - **Removal closure in `Prepare`.** Start from the queued bodies and joints; add every constraint that
   `constraints_of_body` reports for a queued body (oxijolt `constraint/world.rs` lines 754-766
   [src][oj-cworld]); then add, transitively, every coupling that references a constraint in the set, using the
@@ -611,7 +635,12 @@ different non-uniform scales.
   or `BodyCreationError::RequestInvalidated` when the entity is gone, lost `RigidBody` or `Collider`, has
   another `Collider` or generation, or became a compound root. An invalidation does not mark the signature as
   failed, so a re-inserted clone is retried. Compound supersession is unchanged: one outcome per parent
-  revision.
+  revision. The creation budget's deferred ledger (D4) follows the same rule: a record ends with the body, one
+  creation failure, or one `RequestInvalidated` when the entity is gone, lost `RigidBody` or `Collider`, has
+  another generation, a compound root or a body; it is reconciled after the compound scan, so a leaf that
+  becomes a root ends in that `Prepare`. A fresh record drops the entity's recorded failure (a request that
+  returns to rejected inputs fails again instead of waiting forever) and ends its hull record silently, so an
+  entity is in at most one of the two ledgers.
 - *Explicit radius.* `convex_hull_with_convex_radius` refuses `2 r > thickness` (the smallest width along the
   normals of the hull's face planes, face to farthest vertex, over the supporting planes of the input points, in
   `f64`, O(n⁴) at worst) with `ColliderError::ConvexRadiusTooLarge`, after the native cook succeeds; this
@@ -1275,7 +1304,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 1 | Ordering, `src/engine/tests/ordering.rs` (in-crate) | same pending set in permuted arrival orders gives the same ids; `Stable` before `Spawn`; duplicate `StableId` diagnostic; index reuse | sort by arrival order |
 | 2 | Removal closure, `src/engine/tests/removal.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids | drop the reverse-reference step; remove bodies before constraints |
 | 3 | No orphans, `tests/law_no_orphans.rs` | seeded spawn/despawn/remove/re-add sequences of bodies, joints, couplings, compound children, hierarchy despawn, joint and body in the same frame in both orders, creation failure, `Time<Virtual>` paused despawn, zero-tick updates, `PhysicsPaused`; D5 clauses (1)-(4) after every update, via read-only diagnostics | skip the removal hook; skip the coupling closure |
-| 4 | Determinism, `tests/law_determinism.rs` (since M11 also a per-tick query digest, `tests/determinism/queries.rs`) | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, detach from dynamic and kinematic parents incl. the fallback, live property changes (M7), spatial queries before `Prepare` and after `SyncFromPhysics` over despawns, a dead compound child and a detach (M11) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
+| 4 | Determinism, `tests/law_determinism.rs` (since M11 also a per-tick query digest, `tests/determinism/queries.rs`) | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, detach from dynamic and kinematic parents incl. the fallback, live property changes (M7), spatial queries before `Prepare` and after `SyncFromPhysics` over despawns, a dead compound child and a detach (M11), a budgeted burst with the optimize interval and threshold (scene `body_budget`, with the deferred count and the optimize counter in the digest) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
 | 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients); the queries part (M11) is `tests/law_queries.rs`, `tests/law_queries_shapes.rs`, `tests/law_queries_start_overlaps.rs` and the engine cases in `src/engine/tests/queries.rs` | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal, shape-cast start-overlap depths against `overlaps` | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
@@ -1286,6 +1315,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 12 | Engine is Bevy-free, `tests/gate_engine_bevy_free.rs` | non-empty `src/engine/**/*.rs`; no `bevy` path or alias | plant `use bevy_ecs`; an empty directory gives "GATE broken" |
 | 13 | Public API, CI from the first release | `cargo public-api` or `cargo-semver-checks` diff; rustdoc on every `pub` item | n/a (diff tool) |
 | 14 | Characters (D17), `tests/law_characters_lifecycle.rs`, `tests/law_characters.rs`, `tests/law_characters_motion.rs`, `tests/law_interpolation_characters.rs`, engine cases in `src/engine/tests/characters.rs`; law 3 and law 4 (`characters` scene, feature `character`) | every creation failure and input refusal typed and reported once per value; holds; teleports on paused ticks; stairs, slopes, stick to floor, push vs stand by motion type, inner body, layer filter, compounds edited every tick, at substeps 1 and 2; creation and removal position in `Prepare` | decode against the stepped revision; drop `dirty_parents` on the controller hooks; shift character history only after an update; update in `Entity` order; remove characters outside `Prepare`; create characters before the detach transactions |
+| 15 | Creation budget and optimize policy (D2, D4), `tests/law_body_budget.rs`, `tests/law_body_budget_lifecycle.rs`, in-crate `src/engine/tests/budget.rs` and `src/systems/budget_tests.rs`; law 4 scene `body_budget` | budget off unchanged (one `Prepare`, query-order messages); exactly `n` admitted in `(StableId, spawn)` order, not `Entity` order; drain and visibility, also under `PhysicsPaused`, kept under a paused `Time<Virtual>`; rejections free; compound roots and detach outputs never budgeted; a deferred leaf merged into an inline static root never gets a body; one outcome for every input that changes while a request waits; `OwnerTaken` deferred only with a budget; optimize interval with catch-up and threshold (detach outputs and the moving fallback counted), through the engine and the plugin; the `body_profile` event | sort by `Entity`; count rejections; keep the hull record or `CreationFailed` of a fresh record; drop the generation check; reconcile before the compound scan; drop `end_deferred` for rejections; `>` for `>=`; drop a creation count; route no-budget through the budget walk; budget compound roots; record `OwnerTaken` without a budget |
 
 The three laws the project names first live at: no orphan Jolt objects, law 3; determinism digest 1 vs N
 workers, law 4; settle, law 11.

@@ -80,6 +80,54 @@ impl JoltEntities<'_, '_> {
         (self.world.engine().owner_of_body(id) == Some(entity.to_bits())).then_some(id)
     }
 
+    /// Whether the body request of `entity` waits for a later `Prepare` under the creation budget
+    /// ([`JoltSettings::with_creation_budget`](crate::JoltSettings::with_creation_budget)), as of
+    /// the last `Prepare`.
+    ///
+    /// Always `false` without a creation budget. Also `false` for a request that waits for its
+    /// convex hull (that is no budget deferral), for an entity no `Prepare` has seen yet, and once
+    /// the body exists. An entity despawned, or changed so that its request ended, after the last
+    /// `Prepare` can still read `true` until the next `Prepare` ends its record with
+    /// [`BodyCreationError::RequestInvalidated`](crate::BodyCreationError::RequestInvalidated).
+    /// A waiting entity that gets [`Disabled`](bevy::ecs::entity_disabling::Disabled) keeps its
+    /// record (`true`) and gets no message; it is created in a later `Prepare` after it is enabled
+    /// again, or its record ends when it is despawned.
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    /// use bevy::prelude::*;
+    /// use bevy::ecs::system::RunSystemOnce;
+    /// use oxijolt_bevy::{Collider, JoltEntities, JoltPlugin, JoltSettings, RigidBody};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let budget = NonZeroU32::new(1).ok_or("zero")?;
+    /// let mut app = App::new();
+    /// app.add_plugins(MinimalPlugins)
+    ///     .add_plugins(JoltPlugin::new(JoltSettings::default().with_creation_budget(budget))?)
+    ///     .insert_resource(bevy::time::TimeUpdateStrategy::FixedTimesteps(1));
+    /// let first = app.world_mut().spawn((RigidBody::Dynamic, Collider::sphere(0.5)?)).id();
+    /// let second = app
+    ///     .world_mut()
+    ///     .spawn((RigidBody::Dynamic, Collider::sphere(0.5)?, Transform::from_xyz(2.0, 0.0, 0.0)))
+    ///     .id();
+    /// app.update(); // the first update only starts the clock
+    /// app.update(); // one fixed tick: the first body is created, the second waits
+    ///
+    /// let state = move |bodies: JoltEntities| {
+    ///     [first, second].map(|e| (bodies.body_of(e).is_some(), bodies.creation_deferred(e)))
+    /// };
+    /// let after_one = app.world_mut().run_system_once(state).map_err(|e| e.to_string())?;
+    /// assert_eq!(after_one, [(true, false), (false, true)]);
+    /// app.update(); // the next tick creates the second body
+    /// let after_two = app.world_mut().run_system_once(state).map_err(|e| e.to_string())?;
+    /// assert_eq!(after_two, [(true, false), (true, false)]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn creation_deferred(&self, entity: Entity) -> bool {
+        self.world.budget().is_deferred(entity)
+    }
+
     /// The live native joint of `entity`, or `None` (no joint yet, removal pending, orphaned, or a
     /// dead entity).
     pub fn joint_of(&self, entity: Entity) -> Option<AnyConstraintId> {

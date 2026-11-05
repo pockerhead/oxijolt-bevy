@@ -49,12 +49,16 @@ use crate::systems::{
 /// collision layer table from [`JoltSettings::with_layers`], which replaces any table set in
 /// `world`. `JoltSettings::default()` uses `WorldSettings::default()`, one collision step per
 /// physics step, [`JobSystemChoice::default`], [`CollisionLayers::default`], no cap on joint
-/// breaks per step and a compound latency of one step.
+/// breaks per step, a compound latency of one step, no creation budget, a broad-phase optimize
+/// interval of one `Prepare` and no optimize threshold.
 ///
 /// Every builder-set value reads back through a getter: [`jobs`](Self::jobs),
 /// [`substeps`](Self::substeps), [`layers`](Self::layers),
 /// [`max_breaks_per_step`](Self::max_breaks_per_step),
-/// [`compound_latency`](Self::compound_latency) and [`world`](Self::world).
+/// [`compound_latency`](Self::compound_latency), [`creation_budget`](Self::creation_budget),
+/// [`broad_phase_optimize_interval`](Self::broad_phase_optimize_interval),
+/// [`broad_phase_optimize_after_bodies`](Self::broad_phase_optimize_after_bodies) and
+/// [`world`](Self::world).
 ///
 /// ```
 /// use oxijolt_bevy::oxijolt::CollisionLayers;
@@ -75,6 +79,9 @@ pub struct JoltSettings {
     layers: CollisionLayers,
     max_breaks_per_step: u32,
     compound_latency: NonZeroU32,
+    creation_budget: Option<NonZeroU32>,
+    optimize_interval: NonZeroU32,
+    optimize_after_bodies: Option<NonZeroU32>,
 }
 
 impl Default for JoltSettings {
@@ -96,6 +103,9 @@ impl JoltSettings {
             layers: CollisionLayers::default(),
             max_breaks_per_step: u32::MAX,
             compound_latency: NonZeroU32::MIN,
+            creation_budget: None,
+            optimize_interval: NonZeroU32::MIN,
+            optimize_after_bodies: None,
         }
     }
 
@@ -240,6 +250,113 @@ impl JoltSettings {
         self.compound_latency
     }
 
+    /// The most leaf body requests `Prepare` turns into native bodies per `Prepare`; default no
+    /// budget (every request is created in the `Prepare` that sees it).
+    ///
+    /// The unit is a count of leaf body requests (an entity with [`RigidBody`](crate::RigidBody)
+    /// and [`Collider`](crate::Collider) that is no compound root), never time, so physics does not
+    /// depend on wall time. Each `Prepare` admits the first `budget` requests in `(StableId, spawn
+    /// order)` order, the order the bodies are created in; a request rejected before any native
+    /// call does not use the budget. The others wait for a later `Prepare`, are read again from
+    /// their current components there, and each ends with exactly one outcome: its body, one
+    /// [`BodyCreationFailed`], or one
+    /// [`BodyCreationError::RequestInvalidated`](crate::BodyCreationError::RequestInvalidated)
+    /// when its inputs moved on while it waited. A waiting request reads `true` from
+    /// [`JoltEntities::creation_deferred`](crate::JoltEntities::creation_deferred), and
+    /// [`JoltDiagnostics::deferred_body_creations`] counts them. Compound root bodies, detach
+    /// outputs, compound shape commits, characters, joints and removals are never budgeted.
+    /// Fixed at construction; there is no error.
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    /// use oxijolt_bevy::JoltSettings;
+    ///
+    /// assert_eq!(JoltSettings::default().creation_budget(), None);
+    /// let budget = NonZeroU32::new(500).ok_or("zero")?;
+    /// let settings = JoltSettings::default().with_creation_budget(budget);
+    /// assert_eq!(settings.creation_budget(), Some(budget));
+    /// # Ok::<(), &'static str>(())
+    /// ```
+    #[must_use]
+    pub fn with_creation_budget(mut self, budget: NonZeroU32) -> Self {
+        self.creation_budget = Some(budget);
+        self
+    }
+
+    /// The creation budget in leaf body requests per `Prepare`, set by
+    /// [`with_creation_budget`](Self::with_creation_budget); `None` without a budget.
+    pub fn creation_budget(&self) -> Option<NonZeroU32> {
+        self.creation_budget
+    }
+
+    /// How many `Prepare`s pass at least between two broad-phase optimizations caused by static
+    /// bodies; default 1 (every `Prepare` that created, removed or moved a static body optimizes).
+    ///
+    /// The unit is a count of `Prepare`s; paused ones count too. A `Prepare` optimizes the broad
+    /// phase when a static body was created, removed or moved since the last optimization and at
+    /// least `interval` `Prepare`s passed since that optimization; otherwise the change waits and
+    /// a later `Prepare` catches up. Jolt's step rebuilds dirty broad-phase layers on its own, one
+    /// layer per step. The cadence is part of the deterministic call history: with the same
+    /// interval, equal inputs give equal results. A different interval may build a different
+    /// broad-phase tree, and with a full contact-constraint buffer that can change which contacts
+    /// are dropped. Fixed at construction; there is no error.
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    /// use oxijolt_bevy::JoltSettings;
+    ///
+    /// assert_eq!(JoltSettings::default().broad_phase_optimize_interval().get(), 1);
+    /// let interval = NonZeroU32::new(4).ok_or("zero")?;
+    /// let settings = JoltSettings::default().with_broad_phase_optimize_interval(interval);
+    /// assert_eq!(settings.broad_phase_optimize_interval(), interval);
+    /// # Ok::<(), &'static str>(())
+    /// ```
+    #[must_use]
+    pub fn with_broad_phase_optimize_interval(mut self, interval: NonZeroU32) -> Self {
+        self.optimize_interval = interval;
+        self
+    }
+
+    /// The broad-phase optimize interval in `Prepare`s, set by
+    /// [`with_broad_phase_optimize_interval`](Self::with_broad_phase_optimize_interval).
+    pub fn broad_phase_optimize_interval(&self) -> NonZeroU32 {
+        self.optimize_interval
+    }
+
+    /// Optimizes the broad phase at the end of every `Prepare` that created at least `bodies`
+    /// native bodies; default off.
+    ///
+    /// The unit is a count of native bodies created in one `Prepare`, of any motion type: leaf and
+    /// compound root bodies and detach outputs, including outputs a failed detach removed again.
+    /// The optimization runs whatever
+    /// [`with_broad_phase_optimize_interval`](Self::with_broad_phase_optimize_interval) says, and
+    /// counts as the last optimization for it. Jolt adds bodies to the broad phase one by one, which
+    /// slows the next steps until the tree is rebuilt; this rebuilds it at once. Fixed at
+    /// construction; there is no error.
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    /// use oxijolt_bevy::JoltSettings;
+    ///
+    /// assert_eq!(JoltSettings::default().broad_phase_optimize_after_bodies(), None);
+    /// let bodies = NonZeroU32::new(1000).ok_or("zero")?;
+    /// let settings = JoltSettings::default().with_broad_phase_optimize_after_bodies(bodies);
+    /// assert_eq!(settings.broad_phase_optimize_after_bodies(), Some(bodies));
+    /// # Ok::<(), &'static str>(())
+    /// ```
+    #[must_use]
+    pub fn with_broad_phase_optimize_after_bodies(mut self, bodies: NonZeroU32) -> Self {
+        self.optimize_after_bodies = Some(bodies);
+        self
+    }
+
+    /// The optimize threshold in native bodies created per `Prepare`, set by
+    /// [`with_broad_phase_optimize_after_bodies`](Self::with_broad_phase_optimize_after_bodies);
+    /// `None` when off.
+    pub fn broad_phase_optimize_after_bodies(&self) -> Option<NonZeroU32> {
+        self.optimize_after_bodies
+    }
+
     /// The job system the plugin applies, set by [`with_jobs`](Self::with_jobs).
     pub fn jobs(&self) -> JobSystemChoice {
         self.jobs
@@ -307,6 +424,9 @@ pub struct JoltPlugin {
     substeps: u32,
     max_breaks_per_step: u32,
     compound_latency: NonZeroU32,
+    creation_budget: Option<NonZeroU32>,
+    optimize_interval: NonZeroU32,
+    optimize_after_bodies: Option<NonZeroU32>,
 }
 
 impl JoltPlugin {
@@ -337,6 +457,9 @@ impl JoltPlugin {
             substeps: settings.substeps,
             max_breaks_per_step: settings.max_breaks_per_step,
             compound_latency: settings.compound_latency,
+            creation_budget: settings.creation_budget,
+            optimize_interval: settings.optimize_interval,
+            optimize_after_bodies: settings.optimize_after_bodies,
         })
     }
 }
@@ -354,11 +477,14 @@ impl Plugin for JoltPlugin {
             );
             return;
         };
-        app.insert_resource(JoltWorld::new(Engine::new(world)))
+        let mut engine = Engine::new(world);
+        engine.configure_optimize(self.optimize_interval, self.optimize_after_bodies);
+        app.insert_resource(JoltWorld::new(engine))
             .insert_resource(StepConfig {
                 substeps: self.substeps,
                 max_breaks_per_step: self.max_breaks_per_step,
                 compound_latency: self.compound_latency,
+                creation_budget: self.creation_budget,
             })
             .init_resource::<SpawnCounter>()
             .init_resource::<DetachQueue>()

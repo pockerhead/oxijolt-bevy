@@ -32,7 +32,7 @@ pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
 pub const OUT_ENV: &str = "OXIJOLT_BEVY_LAW4_OUT";
 
 /// The report format version.
-pub const PROTOCOL: u32 = 9;
+pub const PROTOCOL: u32 = 10;
 
 /// The ignored test that runs one request in a child process.
 pub const CHILD_TEST: &str = "law4_child";
@@ -57,6 +57,7 @@ pub enum Scene {
     Hulls,
     Queries,
     InlineCompounds,
+    BodyBudget,
     /// Characters (feature `character`): kept out of [`Scene::ALL`], run by its own law test.
     #[cfg(feature = "character")]
     Characters,
@@ -64,7 +65,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 14] = [
+    pub const ALL: [Scene; 15] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
@@ -79,6 +80,7 @@ impl Scene {
         Scene::Hulls,
         Scene::Queries,
         Scene::InlineCompounds,
+        Scene::BodyBudget,
     ];
 
     pub fn name(self) -> &'static str {
@@ -97,6 +99,7 @@ impl Scene {
             Scene::Hulls => "hulls",
             Scene::Queries => "queries",
             Scene::InlineCompounds => "inline_compounds",
+            Scene::BodyBudget => "body_budget",
             #[cfg(feature = "character")]
             Scene::Characters => "characters",
         }
@@ -210,7 +213,8 @@ pub struct Request {
 
 impl Request {
     /// The plugin settings of the child: the job configuration's, with the request's substeps, the
-    /// scene's layer table, the scene's break cap and the scene's compound build latency.
+    /// scene's layer table, the scene's break cap, the scene's compound build latency, creation
+    /// budget and broad-phase optimize policy.
     pub fn settings(&self) -> JoltSettings {
         let mut settings = self.jobs.settings().with_substeps(self.substeps);
         if let Some(layers) = scenes::layers(self.scene) {
@@ -222,7 +226,10 @@ impl Request {
         if let Some(latency) = scenes::compound_latency(self.scene) {
             settings = settings.with_compound_latency(latency);
         }
-        settings
+        if let Some(budget) = scenes::creation_budget(self.scene) {
+            settings = settings.with_creation_budget(budget);
+        }
+        scenes::optimize_policy(self.scene, settings)
     }
 
     pub fn encode(&self) -> String {
@@ -319,7 +326,8 @@ pub struct BodyDigest {
 /// raw batches, then its `CollisionEnd`s, then its `CollisionStart`s, then its `JointBroken`s, each
 /// in message order),
 /// every live labelled joint, sorted by raw id, the query scene's `SpatialQuery` results in
-/// probe order, and every native character, sorted by raw id. With [`BodyDigest`],
+/// probe order, every native character, sorted by raw id, and the plugin's deferred body creations
+/// and broad-phase optimization count after the tick. With [`BodyDigest`],
 /// [`EventDigest`], [`JointDigest`], [`QueryDigest`] and [`CharacterDigest`] the only equality
 /// data: no `Entity`, no `user_data`, no frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,6 +338,10 @@ pub struct TickDigest {
     pub joints: Vec<JointDigest>,
     pub queries: Vec<QueryDigest>,
     pub characters: Vec<CharacterDigest>,
+    /// `JoltDiagnostics::deferred_body_creations` after the tick.
+    pub deferred: u64,
+    /// `JoltDiagnostics::broad_phase_optimizations` after the tick.
+    pub optimizations: u64,
 }
 
 /// Diagnostics the plugin reported during a child run; every one is zero in a valid run, except the
@@ -533,6 +545,18 @@ pub fn first_divergence(reference: &Report, other: &Report) -> Option<String> {
         }
         if let Some(divergence) = joints::divergence(step, &a.joints, &b.joints) {
             return Some(divergence);
+        }
+        if a.deferred != b.deferred {
+            return Some(format!(
+                "tick {step}: deferred {} vs {}",
+                a.deferred, b.deferred
+            ));
+        }
+        if a.optimizations != b.optimizations {
+            return Some(format!(
+                "tick {step}: optimizations {} vs {}",
+                a.optimizations, b.optimizations
+            ));
         }
         if a.events.len() != b.events.len() {
             return Some(format!(

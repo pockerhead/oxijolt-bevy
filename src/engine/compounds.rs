@@ -527,6 +527,7 @@ impl Engine {
             let (shape, compound) = output_shape(output);
             match self.world.create_body(&shape, &settings) {
                 Ok(id) => {
+                    self.count_creation();
                     created_owners.insert(output.owner);
                     created.push(Created {
                         index,

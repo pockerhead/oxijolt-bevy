@@ -525,6 +525,8 @@ fn sample_report() -> Report {
                     sample_joint(2, determinism::joints::GEAR, false, 20),
                 ],
                 queries: Vec::new(),
+                deferred: 3,
+                optimizations: 1,
                 characters: vec![
                     CharacterDigest {
                         raw: 1,
@@ -549,6 +551,8 @@ fn sample_report() -> Report {
                 joints: vec![sample_joint(2, determinism::joints::GEAR, true, 30)],
                 queries: Vec::new(),
                 characters: Vec::new(),
+                deferred: 0,
+                optimizations: 12,
             },
         ],
         meta: Metadata {
@@ -681,8 +685,18 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 9\n", "law5 9\n")),
-        ("wrong protocol", replace("law4 9\n", "law4 8\n")),
+        ("wrong magic", replace("law4 10\n", "law5 10\n")),
+        ("wrong protocol", replace("law4 10\n", "law4 9\n")),
+        ("missing budget record", replace("budget 3 1\n", "")),
+        ("short budget record", replace("budget 3 1\n", "budget 3\n")),
+        (
+            "budget not decimal",
+            replace("budget 3 1\n", "budget 3 x\n"),
+        ),
+        (
+            "budget record kind",
+            replace("budget 3 1\n", "bulget 3 1\n"),
+        ),
         (
             "tick header without characters",
             replace("tick 1 2 5 2 0 2\n", "tick 1 2 5 2 0\n"),
@@ -996,6 +1010,17 @@ fn law4_equality_ignores_metadata_and_sees_one_physics_field() {
     other.ticks[0].characters[0].state ^= 1;
     let divergence = first_divergence(&reference, &other).expect("one character state bit");
     assert!(divergence.contains("tick 1") && divergence.contains("character 00000001"));
+
+    for field in ["deferred", "optimizations"] {
+        let mut other = sample_report();
+        match field {
+            "deferred" => other.ticks[0].deferred += 1,
+            _ => other.ticks[1].optimizations += 1,
+        }
+        let divergence = first_divergence(&reference, &other)
+            .unwrap_or_else(|| panic!("one {field} count differs: no divergence"));
+        assert!(divergence.contains(field), "{field}: {divergence}");
+    }
 
     let mut other = sample_report();
     other.ticks.pop();

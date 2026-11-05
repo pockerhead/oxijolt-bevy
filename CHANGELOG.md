@@ -249,9 +249,33 @@ All notable changes to this crate are documented here. The format follows
 - Law 8 gains `tests/law_compounds_inline.rs` and `tests/law_compounds_inline_lifecycle.rs`; law 4's corpus
   gains the scene `inline_compounds`; the benchmark `compound_scale` gains the rows `grow_1k_inline`,
   `grow_4k_inline` and `grow_16k_inline`.
+- An opt-in creation budget: `JoltSettings::with_creation_budget(n)` / `creation_budget()` (a count of leaf
+  body requests per `Prepare`, fixed at construction, default none). One `Prepare` creates at most `n` leaf
+  bodies, in `(StableId, spawn)` order; the rest waits for later `Prepare`s, read again from its current
+  components, and ends with its body, one `BodyCreationFailed` or one `RequestInvalidated`. Rejections use no
+  budget; compound roots, detach outputs, characters, joints and removals are never budgeted; removal stays
+  immediate.
+- `JoltEntities::creation_deferred(entity)` and `JoltDiagnostics::deferred_body_creations()`: the leaf
+  requests waiting under the creation budget, as of the last `Prepare`.
+- A broad-phase optimize policy: `JoltSettings::with_broad_phase_optimize_interval(n)` /
+  `broad_phase_optimize_interval()` (dirty statics optimize at most every `n` `Prepare`s, default 1, today's
+  rule; a skipped optimize is caught up) and `with_broad_phase_optimize_after_bodies(m)` /
+  `broad_phase_optimize_after_bodies()` (optimize after any `Prepare` that created at least `m` native bodies,
+  detach outputs included; off by default). `JoltDiagnostics::broad_phase_optimizations()` counts them.
+- A `body_profile` debug event (target `oxijolt_bevy::body_profile`) per `Prepare` that created or removed
+  bodies outside detach transactions or has deferred requests: candidates, admitted, deferred, rejected, and
+  the time of the candidate scan, the handle inserts, the creations, the removals and the optimize.
+- Tests `tests/law_body_budget.rs` and `tests/law_body_budget_lifecycle.rs`; law 4's corpus gains the scene
+  `body_budget` (its per-tick digest now holds the deferred count and the optimize counter, report protocol
+  10); the benchmark `body_budget` (`docs/bench/body-budget.md`: per-body creation and removal cost, the rest
+  merge into an inline static root, and the worst tick of a 2400-body burst with and without the budget) and
+  the example `body_budget`.
 
 ### Changed
 
+- The `Debug` output of `JoltSettings` has the creation budget and the optimize interval and threshold.
+- `BodyCreationError::RequestInvalidated` also ends a request deferred by the creation budget; its `Display`
+  text no longer names only the convex hull.
 - On a static root with `InlineCompoundBuilds`, a detach batch whose commands all fail no longer leaves a
   change of the root's children unpublished: when the children differ from the published geometry, the root
   publishes them in that `Prepare` (an ordinary rebuild, counted in `compound_rebuilds`), and every command

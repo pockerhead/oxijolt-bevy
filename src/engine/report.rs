@@ -1,5 +1,7 @@
 //! Typed outcomes of a prepare and of the ownership check.
 
+use std::time::Duration;
+
 use oxijolt::{AnyConstraintId, BodyError, BodyId, ConstraintError, ConstraintType};
 #[cfg(feature = "character")]
 use oxijolt::{CharacterError, CharacterId};
@@ -181,6 +183,8 @@ pub(crate) struct PrepareReport {
     pub(crate) detach_batches: Vec<DetachBatchOutcome>,
     /// Where the detach transactions and the broad-phase optimization spent their time.
     pub(crate) detach_profile: DetachProfile,
+    /// Where the body removals, the body batch and the broad-phase optimization spent their time.
+    pub(crate) body_profile: BodyProfile,
     /// Characters created natively.
     #[cfg(feature = "character")]
     pub(crate) created_characters: Vec<CreatedCharacter>,
@@ -196,6 +200,26 @@ pub(crate) struct PrepareReport {
     /// Stable identities shared within the character batch.
     #[cfg(feature = "character")]
     pub(crate) duplicate_character_stable_ids: Vec<DuplicateStableId>,
+}
+
+/// Where one prepare spent its time on bodies outside detach transactions, for profiling.
+/// Wall-clock durations: they differ between runs and carry no physics state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct BodyProfile {
+    /// The bodies removed natively.
+    pub(crate) removed: u32,
+    /// The body removal loop.
+    pub(crate) remove: Duration,
+    /// The bodies of the body batch created natively (leaf and compound root bodies).
+    pub(crate) created: u32,
+    /// The body batch loop.
+    pub(crate) create: Duration,
+    /// Every native body the prepare created, detach outputs included.
+    pub(crate) created_native: u32,
+    /// Whether the prepare optimized the broad phase.
+    pub(crate) optimized: bool,
+    /// The broad-phase optimization.
+    pub(crate) optimize: Duration,
 }
 
 /// The ownership tables compared with the native world. Every list is ascending by raw id.
