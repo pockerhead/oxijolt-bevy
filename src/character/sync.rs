@@ -12,7 +12,7 @@ use bevy::ecs::system::{Commands, Query, Res, ResMut};
 use bevy::log::{error, warn};
 use bevy::math::{Quat, Vec3};
 use bevy::transform::components::Transform;
-use oxijolt::ExtendedUpdateSettings;
+use oxijolt::{CharacterError, ExtendedUpdateSettings};
 
 use super::components::{
     CharacterController, CharacterFilter, CharacterHandle, CharacterHold, CharacterStatus,
@@ -220,7 +220,8 @@ fn live_changes(
 /// penetration recovery speed, then, unless held, a teleport (a changed translation or a
 /// [`Teleport`]) with a contact refresh and a new status, or a turn without refresh. Every refusal
 /// is reported once per value; a refused pose keeps `Teleport` and is retried once the
-/// `Transform` changes, a refused teleport also once the [`CharacterFilter`] changes.
+/// `Transform` changes, a teleport refused by its filter (`CharacterError::Query`) also once the
+/// [`CharacterFilter`] changes.
 pub(crate) fn sync_characters(
     mut jolt: ResMut<JoltWorld>,
     step: Res<PhysicsStep>,
@@ -325,9 +326,11 @@ pub(crate) fn sync_characters(
                     }
                 }
                 Some(Err(error)) => {
+                    // Only a refusal for the filter can be lifted by a new filter.
+                    let for_filter = matches!(error, CharacterError::Query(_));
                     reject(CharacterInputError::Teleport(error));
                     sync.rejected.pose = Some(pose);
-                    sync.rejected.pose_scope = Some(scope);
+                    sync.rejected.pose_scope = for_filter.then_some(scope);
                 }
                 None => {}
             }

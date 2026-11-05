@@ -46,8 +46,9 @@ use crate::resource::JoltWorld;
 /// [`Teleport`](crate::Teleport), teleports the character and refreshes its contacts and status;
 /// a rotation alone turns it without a refresh. A refused pose keeps `Teleport`, is reported once
 /// as [`CharacterInputError::Teleport`](crate::CharacterInputError::Teleport), and the character
-/// is not updated until the `Transform` changes, or for a refused teleport also its
-/// [`CharacterFilter`]: the teleport is then retried. While the entity has a parent (`ChildOf`) or
+/// is not updated until the `Transform` changes, or for a teleport refused for its filter
+/// ([`CharacterError::Query`](oxijolt::CharacterError::Query)) also its [`CharacterFilter`]: the
+/// teleport is then retried. While the entity has a parent (`ChildOf`) or
 /// lacks its `Transform` or `Collider` the character is held: not updated, not teleported, its
 /// status kept; each entry into a hold is reported once. On ticks that step, the character moves
 /// by its [`CharacterVelocity`] and the result goes to its `Transform` and [`CharacterStatus`].
@@ -528,8 +529,9 @@ impl CharacterHold {
 pub(crate) struct CharacterRejected {
     /// The pose bits of a refused teleport or turn.
     pub(crate) pose: Option<([u32; 3], [u32; 4])>,
-    /// The filter a refused teleport was refused with (`None` for a turn, which reads none): the
-    /// teleport is retried once the filter changes.
+    /// The filter a teleport refused for its filter (`CharacterError::Query`) was refused with:
+    /// the teleport is retried once the filter changes. `None` for a refused pose value or turn,
+    /// which no filter can lift.
     pub(crate) pose_scope: Option<CharacterScope>,
     /// A refused penetration recovery speed.
     pub(crate) recovery: Option<u32>,

@@ -861,7 +861,8 @@ jobs:
             a_refused_teleport_keeps_the_marker_and_is_reported_once a_teleport_refused_by_its_filter_is_retried_once_the_filter_changes             physics_paused_stops_motion_and_a_paused_clock_stops_everything \
             zero_one_and_many_ticks_per_update_give_the_same_motion an_unknown_filter_layer_is_reported_once \
             the_weight_limit_and_invalid_update_settings_are_reported_once every_input_error_is_reported_once_per_value \
-            every_live_change_is_reported_once_per_value_and_every_hold_resumes a_velocity_written_before_the_set_acts_in_the_same_tick; do
+            every_live_change_is_reported_once_per_value_and_every_hold_resumes a_velocity_written_before_the_set_acts_in_the_same_tick \
+            a_pose_refused_for_its_value_is_reported_once_whatever_the_filter_does a_refused_turn_is_reported_once_whatever_the_filter_does; do
             bash ci/exact-test.sh "$name" --test law_characters --features character || exit 1
           done
           for name in a_capsule_rests_on_the_floor_top walk_stairs_climbs_a_step_and_not_a_wall \

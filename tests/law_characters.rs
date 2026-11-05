@@ -260,6 +260,93 @@ fn a_teleport_refused_by_its_filter_is_retried_once_the_filter_changes() -> Test
     Ok(())
 }
 
+/// A filter that excludes the ground on even ticks and selects everything on odd ones.
+fn toggle_filter(app: &mut App, entity: Entity, ground: Entity, ticks: u32) {
+    for i in 0..ticks {
+        let filter = if i % 2 == 0 {
+            CharacterFilter::default().excluding(ground)
+        } else {
+            CharacterFilter::default()
+        };
+        app.world_mut().entity_mut(entity).insert(filter);
+        tick(app);
+    }
+}
+
+#[test]
+fn a_pose_refused_for_its_value_is_reported_once_whatever_the_filter_does() -> TestResult {
+    let (mut app, ground) = scene(JoltSettings::default());
+    let entity = spawn_character(&mut app, Vec3::ZERO, CharacterVelocity(Vec3::ZERO));
+    run(&mut app, 2);
+    app.world_mut()
+        .get_mut::<Transform>(entity)
+        .ok_or("no Transform")?
+        .translation = Vec3::new(f32::MAX, 0.0, 0.0);
+    tick(&mut app);
+    // The filter changes every tick: no filter can make the pose valid, so nothing is retried.
+    toggle_filter(&mut app, entity, ground, 10);
+    assert!(
+        matches!(
+            errors(&app)[..],
+            [CharacterInputError::Teleport(CharacterError::InvalidValue(
+                _
+            ))]
+        ),
+        "{:?}",
+        errors(&app)
+    );
+    // A reachable pose is accepted.
+    app.world_mut()
+        .get_mut::<Transform>(entity)
+        .ok_or("no Transform")?
+        .translation = Vec3::new(1.0, 0.0, 0.0);
+    tick(&mut app);
+    assert_eq!(errors(&app).len(), 1);
+    assert!((position(&app, entity).x - 1.0).abs() < 1e-6);
+    assert_eq!(status(&app, entity).step(), physics_step(&app), "no update");
+    Ok(())
+}
+
+#[test]
+fn a_refused_turn_is_reported_once_whatever_the_filter_does() -> TestResult {
+    let (mut app, ground) = scene(JoltSettings::default());
+    let entity = spawn_character(&mut app, Vec3::ZERO, CharacterVelocity(Vec3::ZERO));
+    run(&mut app, 2);
+    // |q| = 1.063: not a unit quaternion, refused by Jolt's rotation setter.
+    app.world_mut()
+        .get_mut::<Transform>(entity)
+        .ok_or("no Transform")?
+        .rotation = Quat::from_xyzw(0.0, 0.7, 0.0, 0.8);
+    run(&mut app, 2);
+    toggle_filter(&mut app, entity, ground, 6);
+    assert!(
+        matches!(
+            errors(&app)[..],
+            [CharacterInputError::Teleport(CharacterError::InvalidValue(
+                _
+            ))]
+        ),
+        "a refused turn is reported again: {:?}",
+        errors(&app)
+    );
+    // A unit rotation is accepted and the character moves again.
+    let turned = Quat::from_rotation_y(0.5);
+    app.world_mut()
+        .get_mut::<Transform>(entity)
+        .ok_or("no Transform")?
+        .rotation = turned;
+    set_velocity(&mut app, entity, Vec3::new(0.0, 0.0, 1.0));
+    run(&mut app, 5);
+    assert!(native_rotation(&mut app, entity).dot(turned).abs() > 1.0 - 1e-6);
+    assert!(
+        position(&app, entity).z > 0.05,
+        "{}",
+        position(&app, entity)
+    );
+    assert_eq!(errors(&app).len(), 1);
+    Ok(())
+}
+
 #[test]
 fn physics_paused_stops_motion_and_a_paused_clock_stops_everything() -> TestResult {
     let (mut app, _) = scene(JoltSettings::default());
