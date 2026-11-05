@@ -624,6 +624,7 @@ jobs:
             law_8_one_failing_creation_fails_alone \
             law_8_capacity_commits_the_commands_that_fit \
             law_8_an_all_failed_batch_changes_nothing_and_wakes_nothing \
+            law_8_a_committed_batch_wakes_the_parents_neighbours \
             law_8_a_leafless_parent_keeps_the_last_command_in_order \
             law_8_later_commands_wait_for_the_next_batch \
             law_8_a_parent_wider_than_the_extent_certificate_detaches_one_command_per_prepare \

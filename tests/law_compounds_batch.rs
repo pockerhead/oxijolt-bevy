@@ -4,7 +4,9 @@
 //! that is invalid or whose body cannot be created fails alone and changes nothing for itself; the
 //! others commit. Capacity commits the commands that fit, in order. Commands queued while a batch
 //! is in flight wait for the next batch. A parent wider than the extent certificate detaches one
-//! command per `Prepare`. The cases that commit run at one and at two collision steps per tick.
+//! command per `Prepare`. A batch that creates bodies wakes a sleeper resting on a kept member or
+//! on a member detached as static, and not a far one. The cases that commit run at one and at two
+//! collision steps per tick.
 
 mod compounds_support;
 mod support;
@@ -22,7 +24,7 @@ use bevy::prelude::*;
 use oxijolt::{BodyError, BodyId, FixedConstraintSettings, RVec3, Real, ShapeError, WorldSettings};
 use oxijolt_bevy::{
     Collider, ColliderError, DetachCollider, DetachError, DetachFailed, DetachIsland, FixedJoint,
-    Mass, RigidBody, StableId,
+    InlineCompoundBuilds, Mass, RigidBody, StableId,
 };
 
 use compounds_support::{
@@ -362,6 +364,100 @@ fn law_8_an_all_failed_batch_changes_nothing_and_wakes_nothing() {
         .map(|hit| (hit.body, hit.collider));
         assert_eq!(hit, Some((parent, Some(child))), "c{k} stays in the parent");
     }
+}
+
+#[test]
+fn law_8_a_committed_batch_wakes_the_parents_neighbours() {
+    const LATENCY: u32 = 3;
+    // Members at x = 0, -3, -6 and the detach of x = -6. The sleeper rests on a kept member, or on
+    // the detached piece when it leaves as a static body: a dynamic or kinematic piece under the
+    // sleeper would wake it by contact whatever the parent does.
+    let scenes = [
+        ("on a kept member", 0.0, RigidBody::Dynamic),
+        ("on the piece detached as static", -6.0, RigidBody::Static),
+    ];
+    let awake = |app: &App, id: BodyId| {
+        support::native(app, id)
+            .expect("GATE broken: the sleeper is native")
+            .active
+    };
+    let mut red = Vec::new();
+    for substeps in SUBSTEPS {
+        for marked in [false, true] {
+            for (on, x, motion) in scenes {
+                let what = format!("substeps {substeps}, marked {marked}, sleeper {on}");
+                let mut app = app_with(LATENCY, true, substeps);
+                tick(&mut app);
+                let world = app.world_mut();
+                let mut root = world.spawn((RigidBody::Static, Transform::IDENTITY));
+                if marked {
+                    root.insert(InlineCompoundBuilds);
+                }
+                let root = root.id();
+                let m =
+                    [0.0, -3.0, -6.0].map(|x| world.spawn((cube(0.5), at(x), ChildOf(root))).id());
+                // A far slab at x = 20, out of the parent's reach.
+                world.spawn((RigidBody::Static, cube(0.5), at(20.0)));
+                until_body(&mut app, root, 2 * LATENCY + 2);
+                let [near, far] = [x, 20.0].map(|x| {
+                    let entity = app
+                        .world_mut()
+                        .spawn((
+                            RigidBody::Dynamic,
+                            cube(0.25),
+                            Transform::from_xyz(x, 0.75, 0.0),
+                        ))
+                        .id();
+                    until_body(&mut app, entity, 2 * LATENCY + 2)
+                });
+                let mut asleep = false;
+                for _ in 0..600 {
+                    tick(&mut app);
+                    if !awake(&app, near) && !awake(&app, far) {
+                        asleep = true;
+                        break;
+                    }
+                }
+                assert!(
+                    asleep,
+                    "GATE broken: {what}: the sleepers never fell asleep"
+                );
+
+                app.world_mut()
+                    .commands()
+                    .entity(m[2])
+                    .queue(DetachCollider { motion });
+                // Per tick until the commit: whether the sleeper is awake; then whether it is
+                // awake in the commit tick. The far sleeper is watched over the whole window.
+                let (mut early, mut at_commit, mut far_woke) = (false, None, false);
+                for _ in 0..2 * LATENCY + 2 {
+                    tick(&mut app);
+                    far_woke |= awake(&app, far);
+                    if at_commit.is_none() {
+                        if support::body_of(&mut app, m[2]).is_some() {
+                            at_commit = Some(awake(&app, near));
+                        } else {
+                            early |= awake(&app, near);
+                        }
+                    }
+                }
+                let failed = failures(&app);
+                if at_commit.is_none() || !failed.is_empty() {
+                    red.push(format!("{what}: the detach did not commit: {failed:?}"));
+                }
+                if early {
+                    red.push(format!("{what}: the sleeper woke before the commit"));
+                }
+                if at_commit == Some(false) {
+                    red.push(format!("{what}: the sleeper is asleep in the commit tick"));
+                }
+                if far_woke {
+                    red.push(format!("{what}: the far sleeper woke"));
+                }
+            }
+        }
+    }
+    assert!(red.is_empty(), "{red:#?}");
 }
 
 #[test]
