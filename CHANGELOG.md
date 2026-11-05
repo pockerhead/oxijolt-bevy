@@ -59,8 +59,28 @@ All notable changes to this crate are documented here. The format follows
 - `SpatialQueryError::DespawnedChildHit` is removed: `SpatialQuery::cast_shape` now skips a despawned compound
   child whose rebuild has not landed and returns the hit behind it, as the other queries do (see Changed).
   `SpatialQueryError` is `#[non_exhaustive]`.
+- `PhysicsSystems` has a new variant `Characters`, between `SyncToPhysics` and `Step`, present with and without
+  the `character` feature (an empty set without it). `PhysicsSystems` is not `#[non_exhaustive]`, so an
+  exhaustive `match` on it needs the new arm.
 
 ### Added
+
+- Feature `character` (opt-in): virtual characters, Jolt's `CharacterVirtual`. `CharacterController` (creation
+  settings with Jolt's defaults, read at creation; only the penetration recovery speed applies live) makes a
+  root entity with a primitive `Collider` and no `RigidBody` own one native character, created and removed in
+  `Prepare`. Inputs `CharacterVelocity` (m/s, no plugin gravity), `CharacterUpdateSettings` (stick to floor,
+  walk stairs) and `CharacterFilter` (object layers, excluded entities); a changed `Transform` or `Teleport`
+  teleports, also on paused ticks. Output `CharacterStatus`: ground state, normal, position, velocity, the
+  ground as `CharacterGround` (entity, collider entity, inner body owner, object layer) and the contacts as
+  `CharacterContact`s, decoded at the update. An optional kinematic inner body in a chosen object layer.
+  Characters are updated in `StableId`-then-spawn order and interpolate with `PhysicsInterpolation`.
+- Character messages and errors: `CharacterCreationFailed` with `CharacterCreationError`,
+  `CharacterInputRejected` with `CharacterInputError`, `CharacterLiveChangeUnsupported` with `CharacterChange`;
+  each reported once per value.
+- `JoltEntities::character_of` and `entity_of_character` (feature `character`); `OwnershipReport` lists
+  untracked, missing and pending characters, live characters without a handle and handles without a live
+  record; `JoltDiagnostics::duplicate_character_stable_ids`.
+- The `character` example (`cargo run --example character --features character`).
 
 - `JoltSettings::with_layers` sets the collision layer table (broad-phase layers, object layers, enabled
   pairs); an invalid table is `JoltInitError::World(WorldError::InvalidLayers(_))`.

@@ -156,6 +156,12 @@ pub fn build(request: &Request) -> App {
         app.add_observer(|on: On<Add<RigidBody>>, mut commands: Commands| {
             commands.entity(on.entity).try_insert(PhysicsInterpolation);
         });
+        #[cfg(feature = "character")]
+        app.add_observer(
+            |on: On<Add<oxijolt_bevy::CharacterController>>, mut commands: Commands| {
+                commands.entity(on.entity).try_insert(PhysicsInterpolation);
+            },
+        );
     }
     scenes::install(&mut app, request);
     app
@@ -296,6 +302,7 @@ fn record(
     interpolated: Query<(Entity, &Transform), With<PhysicsInterpolation>>,
     mut poses: ResMut<TickPoses>,
     samples: Option<ResMut<queries::QuerySamples>>,
+    #[cfg(feature = "character")] statuses: Query<&oxijolt_bevy::CharacterStatus>,
 ) {
     poses.0 = interpolated
         .iter()
@@ -346,16 +353,74 @@ fn record(
     let queries = samples.map_or_else(Vec::new, |mut samples| {
         queries::digest(std::mem::take(&mut samples.0), &recording.meta)
     });
+    #[cfg(feature = "character")]
+    let characters = record_characters(&labelled, &bodies, &world, &statuses);
+    #[cfg(not(feature = "character"))]
+    let characters = Vec::new();
     recording.ticks.push(TickDigest {
         step,
         bodies: digests,
         events,
         joints: joint_digests,
         queries,
+        characters,
     });
     recording.meta.frames.push((step, frames.0));
     recording.meta.labels.push((step, labels));
     recording.meta.joint_labels.push((step, joint_labels));
+}
+
+/// Every native character after a tick, by raw id: its state bytes hashed, its inner body, and
+/// its ground and contacts as labels of the colliders (or of the character whose inner body it is).
+#[cfg(feature = "character")]
+fn record_characters(
+    labelled: &Query<(Entity, &Label)>,
+    bodies: &JoltEntities,
+    world: &JoltWorld,
+    statuses: &Query<&oxijolt_bevy::CharacterStatus>,
+) -> Vec<super::CharacterDigest> {
+    use super::characters::{INNER_BODY, NO_LABEL, fnv1a};
+    let label = |entity: Option<Entity>| {
+        entity
+            .and_then(|entity| labelled.get(entity).ok())
+            .map_or(NO_LABEL, |(_, label)| label.0)
+    };
+    let word = |collider: Option<Entity>, inner_body_of: Option<Entity>| match inner_body_of {
+        Some(owner) => match label(Some(owner)) {
+            NO_LABEL => NO_LABEL,
+            owner => INNER_BODY + owner,
+        },
+        None => label(collider),
+    };
+    let mut ids: Vec<_> = world.character_ids().collect();
+    ids.sort_by_key(|id| id.to_raw());
+    ids.into_iter()
+        .filter_map(|id| {
+            let character = world.character(id).ok()?;
+            let status = bodies
+                .entity_of_character(id)
+                .and_then(|entity| statuses.get(entity).ok());
+            let (ground, contacts) = status.map_or((NO_LABEL, Vec::new()), |status| {
+                (
+                    status
+                        .ground()
+                        .map_or(NO_LABEL, |g| word(g.collider, g.inner_body_of)),
+                    status
+                        .contacts()
+                        .iter()
+                        .map(|c| word(c.collider, c.inner_body_of))
+                        .collect(),
+                )
+            });
+            Some(super::CharacterDigest {
+                raw: id.to_raw(),
+                state: fnv1a(&character.save_state().to_bytes()),
+                inner: character.inner_body().map_or(0, |body| body.to_raw()),
+                ground,
+                contacts,
+            })
+        })
+        .collect()
 }
 
 /// Builds and runs `request`, then collects its report.

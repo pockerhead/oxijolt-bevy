@@ -337,6 +337,7 @@ mod tests {
 
     fn report() -> Report {
         let tick = |step: u64, queries: Vec<QueryDigest>| TickDigest {
+            characters: Vec::new(),
             step,
             bodies: Vec::new(),
             events: Vec::new(),

@@ -1,7 +1,10 @@
 //! Opt-in interpolation of rendered body poses between the last two physics ticks (ADR 0001, D7).
 
+use bevy::ecs::change_detection::Mut;
 use bevy::ecs::component::Component;
 use bevy::ecs::lifecycle::HookContext;
+#[cfg(feature = "character")]
+use bevy::ecs::query::Without;
 use bevy::ecs::query::{Has, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Query, Res, ResMut};
@@ -11,7 +14,11 @@ use bevy::math::{Quat, Vec3};
 use bevy::time::{Fixed, Time};
 use bevy::transform::components::Transform;
 use oxijolt::BodyId;
+#[cfg(feature = "character")]
+use oxijolt::CharacterId;
 
+#[cfg(feature = "character")]
+use crate::character::components::{CharacterHandle, CharacterSync};
 use crate::components::Teleport;
 use crate::engine::Engine;
 use crate::ownership::{BodyHandle, BodySync};
@@ -43,6 +50,12 @@ use crate::schedule::{PhysicsPaused, StepConfig, TickPlan};
 /// - On a compound root the parts follow through Bevy's transform propagation. On a compound
 ///   member, which has no body of its own, the marker does nothing until the member is detached to
 ///   its own body. Detached bodies do not inherit the marker: add it to the detach destination.
+/// - On a character (feature `character`) the history moves on every executed tick, with the
+///   cached pose when the tick did not update the character (a hold, a refused update), so a
+///   still character renders still; an accepted teleport resets it. A turn (a `Transform` write
+///   of the rotation alone) is an input like a kinematic target and keeps the history: the
+///   rotation is eased from the last pose; on a tick that does not shift the history (a pause)
+///   the turn replaces the rotation of both poses and the translation keeps easing.
 /// - Removing the marker puts the authoritative pose back at once over an eased `Transform`; a user
 ///   write stays.
 ///
@@ -89,14 +102,25 @@ pub struct PhysicsInterpolation;
 /// Translation and rotation bits.
 type PoseBits = ([u32; 3], [u32; 4]);
 
+/// The native object whose pose an interpolation history follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoseSource {
+    Body(BodyId),
+    #[cfg(feature = "character")]
+    Character(CharacterId),
+}
+
 /// The interpolation history of one entity.
 #[derive(Component, Debug, Default)]
 #[component(clone_behavior = Ignore)]
 pub(crate) struct InterpolationState {
-    /// The body the history belongs to; `None` while there is no valid history.
-    body: Option<BodyId>,
-    /// The `BodySync::pose_generation` seen at the last reset.
+    /// The body or character the history belongs to; `None` while there is no valid history.
+    source: Option<PoseSource>,
+    /// The `pose_generation` of the body's or character's cache seen at the last reset.
     generation: u64,
+    /// A character's `CharacterSync::updated_tick` at the last reset or shift.
+    #[cfg(feature = "character")]
+    updated: u64,
     /// The pose of the tick before `curr`.
     prev: (Vec3, Quat),
     /// The pose of the last tick; its bits equal the body's cache whenever the history is valid.
@@ -177,7 +201,13 @@ type RestoreQuery<'w, 's> = Query<
     With<PhysicsInterpolation>,
 >;
 
-/// The opted-in entities as reconcile sees them.
+/// Entities that are not characters (every entity without the `character` feature).
+#[cfg(feature = "character")]
+type NotCharacter = Without<CharacterHandle>;
+#[cfg(not(feature = "character"))]
+type NotCharacter = ();
+
+/// The opted-in entities that are not characters as reconcile sees them.
 type ReconcileQuery<'w, 's> = Query<
     'w,
     's,
@@ -186,7 +216,7 @@ type ReconcileQuery<'w, 's> = Query<
         Option<&'static BodySync>,
         &'static mut InterpolationState,
     ),
-    With<PhysicsInterpolation>,
+    (With<PhysicsInterpolation>, NotCharacter),
 >;
 
 /// The opted-in bodies as ease sees them.
@@ -200,7 +230,35 @@ type EaseQuery<'w, 's> = Query<
         &'static mut InterpolationState,
         Has<Teleport>,
     ),
-    With<PhysicsInterpolation>,
+    (With<PhysicsInterpolation>, NotCharacter),
+>;
+
+/// The opted-in characters as reconcile sees them.
+#[cfg(feature = "character")]
+type CharacterReconcileQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static CharacterHandle,
+        &'static CharacterSync,
+        &'static mut InterpolationState,
+    ),
+    (With<PhysicsInterpolation>, Without<BodyHandle>),
+>;
+
+/// The opted-in characters as ease sees them.
+#[cfg(feature = "character")]
+type CharacterEaseQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static CharacterHandle,
+        &'static CharacterSync,
+        &'static mut Transform,
+        &'static mut InterpolationState,
+        Has<Teleport>,
+    ),
+    (With<PhysicsInterpolation>, Without<BodyHandle>),
 >;
 
 /// `RunFixedMainLoopSystems::BeforeFixedMainLoop`: a `Transform` that still holds the eased bits
@@ -222,30 +280,56 @@ pub(crate) fn restore_interpolated(mut bodies: RestoreQuery) {
     }
 }
 
-/// `SyncFromPhysics`, on every fixed tick: resets the history of a new body or of an accepted pose
-/// write, and shifts it on every executed tick, also for bodies that did not move.
+/// `SyncFromPhysics`, on every fixed tick: resets the history of a new body or character or of an
+/// accepted pose write, and shifts it on every executed tick, also for bodies and characters that
+/// did not move (a held character, a refused update), so a still pose renders still. A character
+/// also shifts after an update on a tick whose step did not run; one tick shifts at most once. A
+/// character's turn is no reset; on a tick without a shift it replaces both history rotations.
 pub(crate) fn reconcile_interpolation(
     plan: Res<TickPlan>,
     mut clock: ResMut<InterpolationClock>,
     mut states: ReconcileQuery,
+    #[cfg(feature = "character")] mut characters: CharacterReconcileQuery,
 ) {
     let _span = info_span!("oxijolt_bevy_interpolation_reconcile").entered();
     clock.last_tick_executed = plan.executed;
     for (handle, sync, mut state) in &mut states {
         let (Some(handle), Some(sync)) = (handle, sync) else {
-            state.body = None;
+            state.source = None;
             state.rendered = None;
             continue;
         };
         let pose = pose_from_bits((sync.translation, sync.rotation));
-        if state.body != Some(handle.0) || state.generation != sync.pose_generation {
-            state.body = Some(handle.0);
+        let source = Some(PoseSource::Body(handle.0));
+        if state.source != source || state.generation != sync.pose_generation {
+            state.source = source;
             state.generation = sync.pose_generation;
             state.prev = pose;
             state.curr = pose;
         } else if plan.executed {
             state.prev = state.curr;
             state.curr = pose;
+        }
+    }
+    #[cfg(feature = "character")]
+    for (handle, sync, mut state) in &mut characters {
+        let pose = pose_from_bits((sync.translation, sync.rotation));
+        let source = Some(PoseSource::Character(handle.0));
+        if state.source != source || state.generation != sync.pose_generation {
+            state.source = source;
+            state.generation = sync.pose_generation;
+            state.updated = sync.updated_tick;
+            state.prev = pose;
+            state.curr = pose;
+        } else if plan.executed || sync.updated_tick != state.updated {
+            state.updated = sync.updated_tick;
+            state.prev = state.curr;
+            state.curr = pose;
+        } else if pose_bits(state.curr).1 != sync.rotation {
+            // A turn on a tick without a shift (a pause): it replaces the rotation of both poses,
+            // so the restore keeps it and the translation still eases.
+            state.prev.1 = pose.1;
+            state.curr.1 = pose.1;
         }
     }
 }
@@ -261,6 +345,7 @@ pub(crate) fn ease_interpolated(
     config: Res<StepConfig>,
     mut clock: ResMut<InterpolationClock>,
     mut bodies: EaseQuery,
+    #[cfg(feature = "character")] mut characters: CharacterEaseQuery,
 ) {
     let _span = info_span!("oxijolt_bevy_interpolation_ease").entered();
     let next_tick_steps =
@@ -272,21 +357,40 @@ pub(crate) fn ease_interpolated(
         clock.alpha
     };
     for (handle, sync, mut transform, mut state, teleport) in &mut bodies {
-        state.rendered = None;
-        if state.body != Some(handle.0)
-            || teleport
-            || transform_bits(&transform) != (sync.translation, sync.rotation)
-        {
-            continue;
-        }
-        let blend = blend_pose(state.prev, state.curr, alpha);
-        let blend_bits = pose_bits(blend);
-        if blend_bits == pose_bits(state.curr) {
-            continue;
-        }
-        set_pose(&mut transform, blend);
-        state.rendered = Some(blend_bits);
+        let source = PoseSource::Body(handle.0);
+        let cache = (sync.translation, sync.rotation);
+        ease_one(source, cache, &mut transform, &mut state, teleport, alpha);
     }
+    #[cfg(feature = "character")]
+    for (handle, sync, mut transform, mut state, teleport) in &mut characters {
+        let source = PoseSource::Character(handle.0);
+        let cache = (sync.translation, sync.rotation);
+        ease_one(source, cache, &mut transform, &mut state, teleport, alpha);
+    }
+}
+
+/// Writes the eased pose of one entity whose history follows `source` and whose `Transform` still
+/// holds `cache`, the authoritative pose bits.
+fn ease_one(
+    source: PoseSource,
+    cache: PoseBits,
+    transform: &mut Mut<Transform>,
+    state: &mut InterpolationState,
+    teleport: bool,
+    alpha: f32,
+) {
+    state.rendered = None;
+    // Read through `Deref`: only an actual write may mark the `Transform` changed.
+    if state.source != Some(source) || teleport || transform_bits(transform) != cache {
+        return;
+    }
+    let blend = blend_pose(state.prev, state.curr, alpha);
+    let blend_bits = pose_bits(blend);
+    if blend_bits == pose_bits(state.curr) {
+        return;
+    }
+    set_pose(transform, blend);
+    state.rendered = Some(blend_bits);
 }
 
 /// `on_remove` of [`PhysicsInterpolation`]: a pending render is undone, and the history goes so a

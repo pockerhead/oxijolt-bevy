@@ -152,6 +152,33 @@
 //! `collision_events` example reads a start's impulse estimate, finds its native record in
 //! [`StepEvents`] and shows the start synthesized by a mid-contact opt-in.
 //!
+//! # Characters
+//!
+//! With the `character` feature, `CharacterController` makes an entity a virtual character
+//! (Jolt's `CharacterVirtual`): a root entity with a primitive [`Collider`] and no [`RigidBody`],
+//! moved by its `CharacterVelocity` with collision queries in [`PhysicsSystems::Characters`],
+//! sliding along what it hits, stepping up stairs and sticking to the floor. The plugin adds no
+//! gravity to it.
+//!
+//! - The native character is created and removed in [`PhysicsSystems::Prepare`]: removals after
+//!   the body removals, creations after the bodies and detaches, in [`StableId`]-then-spawn order.
+//!   Failures are `CharacterCreationFailed` messages, one per distinct inputs.
+//! - `CharacterStatus` holds the ground and the contacts as entities, collider entities and
+//!   object layers, decoded when the update found them. `CharacterFilter` chooses the object
+//!   layers it collides with and the entities it passes through.
+//! - A character pushes dynamic bodies with at most its `max_strength`; static and kinematic
+//!   bodies block it. An optional kinematic `inner_body` lets bodies collide with it.
+//! - Despawning the entity or removing `CharacterController` removes the native character at
+//!   the next executed `Prepare`. A collider child with a controller is no compound member.
+//! - On every tick that steps, each character is updated once with its `CharacterVelocity`, in
+//!   [`StableId`]-then-spawn order, and the result is written to its `Transform`. On every tick,
+//!   also a paused one, a changed translation or a [`Teleport`] teleports it, a changed rotation
+//!   turns it, and a character without `Transform` or `Collider`, or with a parent, is held.
+//!   Creation-only settings changed live are reported as `CharacterLiveChangeUnsupported`, refused
+//!   inputs as `CharacterInputRejected`, each once per value.
+//! - [`PhysicsInterpolation`] eases characters too. The `character` example walks one over
+//!   stairs, a rubble heap and debris.
+//!
 //! # Job systems
 //!
 //! [`JoltSettings::with_jobs`] chooses where Jolt runs its jobs. The default [`JobSystemChoice`] is
@@ -170,10 +197,15 @@
 //!   Without it, results are deterministic only for the same binary and the same inputs; equal
 //!   results across platforms come only with this feature.
 //! - `debug-renderer`: collider wireframes as line data.
+//!
+//! One feature is the plugin's own: `character` adds the virtual characters (see
+//! [Characters](#characters)).
 
 mod engine;
 
 mod breakables;
+#[cfg(feature = "character")]
+mod character;
 mod components;
 mod compound_sync;
 mod compounds;
@@ -202,6 +234,18 @@ mod systems;
 /// Breakable fixed joints and their messages.
 pub use breakables::{
     BreakableJoint, BreakableJointError, BreakableJointRejected, JointBroken, UnsupportedBreakable,
+};
+/// Virtual characters: the controller, its inputs and outputs, and their failures.
+#[cfg(feature = "character")]
+pub use character::components::{
+    CharacterContact, CharacterController, CharacterFilter, CharacterGround, CharacterStatus,
+    CharacterUpdateSettings, CharacterVelocity,
+};
+/// The typed failures of characters.
+#[cfg(feature = "character")]
+pub use character::errors::{
+    CharacterChange, CharacterCreationError, CharacterCreationFailed, CharacterInputError,
+    CharacterInputRejected, CharacterLiveChangeUnsupported,
 };
 /// The components bodies are authored and controlled with.
 pub use components::{

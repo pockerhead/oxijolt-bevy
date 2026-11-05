@@ -45,6 +45,10 @@ pub enum PhysicsSystems {
     Prepare,
     /// User inputs to Jolt.
     SyncToPhysics,
+    /// Moves characters before the step; on paused ticks only teleports and holds; empty without
+    /// the `character` feature. A system that writes `CharacterVelocity` before it takes effect in
+    /// the same tick.
+    Characters,
     /// The native step.
     Step,
     /// Native state back to the components.

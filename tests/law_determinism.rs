@@ -21,9 +21,9 @@ mod determinism;
 mod support;
 
 use determinism::{
-    BodyDigest, CHILD_ENV, Diag, EventDigest, Jobs, JointDigest, Metadata, OUT_ENV, Precision,
-    Probe, Report, Request, Scene, TickDigest, events, first_divergence, record, run_child,
-    run_child_with_filter, scenes,
+    BodyDigest, CHILD_ENV, CharacterDigest, Diag, EventDigest, Jobs, JointDigest, Metadata,
+    OUT_ENV, Precision, Probe, Report, Request, Scene, TickDigest, events, first_divergence,
+    record, run_child, run_child_with_filter, scenes,
 };
 use oxijolt_bevy::JobSystemChoice;
 
@@ -172,6 +172,56 @@ fn law_4_matrix_covers_every_row_once() {
         offsets.len(),
         "an offset repeats within a scene"
     );
+}
+
+/// The characters scene, kept out of [`Scene::ALL`]: the same twelve compared rows per substeps
+/// group, no control row, every offset distinct.
+#[cfg(feature = "character")]
+#[test]
+fn law_4_characters_matrix_covers_every_row_once() {
+    let scene = Scene::Characters;
+    assert!(!Scene::ALL.contains(&scene));
+    assert_eq!(Scene::parse("characters"), Some(scene));
+    let mut offsets = Vec::new();
+    for substeps in SUBSTEPS {
+        let rows = compared_rows(scene, substeps);
+        assert_eq!(rows.len(), 12);
+        assert!(rows[0].jobs == Jobs::Pool1 && rows[0].chunk == 1 && !rows[0].interpolate);
+        let mut configs: Vec<_> = rows
+            .iter()
+            .map(|r| (r.jobs.name(), r.chunk, r.interpolate))
+            .collect();
+        configs.sort_unstable();
+        configs.dedup();
+        assert_eq!(configs.len(), 12, "a row repeats");
+        let on: Vec<_> = rows
+            .iter()
+            .filter(|r| r.interpolate)
+            .map(|r| (r.jobs, r.chunk))
+            .collect();
+        assert_eq!(on, [(Jobs::Pool1, 1), (Jobs::Pool4, 7)]);
+        assert!(rows.iter().all(|r| r.substeps == substeps && !r.perturb));
+        assert!(control_row(scene, substeps).is_none());
+        // Both offset parities: the scene flips the entity order of two characters by it.
+        assert!(
+            rows.iter().any(|r| r.offset.is_multiple_of(2))
+                && rows.iter().any(|r| !r.offset.is_multiple_of(2))
+        );
+        offsets.extend(rows.iter().map(|r| r.offset));
+    }
+    let mut unique = offsets.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), offsets.len(), "an offset repeats");
+}
+
+/// Law 4 on the characters scene, at 1 and 2 collision steps.
+#[cfg(feature = "character")]
+#[test]
+fn law_4_characters_digests_are_equal_across_jobs_and_chunks() {
+    for substeps in SUBSTEPS {
+        law_4_group(Scene::Characters, substeps);
+    }
 }
 
 #[test]
@@ -475,6 +525,22 @@ fn sample_report() -> Report {
                     sample_joint(2, determinism::joints::GEAR, false, 20),
                 ],
                 queries: Vec::new(),
+                characters: vec![
+                    CharacterDigest {
+                        raw: 1,
+                        state: 0x0123_4567_89ab_cdef,
+                        inner: 0x0080_0002,
+                        ground: 7,
+                        contacts: vec![7, determinism::characters::INNER_BODY],
+                    },
+                    CharacterDigest {
+                        raw: 2,
+                        state: 5,
+                        inner: 0,
+                        ground: determinism::characters::NO_LABEL,
+                        contacts: Vec::new(),
+                    },
+                ],
             },
             TickDigest {
                 step: 2,
@@ -482,6 +548,7 @@ fn sample_report() -> Report {
                 events: vec![batch, end, start, broken, sample_broken(4, 750.0, 2)],
                 joints: vec![sample_joint(2, determinism::joints::GEAR, true, 30)],
                 queries: Vec::new(),
+                characters: Vec::new(),
             },
         ],
         meta: Metadata {
@@ -530,7 +597,7 @@ fn sample_report() -> Report {
 
 #[test]
 fn law4_requests_round_trip_or_are_rejected() {
-    for scene in Scene::ALL {
+    for scene in Scene::every() {
         for jobs in Jobs::ALL {
             for chunk in [1, 7] {
                 for perturb in [false, true] {
@@ -614,8 +681,20 @@ fn law4_reports_are_validated_strictly() {
     };
     let cases = [
         ("empty report", String::new()),
-        ("wrong magic", replace("law4 8\n", "law5 8\n")),
-        ("wrong protocol", replace("law4 8\n", "law4 7\n")),
+        ("wrong magic", replace("law4 9\n", "law5 9\n")),
+        ("wrong protocol", replace("law4 9\n", "law4 8\n")),
+        (
+            "tick header without characters",
+            replace("tick 1 2 5 2 0 2\n", "tick 1 2 5 2 0\n"),
+        ),
+        (
+            "character count too high",
+            replace("tick 1 2 5 2 0 2\n", "tick 1 2 5 2 0 3\n"),
+        ),
+        (
+            "unsorted character raw ids",
+            replace("character 00000002", "character 00000001"),
+        ),
         (
             "bad request substeps",
             replace("single,7,12,0,2,1", "single,7,12,0,3,1"),
@@ -912,6 +991,11 @@ fn law4_equality_ignores_metadata_and_sees_one_physics_field() {
         divergence.contains("tick 2") && divergence.contains("event count"),
         "{divergence}"
     );
+
+    let mut other = sample_report();
+    other.ticks[0].characters[0].state ^= 1;
+    let divergence = first_divergence(&reference, &other).expect("one character state bit");
+    assert!(divergence.contains("tick 1") && divergence.contains("character 00000001"));
 
     let mut other = sample_report();
     other.ticks.pop();

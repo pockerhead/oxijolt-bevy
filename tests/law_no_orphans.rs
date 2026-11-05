@@ -783,3 +783,109 @@ fn missing_creation_inputs_follow_both_pauses() -> TestResult {
     assert_eq!(body_count(&app), 0);
     Ok(())
 }
+
+/// Characters in seeded sequences: spawn (with and without an inner body), despawn, controller
+/// removal and re-add, a `RigidBody` taking over, both pauses. After every update D5 holds with
+/// the character clauses, and the native characters are exactly the live handles.
+#[cfg(feature = "character")]
+#[test]
+fn seeded_character_sequences_keep_the_no_orphans_law() {
+    use oxijolt_bevy::{CharacterController, JoltEntities};
+
+    fn controller(inner: bool) -> CharacterController {
+        CharacterController::default()
+            .with_shape_offset(Vec3::new(0.0, 0.8, 0.0))
+            .with_inner_body(inner.then_some(oxijolt::ObjectLayer::MOVING))
+    }
+
+    fn live_handles(app: &mut App, entities: &[Entity]) -> usize {
+        let entities = entities.to_vec();
+        app.world_mut()
+            .run_system_once(move |map: JoltEntities| {
+                entities
+                    .iter()
+                    .filter(|&&e| map.character_of(e).is_some())
+                    .count()
+            })
+            .expect("JoltEntities is available")
+    }
+
+    let mut removals = 0u32;
+    let mut paused_removals = 0u32;
+    for seed in 1..=8u64 {
+        let mut app = law_app(JoltSettings::default());
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut entities: Vec<Entity> = Vec::new();
+        let mut virtual_paused = false;
+        let mut physics_paused = false;
+        for i in 0..80u32 {
+            let op = if i < 4 { i as usize } else { rng.below(10) };
+            match op {
+                0..=2 => {
+                    let at = Vec3::new(2.0 * i as f32, 1.0, 0.0);
+                    let entity = app
+                        .world_mut()
+                        .spawn((
+                            controller(op == 1),
+                            Collider::capsule(0.5, 0.3).expect("valid capsule"),
+                            Transform::from_translation(at),
+                        ))
+                        .id();
+                    entities.push(entity);
+                }
+                3 | 4 if !entities.is_empty() => {
+                    let entity = entities.swap_remove(rng.below(entities.len()));
+                    if live_handles(&mut app, &[entity]) == 1 {
+                        removals += 1;
+                        paused_removals += u32::from(virtual_paused);
+                    }
+                    app.world_mut().despawn(entity);
+                }
+                5 if !entities.is_empty() => {
+                    let entity = entities[rng.below(entities.len())];
+                    let mut entity = app.world_mut().entity_mut(entity);
+                    if entity.contains::<CharacterController>() {
+                        entity.remove::<CharacterController>();
+                    } else {
+                        entity.insert(controller(rng.below(2) == 0));
+                    }
+                }
+                6 if !entities.is_empty() => {
+                    let entity = entities[rng.below(entities.len())];
+                    let mut entity = app.world_mut().entity_mut(entity);
+                    if entity.contains::<RigidBody>() {
+                        entity.remove::<RigidBody>();
+                    } else {
+                        entity.insert(RigidBody::Kinematic);
+                    }
+                }
+                7 => {
+                    virtual_paused = !virtual_paused;
+                    set_virtual_paused(&mut app, virtual_paused);
+                }
+                8 => {
+                    physics_paused = !physics_paused;
+                    app.insert_resource(PhysicsPaused(physics_paused));
+                }
+                _ => {
+                    let k = [0, 1, 3][rng.below(3)];
+                    step(&mut app, k, if virtual_paused { 0 } else { u64::from(k) });
+                    if !virtual_paused && k > 0 {
+                        let native = app.world().resource::<JoltWorld>().character_count();
+                        let live = live_handles(&mut app, &entities);
+                        assert_eq!(native as usize, live, "seed {seed}, op {i}");
+                    }
+                }
+            }
+        }
+        set_virtual_paused(&mut app, false);
+        app.insert_resource(PhysicsPaused(false));
+        step(&mut app, 1, 1);
+        assert!(settled(&mut app), "seed {seed}: not settled at the end");
+    }
+    assert!(removals >= 10, "GATE broken: {removals} live despawns");
+    assert!(
+        paused_removals >= 2,
+        "GATE broken: {paused_removals} despawns while virtual-paused"
+    );
+}

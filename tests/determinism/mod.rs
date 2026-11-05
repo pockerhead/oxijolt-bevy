@@ -5,6 +5,7 @@
 //! own process. Only [`TickDigest`]s enter equality; [`Metadata`] (frames, labels, entity bits,
 //! probes, diagnostics) is recorded beside them for the parent's protocol and power checks.
 
+pub mod characters;
 mod codec;
 pub mod events;
 pub mod joints;
@@ -12,6 +13,7 @@ pub mod queries;
 pub mod record;
 pub mod scenes;
 
+pub use characters::CharacterDigest;
 pub use events::EventDigest;
 pub use joints::JointDigest;
 pub use queries::QueryDigest;
@@ -30,7 +32,7 @@ pub const CHILD_ENV: &str = "OXIJOLT_BEVY_LAW4_REQUEST";
 pub const OUT_ENV: &str = "OXIJOLT_BEVY_LAW4_OUT";
 
 /// The report format version.
-pub const PROTOCOL: u32 = 8;
+pub const PROTOCOL: u32 = 9;
 
 /// The ignored test that runs one request in a child process.
 pub const CHILD_TEST: &str = "law4_child";
@@ -55,6 +57,9 @@ pub enum Scene {
     Hulls,
     Queries,
     InlineCompounds,
+    /// Characters (feature `character`): kept out of [`Scene::ALL`], run by its own law test.
+    #[cfg(feature = "character")]
+    Characters,
 }
 
 impl Scene {
@@ -92,11 +97,25 @@ impl Scene {
             Scene::Hulls => "hulls",
             Scene::Queries => "queries",
             Scene::InlineCompounds => "inline_compounds",
+            #[cfg(feature = "character")]
+            Scene::Characters => "characters",
         }
     }
 
+    /// Every scene this binary can run: [`Scene::ALL`] and, with the `character` feature,
+    /// [`Scene::Characters`].
+    pub fn every() -> Vec<Scene> {
+        #[allow(unused_mut, reason = "extended only with the character feature")]
+        let mut scenes = Scene::ALL.to_vec();
+        #[cfg(feature = "character")]
+        scenes.push(Scene::Characters);
+        scenes
+    }
+
     pub fn parse(name: &str) -> Option<Scene> {
-        Scene::ALL.into_iter().find(|scene| scene.name() == name)
+        Scene::every()
+            .into_iter()
+            .find(|scene| scene.name() == name)
     }
 
     /// The physics ticks a child runs: a multiple of 7 (both chunk sizes divide it), at most 420.
@@ -299,9 +318,10 @@ pub struct BodyDigest {
 /// Every live scene body after one tick, sorted by raw id, the tick's canonical event stream (its
 /// raw batches, then its `CollisionEnd`s, then its `CollisionStart`s, then its `JointBroken`s, each
 /// in message order),
-/// every live labelled joint, sorted by raw id, and the query scene's `SpatialQuery` results in
-/// probe order. With [`BodyDigest`], [`EventDigest`], [`JointDigest`] and [`QueryDigest`] the only
-/// equality data: no `Entity`, no `user_data`, no frame.
+/// every live labelled joint, sorted by raw id, the query scene's `SpatialQuery` results in
+/// probe order, and every native character, sorted by raw id. With [`BodyDigest`],
+/// [`EventDigest`], [`JointDigest`], [`QueryDigest`] and [`CharacterDigest`] the only equality
+/// data: no `Entity`, no `user_data`, no frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TickDigest {
     pub step: u64,
@@ -309,6 +329,7 @@ pub struct TickDigest {
     pub events: Vec<EventDigest>,
     pub joints: Vec<JointDigest>,
     pub queries: Vec<QueryDigest>,
+    pub characters: Vec<CharacterDigest>,
 }
 
 /// Diagnostics the plugin reported during a child run; every one is zero in a valid run, except the
@@ -529,6 +550,9 @@ pub fn first_divergence(reference: &Report, other: &Report) -> Option<String> {
             }
         }
         if let Some(divergence) = queries::divergence(step, &a.queries, &b.queries) {
+            return Some(divergence);
+        }
+        if let Some(divergence) = characters::divergence(step, &a.characters, &b.characters) {
             return Some(divergence);
         }
     }

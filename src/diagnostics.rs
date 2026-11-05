@@ -10,6 +10,8 @@ use bevy::ecs::message::Message;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::world::World;
 use bevy::math::Vec3;
+#[cfg(feature = "character")]
+use oxijolt::CharacterId;
 use oxijolt::{AnyConstraintId, BodyError, BodyId, ShapeError, StepError, StepReport};
 
 use crate::components::StableId;
@@ -65,6 +67,8 @@ pub struct JoltDiagnostics {
     pub(crate) detach_fallback_outputs: u64,
     pub(crate) hull_cooks: u64,
     pub(crate) late_hull_cooks: u64,
+    #[cfg(feature = "character")]
+    pub(crate) duplicate_character_stable_ids: Vec<(StableId, Vec<Entity>)>,
 }
 
 impl JoltDiagnostics {
@@ -228,6 +232,13 @@ impl JoltDiagnostics {
     /// entities in the spawn order they were created in.
     pub fn duplicate_joint_stable_ids(&self) -> &[(StableId, Vec<Entity>)] {
         &self.duplicate_joint_stable_ids
+    }
+
+    /// The stable identities shared by several characters of the last creation batch, each with
+    /// its entities in the spawn order they were created in.
+    #[cfg(feature = "character")]
+    pub fn duplicate_character_stable_ids(&self) -> &[(StableId, Vec<Entity>)] {
+        &self.duplicate_character_stable_ids
     }
 }
 
@@ -752,6 +763,21 @@ pub struct OwnershipReport {
     /// removal closure took whose native removal is blocked keeps its handle by design and is not
     /// listed.
     pub invalid_joint_handles: Vec<(Entity, AnyConstraintId)>,
+    /// Native characters the plugin has no record of.
+    #[cfg(feature = "character")]
+    pub untracked_characters: Vec<CharacterId>,
+    /// Character records whose native character is gone.
+    #[cfg(feature = "character")]
+    pub missing_characters: Vec<(Entity, CharacterId)>,
+    /// Live character records whose entity is dead or does not hold the matching handle.
+    #[cfg(feature = "character")]
+    pub live_characters_without_handle: Vec<(Entity, CharacterId)>,
+    /// Entities holding a character handle with no live record owned by them.
+    #[cfg(feature = "character")]
+    pub character_handles_without_live_record: Vec<(Entity, CharacterId)>,
+    /// Character records waiting for removal at the next `Prepare` (informational).
+    #[cfg(feature = "character")]
+    pub pending_characters: Vec<(Entity, CharacterId)>,
 }
 
 impl OwnershipReport {
@@ -769,11 +795,38 @@ impl OwnershipReport {
             && self.invalid_owners.is_empty()
             && self.live_joints_without_handle.is_empty()
             && self.invalid_joint_handles.is_empty()
+            && self.characters_consistent()
+    }
+
+    #[cfg(feature = "character")]
+    fn characters_consistent(&self) -> bool {
+        self.untracked_characters.is_empty()
+            && self.missing_characters.is_empty()
+            && self.live_characters_without_handle.is_empty()
+            && self.character_handles_without_live_record.is_empty()
+    }
+
+    #[cfg(not(feature = "character"))]
+    fn characters_consistent(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "character")]
+    fn characters_settled(&self) -> bool {
+        self.pending_characters.is_empty()
+    }
+
+    #[cfg(not(feature = "character"))]
+    fn characters_settled(&self) -> bool {
+        true
     }
 
     /// Consistent, and nothing is waiting for removal.
     pub fn is_settled(&self) -> bool {
-        self.is_consistent() && self.pending_bodies.is_empty() && self.pending_joints.is_empty()
+        self.is_consistent()
+            && self.pending_bodies.is_empty()
+            && self.pending_joints.is_empty()
+            && self.characters_settled()
     }
 }
 
@@ -811,6 +864,12 @@ pub fn ownership_report(world: &mut World) -> Option<OwnershipReport> {
         (engine.orphan_report(), (records, joint_records))
     };
     let (records, joint_records) = records;
+    #[cfg(feature = "character")]
+    let characters = crate::character::ownership::CharacterOrphans {
+        untracked: orphans.untracked_characters,
+        missing: orphans.missing_characters,
+        pending: orphans.pending_characters,
+    };
 
     let mut report = OwnershipReport {
         untracked_bodies: orphans.untracked_bodies,
@@ -863,6 +922,9 @@ pub fn ownership_report(world: &mut World) -> Option<OwnershipReport> {
             report.live_joints_without_handle.push((entity, id));
         }
     }
+
+    #[cfg(feature = "character")]
+    crate::character::ownership::check_characters(world, &mut report, characters);
 
     let mut handles = world.query::<(Entity, &BodyHandle)>();
     let mut joint_handles = world.query::<(Entity, &JointHandle)>();

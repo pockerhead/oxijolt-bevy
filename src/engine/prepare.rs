@@ -81,10 +81,12 @@ impl Engine {
     }
 
     /// Applies the queues natively: removals, body creations, compound shape commits, detach
-    /// transactions, then joint creations.
+    /// transactions, character creations, then joint creations.
     ///
     /// Removal takes the removal closure of the queued bodies and joints and runs it in tiers
-    /// (couplings, other constraints, bodies), each ascending by raw id. A failed removal keeps its
+    /// (couplings, other constraints, bodies, then characters), each ascending by raw id. Characters
+    /// are created after the detach transactions, in `(key, spawn)` order: an inner body takes a
+    /// `BodyId`, so both positions are physics state. A failed removal keeps its
     /// record waiting for removal and stays queued for the next prepare. Creation sorts each batch
     /// by `(key, spawn)` and creates bodies, then non-coupling joints, then couplings. Between the
     /// bodies and the joints, compound shape commits and detach transactions run, each in the
@@ -113,6 +115,8 @@ impl Engine {
         for &id in &plan.bodies {
             self.remove_body(id, &mut report);
         }
+        #[cfg(feature = "character")]
+        self.remove_characters(&mut report);
 
         let mut batch = mem::take(&mut self.body_queue);
         batch.sort_by_key(|r| (r.key, r.spawn));
@@ -128,6 +132,8 @@ impl Engine {
 
         self.commit_shapes(&mut report);
         self.run_detaches(&mut report);
+        #[cfg(feature = "character")]
+        self.create_characters(&mut report);
 
         let mut batch = mem::take(&mut self.joint_queue);
         batch.sort_by_key(|r| (r.key, r.spawn));
@@ -152,6 +158,10 @@ impl Engine {
                 .joints
                 .iter()
                 .any(|slot| slot.state == SlotState::PendingRemoval);
+        #[cfg(feature = "character")]
+        {
+            report.pending_after |= self.characters_pending();
+        }
 
         if mem::take(&mut self.statics_dirty) {
             let start = Instant::now();
@@ -206,6 +216,8 @@ impl Engine {
         report.missing_joints.sort_by_key(|(_, id)| id.to_raw());
         report.pending_bodies.sort_by_key(|(_, id)| id.to_raw());
         report.pending_joints.sort_by_key(|(_, id)| id.to_raw());
+        #[cfg(feature = "character")]
+        self.character_orphans(&mut report);
         report
     }
 

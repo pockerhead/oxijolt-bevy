@@ -15,6 +15,8 @@ use bevy::time::{Fixed, Time};
 use bevy::transform::components::Transform;
 use oxijolt::{BodySettings, Shape};
 
+#[cfg(feature = "character")]
+use crate::character::prepare::{CharacterQueries, apply_characters, queue_characters};
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, ShapeRef, StableId};
 use crate::compound_sync::CompoundRoot;
 use crate::convert::{quat_to_jolt, translation_to_jolt, vec3_to_jolt};
@@ -117,6 +119,7 @@ pub(crate) fn prepare(
     live_joints: &mut LiveJoints,
     (breakables, stale_breakables, solver_joints, stale_solver): JointOptionQueries<'_>,
     compound_queries: CompoundQueries<'_>,
+    #[cfg(feature = "character")] character_queries: CharacterQueries<'_>,
 ) -> Result {
     let _span = info_span!("oxijolt_bevy_prepare").entered();
     let paused = world.resource::<PhysicsPaused>().0;
@@ -225,6 +228,8 @@ pub(crate) fn prepare(
     record_waiting(world, waiting, physics_step, latency);
 
     let mut joints = gather_joints(world, joint_candidates, &compound.incoming);
+    #[cfg(feature = "character")]
+    let characters = queue_characters(world, character_queries);
 
     let report = {
         let mut jolt = world.resource_mut::<JoltWorld>();
@@ -275,6 +280,9 @@ pub(crate) fn prepare(
             }
         }
     }
+
+    #[cfg(feature = "character")]
+    apply_characters(world, characters, &report, physics_step);
 
     let compound_messages = apply_compound_outcomes(world, compound, &report);
 

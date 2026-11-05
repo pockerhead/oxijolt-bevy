@@ -600,6 +600,11 @@ pub struct ExternalImpulse(pub Vec3);
 /// [`BodyInputError::Pose`](crate::BodyInputError::Pose) and is retried once the `Transform`
 /// changes.
 ///
+/// On a character (feature `character`) the marker is consumed in
+/// [`PhysicsSystems::Characters`](crate::PhysicsSystems::Characters) instead, also on paused
+/// ticks, and teleports the character to its `Transform` pose; a refusal keeps the marker and is
+/// reported once as `CharacterInputError::Teleport`.
+///
 /// ```
 /// use bevy::prelude::*;
 /// use oxijolt_bevy::Teleport;

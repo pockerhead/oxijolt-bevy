@@ -15,6 +15,8 @@ EXPECTED_FEATURES = {
     "double-precision": ["oxijolt/double-precision"],
     "cross-platform-deterministic": ["oxijolt/cross-platform-deterministic"],
     "debug-renderer": ["oxijolt/debug-renderer"],
+    # A plugin module, not an oxijolt forward: oxijolt's `character` module is unconditional.
+    "character": [],
 }
 
 

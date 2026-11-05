@@ -109,7 +109,9 @@ jobs:
             law4_missing_child_output_is_gate_broken law4_jobs_select_their_job_system_choice \
             law_4_matrix_covers_every_row_once \
             determinism::queries::tests::law4_query_digests_round_trip_and_are_strict \
-            determinism::queries::tests::law4_query_divergence_names_the_query_field; do
+            determinism::queries::tests::law4_query_divergence_names_the_query_field \
+            determinism::characters::tests::law4_character_digests_round_trip_and_are_strict \
+            determinism::characters::tests::law4_character_divergence_names_the_field; do
             bash ci/exact-test.sh "$name" --test law_determinism || exit 1
           done
 
@@ -788,6 +790,71 @@ jobs:
 
       - name: Example spatial_queries
         run: cargo run --locked --example spatial_queries
+
+      - name: Clippy (character)
+        run: cargo clippy --locked --all-targets --features character -- -D warnings
+
+      - name: Check the library alone (character)
+        run: cargo check --locked --lib --features character
+
+      - name: Test (character)
+        run: cargo test --locked --features character
+
+      - name: Law 14 characters
+        run: |
+          for name in creation_order_is_key_order_whatever_the_queue_order removal_then_creation_in_one_prepare_reuses_body_indices_in_a_fixed_order \
+            inner_bodies_are_tracked_and_unrecorded_characters_are_reported creation_readback_stands_on_the_ground \
+            readback_names_the_current_revision_child walls_block_and_the_filter_lets_through_what_it_drops \
+            another_characters_inner_body_blocks_and_is_named a_refresh_failure_at_creation_keeps_the_character             a_teleport_refused_by_its_filter_leaves_the_pose_as_it_was \
+            native_failures_and_taken_owners_create_nothing characters_are_created_after_the_detach_transactions \
+            debris_on_an_inner_body_and_the_removal_raise_no_contact_issue; do
+            bash ci/exact-test.sh "engine::tests::characters::$name" --lib --features character || exit 1
+          done
+          for name in a_character_stands_on_the_ground_after_its_first_tick every_creation_error_is_typed \
+            a_full_world_refuses_the_inner_body a_component_added_before_the_plugin_has_no_spawn_order \
+            a_failure_is_reported_once_per_inputs_and_retried_after_a_change a_rigid_body_wins_until_it_is_removed \
+            a_rigid_body_added_to_a_live_character_replaces_it removing_the_controller_removes_the_character_and_leaves_the_collider_inert \
+            the_status_resets_when_the_controller_goes_or_a_rigid_body_replaces_it \
+            despawn_removes_the_character_at_the_next_executed_prepare a_controller_added_again_makes_a_new_character \
+            a_clone_gets_a_character_of_its_own shared_stable_ids_are_reported \
+            an_unknown_filter_layer_at_creation_keeps_the_character_and_is_reported_once a_character_child_of_a_body_root_is_not_root_and_no_member \
+            a_live_character_that_gains_a_body_parent_is_no_member a_member_that_gains_a_controller_leaves_the_compound_and_rejoins_without_it; do
+            bash ci/exact-test.sh "$name" --test law_characters_lifecycle --features character || exit 1
+          done
+          for name in the_velocity_drives_the_transform the_plugin_adds_no_gravity \
+            the_reported_velocity_is_the_commanded_one a_transform_change_teleports_and_a_turn_does_not_refresh \
+            a_refused_teleport_keeps_the_marker_and_is_reported_once a_teleport_refused_by_its_filter_is_retried_once_the_filter_changes             physics_paused_stops_motion_and_a_paused_clock_stops_everything \
+            zero_one_and_many_ticks_per_update_give_the_same_motion an_unknown_filter_layer_is_reported_once \
+            the_weight_limit_and_invalid_update_settings_are_reported_once every_input_error_is_reported_once_per_value \
+            every_live_change_is_reported_once_per_value_and_every_hold_resumes a_velocity_written_before_the_set_acts_in_the_same_tick; do
+            bash ci/exact-test.sh "$name" --test law_characters --features character || exit 1
+          done
+          for name in a_capsule_rests_on_the_floor_top walk_stairs_climbs_a_step_and_not_a_wall \
+            a_walkable_slope_is_climbed_and_a_steep_one_is_slid_down stick_to_floor_keeps_a_fast_walker_on_a_ramp_down \
+            a_dynamic_heap_is_pushed_only_with_enough_strength static_and_kinematic_heaps_block_with_any_strength \
+            a_heap_compound_blocks_or_is_pushed_by_motion_type_and_is_stood_on an_inner_body_carries_debris_and_its_removal_lets_it_fall \
+            the_layer_filter_passes_blocks_and_pushes a_compound_edited_every_tick_is_named_by_its_current_children \
+            a_despawned_child_under_the_feet_is_no_collider_until_the_rebuild; do
+            bash ci/exact-test.sh "$name" --test law_characters_motion --features character || exit 1
+          done
+          for name in law_9_characters_eased_values_never_reach_jolt law_9_characters_history_shifts_on_every_executed_tick \
+            law_9_characters_refused_or_held_render_still_at_every_fraction law_9_characters_teleport_resets_and_pause_freezes             law_9_characters_a_turn_every_tick_is_eased_like_a_kinematic_body             law_9_characters_a_turn_while_paused_is_kept_and_the_translation_stays_frozen; do
+            bash ci/exact-test.sh "$name" --test law_interpolation_characters --features character || exit 1
+          done
+
+      - name: Law 3 with characters
+        run: bash ci/exact-test.sh seeded_character_sequences_keep_the_no_orphans_law --test law_no_orphans --features character
+
+      - name: Law 4 characters
+        run: |
+          bash ci/exact-test.sh law_4_characters_matrix_covers_every_row_once --test law_determinism --features character || exit 1
+          bash ci/exact-test.sh law_4_characters_digests_are_equal_across_jobs_and_chunks --test law_determinism --features character || exit 1
+
+      - name: Example character
+        run: cargo run --locked --example character --features character
+
+      - name: Clippy (character, double-precision)
+        run: cargo clippy --locked --all-targets --features character,double-precision -- -D warnings
 
       - name: Clippy (double-precision)
         run: cargo clippy --locked --all-targets --features double-precision -- -D warnings

@@ -3,6 +3,8 @@
 
 mod box_stack;
 mod breakable_tower;
+#[cfg(feature = "character")]
+mod characters;
 mod compounds;
 mod deferred_colliders;
 mod despawn_after_events;
@@ -45,6 +47,8 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::Hulls => hulls::install(app, request),
         Scene::Queries => queries::install(app),
         Scene::InlineCompounds => inline_compounds::install(app, request),
+        #[cfg(feature = "character")]
+        Scene::Characters => characters::install(app, request),
     }
 }
 
@@ -65,6 +69,8 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::Hulls => hulls::expected(step),
         Scene::Queries => queries::expected(step),
         Scene::InlineCompounds => inline_compounds::expected(step),
+        #[cfg(feature = "character")]
+        Scene::Characters => characters::expected(step),
     };
     labels.sort_unstable();
     labels
@@ -141,6 +147,8 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::Hulls => hulls::witnesses(rows),
         Scene::Queries => queries::witnesses(rows),
         Scene::InlineCompounds => inline_compounds::witnesses(rows),
+        #[cfg(feature = "character")]
+        Scene::Characters => characters::witnesses(rows),
     }
 }
 

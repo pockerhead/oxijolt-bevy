@@ -264,6 +264,11 @@ impl StepEvents {
     }
 
     /// The raw events: contacts, activations, soft-body records and rejected contact settings.
+    ///
+    /// The records name native bodies. With the `character` feature they may name a character's
+    /// inner body (`CharacterController::inner_body`), which no entity owns:
+    /// [`collider`](Self::collider) and [`JoltEntities::entity_of`](crate::JoltEntities::entity_of)
+    /// return `None` for it.
     pub fn events(&self) -> &WorldEvents {
         &self.events
     }

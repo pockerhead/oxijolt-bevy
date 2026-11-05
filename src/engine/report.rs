@@ -1,6 +1,11 @@
 //! Typed outcomes of a prepare and of the ownership check.
 
 use oxijolt::{AnyConstraintId, BodyError, BodyId, ConstraintError, ConstraintType};
+#[cfg(feature = "character")]
+use oxijolt::{CharacterError, CharacterId};
+
+#[cfg(feature = "character")]
+use super::characters::CharacterReadback;
 
 use super::compounds::{DetachBatchOutcome, DetachProfile, ShapeCommitOutcome};
 use super::order::StableId;
@@ -119,10 +124,34 @@ pub(crate) enum QueueError {
     UnknownJoint(AnyConstraintId),
 }
 
+/// Why a queued character was not created. Nothing is registered; there is no automatic retry
+/// except through a new request.
+#[cfg(feature = "character")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CharacterFailure {
+    /// The owner key already has a character, live or still waiting for removal. No native call.
+    OwnerTaken,
+    /// Native creation failed.
+    Native(CharacterError),
+}
+
+/// A character created by a prepare, read back right after its contact refresh.
+#[cfg(feature = "character")]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CreatedCharacter {
+    pub(crate) owner: u64,
+    pub(crate) id: CharacterId,
+    pub(crate) readback: CharacterReadback,
+    /// The refresh after creation failed (the filter): the character exists, its contacts are
+    /// unknown until its next update.
+    pub(crate) refresh_error: Option<CharacterError>,
+}
+
 /// What one prepare did. Every list is in execution order, which is the documented order: joint
 /// removals (couplings, then other constraints, each ascending raw id), body removals (ascending raw
-/// id), body creations (ascending `(key, spawn)`), shape commits and detach transactions (each
-/// ascending parent `(key, spawn)`), joint creations (non-couplings, then couplings, each ascending
+/// id), character removals (ascending raw id), body creations (ascending `(key, spawn)`), shape
+/// commits and detach transactions (each ascending parent `(key, spawn)`), character creations
+/// (ascending `(key, spawn)`), joint creations (non-couplings, then couplings, each ascending
 /// `(key, spawn)`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PrepareReport {
@@ -152,6 +181,21 @@ pub(crate) struct PrepareReport {
     pub(crate) detach_batches: Vec<DetachBatchOutcome>,
     /// Where the detach transactions and the broad-phase optimization spent their time.
     pub(crate) detach_profile: DetachProfile,
+    /// Characters created natively.
+    #[cfg(feature = "character")]
+    pub(crate) created_characters: Vec<CreatedCharacter>,
+    /// Queued characters that were not created.
+    #[cfg(feature = "character")]
+    pub(crate) character_failures: Vec<(u64, CharacterFailure)>,
+    /// Characters removed natively, with their owners.
+    #[cfg(feature = "character")]
+    pub(crate) removed_characters: Vec<(u64, CharacterId)>,
+    /// Native character removals that failed and stay queued.
+    #[cfg(feature = "character")]
+    pub(crate) character_removal_failures: Vec<(u64, CharacterId, CharacterError)>,
+    /// Stable identities shared within the character batch.
+    #[cfg(feature = "character")]
+    pub(crate) duplicate_character_stable_ids: Vec<DuplicateStableId>,
 }
 
 /// The ownership tables compared with the native world. Every list is ascending by raw id.
@@ -173,6 +217,15 @@ pub(crate) struct OrphanReport {
     pub(crate) pending_bodies: Vec<(u64, BodyId)>,
     /// Joint records waiting for removal.
     pub(crate) pending_joints: Vec<(u64, AnyConstraintId)>,
+    /// Native characters with no record.
+    #[cfg(feature = "character")]
+    pub(crate) untracked_characters: Vec<CharacterId>,
+    /// Character records whose native character is gone.
+    #[cfg(feature = "character")]
+    pub(crate) missing_characters: Vec<(u64, CharacterId)>,
+    /// Character records waiting for removal.
+    #[cfg(feature = "character")]
+    pub(crate) pending_characters: Vec<(u64, CharacterId)>,
 }
 
 impl OrphanReport {
@@ -189,6 +242,33 @@ impl OrphanReport {
             && self.untracked_joints.is_empty()
             && self.missing_bodies.is_empty()
             && self.missing_joints.is_empty()
+            && self.characters_consistent()
+    }
+
+    /// No untracked character and no record without its native character.
+    #[cfg(feature = "character")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by `is_consistent`"))]
+    fn characters_consistent(&self) -> bool {
+        self.untracked_characters.is_empty() && self.missing_characters.is_empty()
+    }
+
+    #[cfg(not(feature = "character"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by `is_consistent`"))]
+    fn characters_consistent(&self) -> bool {
+        true
+    }
+
+    /// No character record waits for removal.
+    #[cfg(feature = "character")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by `is_settled`"))]
+    fn characters_settled(&self) -> bool {
+        self.pending_characters.is_empty()
+    }
+
+    #[cfg(not(feature = "character"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by `is_settled`"))]
+    fn characters_settled(&self) -> bool {
+        true
     }
 
     /// Consistent, and no record is waiting for removal: the state right after a prepare whose
@@ -201,6 +281,9 @@ impl OrphanReport {
         )
     )]
     pub(crate) fn is_settled(&self) -> bool {
-        self.is_consistent() && self.pending_bodies.is_empty() && self.pending_joints.is_empty()
+        self.is_consistent()
+            && self.pending_bodies.is_empty()
+            && self.pending_joints.is_empty()
+            && self.characters_settled()
     }
 }

@@ -14,6 +14,7 @@ prebuilt = ["oxijolt/prebuilt"]
 double-precision = ["oxijolt/double-precision"]
 cross-platform-deterministic = ["oxijolt/cross-platform-deterministic"]
 debug-renderer = ["oxijolt/debug-renderer"]
+character = []
 
 [dependencies]
 oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev = "f17f2205979d2eac72da63fabeac2a48d625a628", default-features = false, features = ["glam033"] }
@@ -54,6 +55,10 @@ harness = false
 [[bench]]
 name = "spatial_queries"
 harness = false
+
+[[example]]
+name = "character"
+required-features = ["character"]
 
 [lints.rust]
 missing_docs = "warn"

@@ -2,8 +2,12 @@
 
 use bevy::ecs::entity::Entity;
 use bevy::ecs::system::{Query, Res, SystemParam};
+#[cfg(feature = "character")]
+use oxijolt::CharacterId;
 use oxijolt::{AnyConstraintId, BodyId, SubShapeId};
 
+#[cfg(feature = "character")]
+use crate::character::components::CharacterHandle;
 use crate::joint_ownership::JointHandle;
 use crate::ownership::BodyHandle;
 use crate::resource::JoltWorld;
@@ -49,7 +53,16 @@ pub struct JoltEntities<'w, 's> {
     world: Res<'w, JoltWorld>,
     handles: Query<'w, 's, &'static BodyHandle>,
     joints: Query<'w, 's, &'static JointHandle>,
+    characters: CharacterHandles<'w, 's>,
 }
+
+/// The character handles, with the `character` feature.
+#[cfg(feature = "character")]
+type CharacterHandles<'w, 's> = Query<'w, 's, &'static CharacterHandle>;
+
+/// Nothing, without the `character` feature.
+#[cfg(not(feature = "character"))]
+type CharacterHandles<'w, 's> = std::marker::PhantomData<(&'w (), &'s ())>;
 
 impl JoltEntities<'_, '_> {
     /// The entity that owns the live body `id`, or `None` (pending removal, stale, foreign or never
@@ -94,6 +107,25 @@ impl JoltEntities<'_, '_> {
         let owner = self.world.engine().owner_of_joint(id)?;
         let entity = Entity::try_from_bits(owner)?;
         let handle = self.joints.get(entity).ok()?;
+        (handle.0 == id).then_some(entity)
+    }
+
+    /// The live native character of `entity`, or `None` (no character yet, removal pending, or a
+    /// dead entity).
+    #[cfg(feature = "character")]
+    pub fn character_of(&self, entity: Entity) -> Option<CharacterId> {
+        let id = self.characters.get(entity).ok()?.0;
+        (self.world.engine().owner_of_character(id) == Some(entity.to_bits())).then_some(id)
+    }
+
+    /// The entity that owns the live character `id`, or `None` (pending removal, foreign or never
+    /// created). A character's inner body is no body of the plugin: [`entity_of`](Self::entity_of)
+    /// gives `None` for it.
+    #[cfg(feature = "character")]
+    pub fn entity_of_character(&self, id: CharacterId) -> Option<Entity> {
+        let owner = self.world.engine().owner_of_character(id)?;
+        let entity = Entity::try_from_bits(owner)?;
+        let handle = self.characters.get(entity).ok()?;
         (handle.0 == id).then_some(entity)
     }
 }

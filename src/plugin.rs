@@ -388,6 +388,7 @@ impl Plugin for JoltPlugin {
                 (
                     PhysicsSystems::Prepare,
                     PhysicsSystems::SyncToPhysics,
+                    PhysicsSystems::Characters,
                     PhysicsSystems::Step,
                     PhysicsSystems::SyncFromPhysics,
                     PhysicsSystems::Events,
@@ -449,5 +450,23 @@ impl Plugin for JoltPlugin {
             .add_observer(rigid_body_inserted)
             .add_observer(root_parent_inserted)
             .add_observer(root_parent_removed);
+        #[cfg(feature = "character")]
+        {
+            use crate::character::sync::{sync_characters, update_characters};
+            app.add_message::<crate::CharacterCreationFailed>()
+                .add_message::<crate::CharacterInputRejected>()
+                .add_message::<crate::CharacterLiveChangeUnsupported>()
+                .add_systems(
+                    FixedPostUpdate,
+                    (
+                        // Every tick: holds, live changes and teleports also on a paused one.
+                        sync_characters.in_set(PhysicsSystems::Characters),
+                        update_characters
+                            .in_set(PhysicsSystems::Characters)
+                            .after(sync_characters)
+                            .run_if(tick_steps),
+                    ),
+                );
+        }
     }
 }

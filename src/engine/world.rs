@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use oxijolt::{AnyConstraintId, BodyId, EventSettings, PhysicsWorld};
 
 use super::breakables::Breakables;
+#[cfg(feature = "character")]
+use super::characters::{CharacterRequest, CharacterTable};
 use super::compounds::{DetachTxn, ShapeCommit};
 use super::contacts::ActivePairs;
 use super::request::{BodyRequest, JointRequest};
@@ -51,6 +53,15 @@ pub(crate) struct Engine {
     pub(super) detaches: Vec<DetachTxn>,
     /// The compound bodies whose geometry was published since their last executed step.
     pub(super) republished: BTreeSet<BodyId>,
+    /// The records of owned characters.
+    #[cfg(feature = "character")]
+    pub(super) characters: CharacterTable,
+    /// Characters waiting for creation, in arrival order.
+    #[cfg(feature = "character")]
+    pub(super) character_queue: Vec<CharacterRequest>,
+    /// Raw ids of the characters waiting for native removal.
+    #[cfg(feature = "character")]
+    pub(super) character_removals: BTreeSet<u32>,
 }
 
 impl Engine {
@@ -82,6 +93,12 @@ impl Engine {
             shape_commits: Vec::new(),
             detaches: Vec::new(),
             republished: BTreeSet::new(),
+            #[cfg(feature = "character")]
+            characters: CharacterTable::default(),
+            #[cfg(feature = "character")]
+            character_queue: Vec::new(),
+            #[cfg(feature = "character")]
+            character_removals: BTreeSet::new(),
         }
     }
 

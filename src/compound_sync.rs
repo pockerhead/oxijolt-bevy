@@ -88,11 +88,25 @@ pub(crate) fn fixed_child_poses_changed(mut world: DeferredWorld, ctx: HookConte
 }
 
 /// Child colliders that are not bodies, with their recorded member parent.
+#[cfg(not(feature = "character"))]
 type ChildColliders<'w, 's> = Query<
     'w,
     's,
     (&'static ChildOf, Option<&'static CompoundMember>),
     (With<Collider>, Without<RigidBody>),
+>;
+
+/// Child colliders that are not bodies or characters, with their recorded member parent.
+#[cfg(feature = "character")]
+type ChildColliders<'w, 's> = Query<
+    'w,
+    's,
+    (&'static ChildOf, Option<&'static CompoundMember>),
+    (
+        With<Collider>,
+        Without<RigidBody>,
+        Without<crate::CharacterController>,
+    ),
 >;
 
 /// Observer: a collider child that gains a parent (or a new one) changes the compounds of the new

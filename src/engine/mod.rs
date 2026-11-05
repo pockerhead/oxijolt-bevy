@@ -5,6 +5,8 @@
 //! `tests/gate_engine_bevy_free.rs`.
 
 mod breakables;
+#[cfg(feature = "character")]
+mod characters;
 mod closure;
 mod compound_parts;
 mod compounds;
@@ -27,6 +29,11 @@ mod tests;
 mod world;
 
 pub(crate) use breakables::Limits;
+#[cfg(feature = "character")]
+pub(crate) use characters::{
+    BodyWord, CharacterInput, CharacterReadback, CharacterRequest, CharacterScope, CharacterSpec,
+    CharacterUpdateError,
+};
 pub(crate) use compound_parts::CompoundPart;
 pub(crate) use compounds::{
     Blocker, BodyRevision, CompoundCommitError, CompoundRevision, DetachBatchOutcome,
@@ -37,6 +44,8 @@ pub(crate) use joint_solver::SolverValues;
 pub(crate) use joints::RawJointImpulse;
 pub(crate) use order::{OrderKey, SpawnSeq, StableId};
 pub(crate) use query::{Attribution, QueryScope, dedupe_overlaps, dedupe_rays};
+#[cfg(feature = "character")]
+pub(crate) use report::CharacterFailure;
 pub(crate) use report::{CreationError, CreationObject, NativeObject, PrepareReport, RemovalError};
 pub(crate) use request::{BodyRequest, JointDesc, JointRequest};
 pub(crate) use step::StepFacts;

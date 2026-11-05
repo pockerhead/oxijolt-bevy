@@ -256,6 +256,11 @@ fn refresh(world: &mut World, root: Entity, scanned: &mut usize) {
             if child_ref.contains::<RigidBody>() {
                 continue;
             }
+            // A character is no compound member; its controller's hooks rescan this root.
+            #[cfg(feature = "character")]
+            if child_ref.contains::<crate::CharacterController>() {
+                continue;
+            }
             let (Some(collider), Some(seq)) = (
                 child_ref.get::<Collider>(),
                 child_ref.get::<SpawnOrder>().and_then(|order| order.0),
