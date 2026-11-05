@@ -58,6 +58,7 @@ pub enum Scene {
     Queries,
     InlineCompounds,
     BodyBudget,
+    SleeperInputs,
     /// Characters (feature `character`): kept out of [`Scene::ALL`], run by its own law test.
     #[cfg(feature = "character")]
     Characters,
@@ -65,7 +66,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 15] = [
+    pub const ALL: [Scene; 16] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
@@ -81,6 +82,7 @@ impl Scene {
         Scene::Queries,
         Scene::InlineCompounds,
         Scene::BodyBudget,
+        Scene::SleeperInputs,
     ];
 
     pub fn name(self) -> &'static str {
@@ -100,6 +102,7 @@ impl Scene {
             Scene::Queries => "queries",
             Scene::InlineCompounds => "inline_compounds",
             Scene::BodyBudget => "body_budget",
+            Scene::SleeperInputs => "sleeper_inputs",
             #[cfg(feature = "character")]
             Scene::Characters => "characters",
         }
@@ -124,6 +127,11 @@ impl Scene {
     /// The physics ticks a child runs: a multiple of 7 (both chunk sizes divide it), at most 420.
     pub fn ticks(self) -> u64 {
         210
+    }
+
+    /// The physics steps a child runs: its ticks minus the ones it pauses.
+    pub fn steps(self) -> u64 {
+        self.ticks() - scenes::paused_ticks(self)
     }
 }
 

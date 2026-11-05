@@ -3,7 +3,7 @@
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::MessageWriter;
 use bevy::ecs::system::{Commands, Query, Res, ResMut};
-use bevy::log::error;
+use bevy::log::{error, info_span};
 
 use crate::breakables::JointBroken;
 use crate::diagnostics::JoltDiagnostics;
@@ -29,6 +29,7 @@ pub(crate) fn break_joints(
     mut broken: MessageWriter<JointBroken>,
     mut diagnostics: ResMut<JoltDiagnostics>,
 ) {
+    let _span = info_span!("oxijolt_bevy_breakables").entered();
     let collision_dt = plan.dt / plan.substeps as f32;
     let engine = jolt.engine_mut();
     let report = engine.evaluate_breakables(step.get(), collision_dt, config.max_breaks_per_step);

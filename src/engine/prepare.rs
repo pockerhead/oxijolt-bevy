@@ -321,16 +321,15 @@ impl Engine {
             Ok(id) => {
                 self.count_creation();
                 // `body` cannot fail for an id `create_body` just returned.
-                let is_static = self
-                    .world
-                    .body(id)
-                    .is_ok_and(|body| body.motion_type() == MotionType::Static);
+                let motion = self.world.body(id).map(|body| body.motion_type()).ok();
+                let is_static = motion == Some(MotionType::Static);
                 let compound = request.compound.is_some();
                 self.bodies.insert(
                     id,
                     owner,
                     request.key,
                     is_static,
+                    motion == Some(MotionType::Kinematic),
                     request.shape,
                     request.compound,
                 );

@@ -48,5 +48,5 @@ pub(crate) use query::{Attribution, QueryScope, dedupe_overlaps, dedupe_rays};
 pub(crate) use report::CharacterFailure;
 pub(crate) use report::{CreationError, CreationObject, NativeObject, PrepareReport, RemovalError};
 pub(crate) use request::{BodyRequest, JointDesc, JointRequest};
-pub(crate) use step::StepFacts;
+pub(crate) use step::{BodyState, StepFacts};
 pub(crate) use world::Engine;

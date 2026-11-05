@@ -57,6 +57,14 @@ use crate::ownership::{
 /// is an ordinary write. Meanwhile a pending [`Teleport`] waits, and a kinematic body is stopped
 /// where it is on every stepping tick.
 ///
+/// The body sync finds edited bodies through Bevy's change detection: a write to `Transform`, a
+/// velocity, [`ExternalImpulse`] or a property component made with `bypass_change_detection` (or
+/// `set_last_changed`), and a change older than Bevy's `MAX_CHANGE_AGE` (only after an extremely
+/// long `Time<Virtual>` pause), is not guaranteed to be seen: it is applied only when the body is
+/// visited for another reason (another edit, its own readback while awake, or a tick on which most
+/// bodies are awake and every body is visited). Edits made while Bevy's `Disabled` hides the entity
+/// apply when it is re-enabled; edits hidden by a custom disabling component do not.
+///
 /// ```
 /// use bevy::prelude::*;
 /// use oxijolt_bevy::{Collider, RigidBody};

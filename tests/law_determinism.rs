@@ -84,7 +84,7 @@ fn compared_rows(scene: Scene, substeps: u32) -> Vec<Request> {
 /// The sensitivity control of a scene at `substeps`: a perturbed input that must diverge from the
 /// reference of its group.
 fn control_row(scene: Scene, substeps: u32) -> Option<Request> {
-    (scene == Scene::BoxStack).then_some(Request {
+    matches!(scene, Scene::BoxStack | Scene::SleeperInputs).then_some(Request {
         scene,
         jobs: Jobs::Pool4,
         chunk: 7,
@@ -146,7 +146,7 @@ fn law_4_matrix_covers_every_row_once() {
             let control = control_row(scene, substeps);
             assert_eq!(
                 control.is_some(),
-                scene == Scene::BoxStack,
+                matches!(scene, Scene::BoxStack | Scene::SleeperInputs),
                 "{}",
                 scene.name()
             );
@@ -162,7 +162,7 @@ fn law_4_matrix_covers_every_row_once() {
     }
     assert_eq!(
         offsets.len(),
-        Scene::ALL.len() * SUBSTEPS.len() * 12 + SUBSTEPS.len()
+        Scene::ALL.len() * SUBSTEPS.len() * 12 + 2 * SUBSTEPS.len()
     );
     let mut unique = offsets.clone();
     unique.sort_unstable();
@@ -316,7 +316,7 @@ fn power(
         if report.meta.diag != expected {
             return Err(format!("{name}: diagnostics {:?}", report.meta.diag));
         }
-        if report.ticks.len() as u64 != scene.ticks() {
+        if report.ticks.len() as u64 != scene.steps() {
             return Err(format!("{name}: {} ticks", report.ticks.len()));
         }
         let (interpolated, eased) = (report.meta.interpolated, report.meta.eased_frames);

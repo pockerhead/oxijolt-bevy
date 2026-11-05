@@ -3,6 +3,7 @@
 //! active-pair set keeps such a contact and ends it only when its bodies are seen apart while
 //! awake.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -331,5 +332,76 @@ fn law7_moved_static_delays_end_until_the_sleeper_wakes() -> TestResult {
     let (again, _, _) = moved_static()?;
     let facts = |all: &[Published]| all.iter().flat_map(summary).collect::<Vec<_>>();
     assert_eq!(facts(&run), facts(&again));
+    Ok(())
+}
+
+#[test]
+fn reduce_step_guards_keep_every_reduction() -> TestResult {
+    // Two spheres rest apart on the floor and fall asleep. Then: a step that only takes the sleep
+    // Removed, a wake that moves A away (the kept pair ends), the removal of sleeping B (its kept
+    // pair ends with the removal stamp), and a step with no activation, no removal and no sleep.
+    let (mut sim, a_key) = resting()?;
+    sim.ball(OTHER, 0.5, RVec3::new(3.0, 0.5, 0.0))?;
+    sim.engine.prepare();
+    let (floor, a, b) = (sim.id(FLOOR)?, sim.id(BALL)?, sim.id(OTHER)?);
+    let b_key = simple_key(floor, b);
+    let mut run = Vec::new();
+    let (mut a_slept, mut b_slept) = (false, false);
+    for _ in 0..400 {
+        let published = sim.tick()?;
+        a_slept |= deactivated(&published, a);
+        b_slept |= deactivated(&published, b);
+        run.push(published);
+        if a_slept && b_slept {
+            break;
+        }
+    }
+    assert!(a_slept && b_slept, "GATE broken: the spheres never slept");
+    let asleep = sim.step;
+    let due = sim.engine.contacts.sleep_due.clone();
+    let removed = sim.tick()?;
+    let kept = [a_key, b_key].map(|key| entry_of(&sim, key).map(|e| (e.cached, e.reported)));
+    sim.teleport(BALL, RVec3::new(10.0, 10.0, 0.0))?;
+    let woken = sim.tick()?;
+    let wake = sim.step;
+    sim.remove(b);
+    let removal = sim.tick()?;
+    let removal_step = sim.step;
+    let quiet = sim.tick()?;
+
+    let all_starts: Vec<_> = run.iter().flat_map(|p| &p.starts).collect();
+    assert_eq!(all_starts.len(), 2, "{all_starts:?}");
+    assert_eq!(starts(&run[0], a_key), [(1, 1, "estimated")]);
+    assert_eq!(starts(&run[0], b_key), [(1, 1, "estimated")]);
+    assert!(run.iter().all(|p| p.ends.is_empty() && p.issues.is_empty()));
+    // The sleep Removed is not a separation: the pairs are kept through sleep.
+    assert_eq!(due, BTreeSet::from([a_key, b_key]));
+    assert!(
+        removed.starts.is_empty() && removed.ends.is_empty(),
+        "{removed:?}"
+    );
+    assert_eq!(kept, [Some((false, true)); 2]);
+    assert_eq!(woken.starts, []);
+    assert_eq!(ends(&woken, a_key), [(wake, [true, true])]);
+    assert_eq!(woken.ends.len(), 1);
+    assert_eq!(removal.starts, []);
+    assert_eq!(ends(&removal, b_key), [(removal_step - 1, [true, false])]);
+    assert_eq!(removal.ends.len(), 1);
+    assert!(quiet.starts.is_empty() && quiet.ends.is_empty());
+    for published in [&removed, &woken, &removal, &quiet] {
+        assert_eq!(published.issues, []);
+    }
+    assert!(sim.engine.contacts.pairs.is_empty());
+    assert!(sim.engine.contacts.sleep_due.is_empty());
+
+    // Witnesses: both spheres slept in one of the recorded steps, Jolt sent each sleep Removed in
+    // the next one, and the wake, removal and quiet steps hold no native record of either pair.
+    assert!(asleep > 1);
+    assert_eq!(records(&removed, a_key), (0, 1));
+    assert_eq!(records(&removed, b_key), (0, 1));
+    for published in [&woken, &removal, &quiet] {
+        assert_eq!(records(published, a_key), (0, 0));
+        assert_eq!(records(published, b_key), (0, 0));
+    }
     Ok(())
 }

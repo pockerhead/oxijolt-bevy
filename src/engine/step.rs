@@ -143,20 +143,33 @@ impl Engine {
     }
 
     /// The owned live bodies whose state the last step changed: the awake ones and the ones it put
-    /// to sleep, ascending by raw id. A `Deactivated` id of a body removed while awake, or of a
-    /// reused index, matches no live record and is dropped.
-    pub(crate) fn synced_bodies(&self) -> Vec<BodyId> {
-        let mut ids: Vec<BodyId> = self
+    /// to sleep, ascending by raw id. An awake body carries the pose read for it under the
+    /// world's one multi-body lock; a body the step put to sleep carries `None` (read it with
+    /// [`body_state`](Self::body_state)). A `Deactivated` id of a body removed while awake, or of
+    /// a reused index, matches no live record and is dropped.
+    pub(crate) fn synced_bodies(&self) -> Vec<(BodyId, Option<(RVec3, Quat)>)> {
+        let mut bodies: Vec<(BodyId, Option<(RVec3, Quat)>)> = self
             .world
             .active_body_poses()
             .into_iter()
-            .map(|pose| pose.id)
-            .chain(self.deactivated.iter().copied())
+            .map(|pose| (pose.id, Some((pose.position, pose.rotation))))
+            .chain(self.deactivated.iter().map(|&id| (id, None)))
             .collect();
-        ids.sort_by_key(|id| id.to_raw());
-        ids.dedup();
-        ids.retain(|&id| self.bodies.owner_of(id).is_some());
-        ids
+        // A stable sort keeps an awake body's pose ahead of its own `Deactivated` id.
+        bodies.sort_by_key(|(id, _)| id.to_raw());
+        bodies.dedup_by_key(|(id, _)| *id);
+        bodies.retain(|&(id, _)| self.bodies.owner_of(id).is_some());
+        bodies
+    }
+
+    /// The linear (m/s) and angular (rad/s) velocity of a body.
+    ///
+    /// # Errors
+    ///
+    /// [`BodyError`] when `id` names no body of this world.
+    pub(crate) fn body_velocities(&self, id: BodyId) -> Result<(Vec3, Vec3), BodyError> {
+        let body = self.world.body(id)?;
+        Ok((body.linear_velocity(), body.angular_velocity()))
     }
 
     /// The native state of a body.
@@ -181,7 +194,8 @@ mod tests {
     use std::sync::Arc;
 
     use oxijolt::{
-        ActivationEvent, BodySettings, PhysicsWorld, RVec3, Shape, StepError, Vec3, WorldSettings,
+        ActivationEvent, BodySettings, PhysicsWorld, Quat, RVec3, Real, Shape, StepError, Vec3,
+        WorldSettings,
     };
 
     use crate::engine::Engine;
@@ -234,12 +248,20 @@ mod tests {
         });
         engine.prepare();
         let ball = engine.body_of(1).ok_or("ball missing")?;
+        // The bits of a pose, so two poses compare equal only when every bit is.
+        let pose_bits = |position: RVec3, rotation: Quat| {
+            (
+                [position.x, position.y, position.z].map(Real::to_bits),
+                [rotation.x, rotation.y, rotation.z, rotation.w].map(f32::to_bits),
+            )
+        };
 
         for step in 1..=128 {
             assert!(engine.step(1.0 / 64.0, 1, step)?.is_complete());
             if engine.deactivated.contains(&ball) {
                 assert_eq!(engine.deactivated, [ball]);
-                assert!(engine.synced_bodies().contains(&ball));
+                // The sleeper carries no pose: it is read again, outside the awake bodies' lock.
+                assert_eq!(engine.synced_bodies(), [(ball, None)]);
                 assert!(
                     engine
                         .world()
@@ -258,7 +280,18 @@ mod tests {
                 );
                 return Ok(());
             }
-            assert!(engine.synced_bodies().contains(&ball));
+            // An awake body carries the pose `body_state` reads, bit for bit.
+            let state = engine.body_state(ball)?;
+            let synced = engine.synced_bodies();
+            assert_eq!(synced.len(), 1);
+            let (id, pose) = synced[0];
+            let (position, rotation) = pose.ok_or("awake body without a pose")?;
+            assert_eq!(id, ball);
+            assert_eq!(
+                pose_bits(position, rotation),
+                pose_bits(state.position, state.rotation)
+            );
+            assert_eq!(engine.body_velocities(ball)?, (state.linear, state.angular));
         }
         panic!("GATE broken: no Deactivated fact");
     }

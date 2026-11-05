@@ -25,6 +25,7 @@ mod properties;
 #[cfg(test)]
 mod property_tests;
 mod step;
+pub(crate) mod sync_candidates;
 mod sync_from;
 mod sync_to;
 #[cfg(test)]

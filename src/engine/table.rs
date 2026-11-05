@@ -49,21 +49,28 @@ pub(crate) struct BodySlot {
     pub(crate) stepped: Option<Arc<CompoundRevision>>,
 }
 
-/// Owned bodies, densely indexed by `BodyId::index()`, plus the reverse map by owner key.
+/// Owned bodies, densely indexed by `BodyId::index()`, plus the reverse map by owner key and the
+/// kinematic bodies by raw id.
 #[derive(Debug, Default)]
 pub(crate) struct BodyTable {
     slots: Vec<Option<BodySlot>>,
     by_owner: BTreeMap<u64, BodyId>,
+    kinematic: BTreeMap<u32, BodyId>,
 }
 
 impl BodyTable {
-    /// Records a newly created live body.
+    /// Records a newly created live body; `is_kinematic` is whether it was created kinematic.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the record"
+    )]
     pub(crate) fn insert(
         &mut self,
         id: BodyId,
         owner: u64,
         key: OrderKey,
         is_static: bool,
+        is_kinematic: bool,
         shape: Arc<Shape>,
         compound: Option<Arc<CompoundRevision>>,
     ) {
@@ -86,6 +93,9 @@ impl BodyTable {
             stepped: None,
         });
         self.by_owner.insert(owner, id);
+        if is_kinematic {
+            self.kinematic.insert(id.to_raw(), id);
+        }
     }
 
     /// The record of `id` in any state, if the full id (index, sequence, world) matches.
@@ -130,6 +140,7 @@ impl BodyTable {
         }
         let slot = entry.take()?;
         self.by_owner.remove(&slot.owner);
+        self.kinematic.remove(&id.to_raw());
         Some(slot)
     }
 
@@ -142,6 +153,26 @@ impl BodyTable {
     /// higher sequence number. Callers that need raw order must sort.
     pub(crate) fn live(&self) -> impl Iterator<Item = &BodySlot> {
         self.iter().filter(|slot| slot.state == SlotState::Live)
+    }
+
+    /// The number of records in any state.
+    pub(crate) fn owned_count(&self) -> usize {
+        self.by_owner.len()
+    }
+
+    /// The number of entries of the kinematic set, live or waiting for removal.
+    #[cfg(test)]
+    pub(crate) fn kinematic_len(&self) -> usize {
+        self.kinematic.len()
+    }
+
+    /// The live bodies created kinematic as `(owner, id)`, ascending by `BodyId::to_raw()`.
+    pub(crate) fn live_kinematic(&self) -> impl Iterator<Item = (u64, BodyId)> + '_ {
+        self.kinematic.values().filter_map(|&id| {
+            self.get(id)
+                .filter(|slot| slot.state == SlotState::Live)
+                .map(|slot| (slot.owner, slot.id))
+        })
     }
 }
 

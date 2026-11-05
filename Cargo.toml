@@ -60,6 +60,10 @@ harness = false
 name = "body_budget"
 harness = false
 
+[[bench]]
+name = "sync_scale"
+harness = false
+
 [[example]]
 name = "character"
 required-features = ["character"]

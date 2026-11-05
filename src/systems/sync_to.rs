@@ -1,10 +1,9 @@
 //! `SyncToPhysics`: user inputs on live bodies written to Jolt (ADR 0001, D10).
 
-use bevy::ecs::entity::Entity;
 use bevy::ecs::message::MessageWriter;
 use bevy::ecs::query::Has;
-use bevy::ecs::system::{Commands, Query, Res, ResMut};
-use bevy::log::{error, warn};
+use bevy::ecs::system::{Commands, ParamSet, Query, Res, ResMut};
+use bevy::log::{error, info_span, warn};
 use bevy::math::{Quat, Vec3};
 use bevy::transform::components::Transform;
 
@@ -17,6 +16,7 @@ use crate::diagnostics::{BodyInputError, BodyInputRejected};
 use crate::ownership::{BodyHandle, BodySync};
 use crate::resource::JoltWorld;
 use crate::schedule::TickPlan;
+use crate::systems::sync_candidates::{SyncRecheck, SyncToCandidates};
 
 /// The live bodies with their inputs and bit caches. The synced components are optional so that a
 /// removed one is reported instead of hiding the whole body.
@@ -63,6 +63,16 @@ fn zero_velocities(linear: Option<&mut LinearVelocity>, angular: Option<&mut Ang
 
 /// Writes the inputs of every live body to Jolt, in ascending `BodyId` order.
 ///
+/// Only the bodies whose visit can change something are visited: those with a changed
+/// `Transform`, velocity, impulse or handle, a pending [`Teleport`], a missing synced component or
+/// a nonzero persistent load, every kinematic body on a stepping tick, the bodies with a step-only
+/// input seen on a tick that did not step, and the bodies re-enabled after Bevy's `Disabled`. Any
+/// other body holds the inputs its cache holds and no load, so its visit would be a no-op. On a
+/// stepping tick after a readback that wrote at least half of the owned bodies, every live body is
+/// visited instead, which visits the same bodies whose visit changes something. A write that
+/// bypasses change detection is not guaranteed to be seen: it is applied only when the body is
+/// visited for another reason.
+///
 /// Per body: a removed `Transform`, [`LinearVelocity`] or [`AngularVelocity`] is reported once per
 /// missing period (on every tick, also one that does not step); the body keeps simulating and only
 /// that field gets no input, and a kinematic body without a `Transform` is stopped on every
@@ -77,15 +87,19 @@ fn zero_velocities(linear: Option<&mut LinearVelocity>, angular: Option<&mut Ang
 pub(crate) fn sync_to_physics(
     mut jolt: ResMut<JoltWorld>,
     plan: Res<TickPlan>,
-    mut bodies: Bodies,
+    mut queries: ParamSet<(Bodies, SyncToCandidates)>,
+    mut recheck: ResMut<SyncRecheck>,
     mut commands: Commands,
     mut rejected: MessageWriter<BodyInputRejected>,
 ) {
+    let _span = info_span!("oxijolt_bevy_sync_to").entered();
     let engine = jolt.engine_mut();
-    for (owner, id) in engine.live_bodies() {
-        let Some(entity) = Entity::try_from_bits(owner) else {
-            continue;
-        };
+    let candidates = queries.p1().gather(engine, plan.steps, &mut recheck);
+    // Live bodies whose entity the query cannot see; a full walk also names the ones Bevy's
+    // `Disabled` hides, which are not reported.
+    let mut unseen = Vec::new();
+    let mut bodies = queries.p0();
+    for (id, entity) in candidates {
         let Ok((
             handle,
             transform,
@@ -98,7 +112,7 @@ pub(crate) fn sync_to_physics(
             mut sync,
         )) = bodies.get_mut(entity)
         else {
-            error!("live body {id:?} has no entity {entity} with a handle");
+            unseen.push((id, entity));
             continue;
         };
         if handle.0 != id {
@@ -286,6 +300,12 @@ pub(crate) fn sync_to_physics(
             },
             // Velocities and loads of a static body make no native call.
             RigidBody::Static => {}
+        }
+    }
+    let candidates = queries.p1();
+    for (id, entity) in unseen {
+        if !candidates.is_disabled(entity) {
+            error!("live body {id:?} has no entity {entity} with a handle");
         }
     }
 }

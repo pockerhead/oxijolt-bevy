@@ -125,6 +125,7 @@ jobs:
             contacts_sleep::law7_separation_and_sleep_in_one_step_ends_at_once \
             contacts_sleep::law7_moved_static_delays_end_until_the_sleeper_wakes \
             contacts_sleep::law7_kept_contact_woken_and_separated_in_one_batch_ends_once \
+            contacts_sleep::reduce_step_guards_keep_every_reduction \
             contacts::law7_excursion_within_one_batch \
             contacts::law7_reentry_within_one_batch_ends_and_restarts \
             contacts::law7_sub_shape_pairs_are_independent \
@@ -287,6 +288,36 @@ jobs:
 
       - name: Example properties
         run: cargo run --locked --example properties
+
+      - name: Sync inputs on sleepers and the sync spans
+        run: |
+          for name in transform_write_on_a_sleeper_teleports_it \
+            transform_write_on_a_static_body_moves_it_without_waking \
+            teleport_at_the_cached_pose_of_a_sleeping_kinematic \
+            removed_inputs_are_reported_once_each velocity_and_impulse_writes_on_sleepers \
+            near_zero_velocity_on_a_sleeper step_only_inputs_wait_for_a_stepping_tick \
+            impulse_before_creation_applies_once persistent_force_on_a_sleeper \
+            zero_loads_do_nothing_and_torque_alone_counts kinematic_target_written_while_paused \
+            kinematic_detach_output_follows_a_paused_target \
+            edits_while_disabled_apply_on_re_enable edits_while_disabled_wait_for_a_stepping_tick \
+            teleport_on_a_tick_that_does_not_step bypassed_writes_are_not_seen \
+            full_walk_with_most_bodies_awake; do
+            bash ci/exact-test.sh "$name" --test law_sync_inputs || exit 1
+          done
+          for name in property_edits_on_sleepers property_removals_on_sleepers \
+            creation_uses_current_properties refused_mass_applies_when_the_constraint_goes \
+            remainder_mass_respects_user_edits; do
+            bash ci/exact-test.sh "$name" --test law_sync_properties || exit 1
+          done
+          for name in every_pre_and_post_step_system_has_its_span stale_recheck_entries_log_nothing \
+            a_full_walk_logs_nothing_for_a_disabled_body; do
+            bash ci/exact-test.sh "$name" --test law_sync_spans || exit 1
+          done
+          for name in engine::tests::kinematic_set::kinematic_set_follows_the_table \
+            systems::sync_candidates::tests::walks_all_from_half_of_the_owned_bodies; do
+            bash ci/exact-test.sh "$name" --lib || exit 1
+          done
+          bash ci/exact-test.sh sync_systems_initialize_without_access_conflicts --test plugin || exit 1
 
       - name: M5 job systems
         run: |
@@ -878,6 +909,9 @@ jobs:
             law_9_characters_refused_or_held_render_still_at_every_fraction law_9_characters_teleport_resets_and_pause_freezes             law_9_characters_a_turn_every_tick_is_eased_like_a_kinematic_body             law_9_characters_a_turn_while_paused_is_kept_and_the_translation_stays_frozen; do
             bash ci/exact-test.sh "$name" --test law_interpolation_characters --features character || exit 1
           done
+
+      - name: Sync spans with characters
+        run: bash ci/exact-test.sh every_pre_and_post_step_system_has_its_span --test law_sync_spans --features character
 
       - name: Law 3 with characters
         run: bash ci/exact-test.sh seeded_character_sequences_keep_the_no_orphans_law --test law_no_orphans --features character

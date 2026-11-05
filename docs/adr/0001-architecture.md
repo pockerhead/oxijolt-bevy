@@ -98,6 +98,12 @@ PhysicsSystems::{Prepare, SyncToPhysics, Characters, Step, SyncFromPhysics, Even
 ```
 
 Users order against sets, never against plugin systems. The plugin runs no schedule of its own.
+Every plugin system except `reset_frame_counters` (in `First`) opens an `info`-level tracing span named after
+it, so a profile can split the window between two sets: `oxijolt_bevy_prepare`, `oxijolt_bevy_sync_properties`,
+`oxijolt_bevy_sync_to`, `oxijolt_bevy_characters_sync`, `oxijolt_bevy_characters_update`, `oxijolt_bevy_step`,
+`oxijolt_bevy_sync_from`, `oxijolt_bevy_interpolation_reconcile`, `oxijolt_bevy_events` and
+`oxijolt_bevy_breakables` (plus `oxijolt_bevy_compound_build` and the interpolation restore and ease around
+the fixed loop). The names are documented strings on `PhysicsSystems`, not a typed API.
 The plugin alone is ambiguity-free: `MinimalPlugins` plus `JoltPlugin` builds every schedule with ambiguity
 detection at `Error`, and a conflict with a Bevy system whose order cannot change any result is marked
 `ambiguous_with` on that pair with the reason, never ignored per resource or per schedule.
@@ -854,7 +860,7 @@ breakable fixed-joint tower collapse and every law-4 row runs at substeps 1 and 
 ### D10. Pose authority and input sync
 
 **Context.** Users move bodies through `Transform`; the plugin also writes `Transform`. The two writes must be
-told apart without relying on change ticks.
+told apart: change ticks alone cannot do it, since a plugin write and a user write both mark the component.
 
 **Decision.** `Transform` is the only pose component. Conversion copies fields (D14). Per body the plugin
 caches the exact `Transform` and velocity bits it last wrote. `SyncToPhysics`:
@@ -874,6 +880,38 @@ the bit cache.
 
 **Consequences.** One cached `Transform` and velocity pair per body. A user write of exactly the cached bits is
 not seen as a teleport; the `Teleport` command covers it.
+
+**Amended for the active-body sync: change ticks narrow the visit, the bit cache decides.** `SyncToPhysics` no longer visits
+every live body. It gathers candidates, sorts them by raw `BodyId` and runs the per-body code above on each,
+unchanged; a body that is no candidate would have been a no-op visit. The candidates: `Changed<Transform>`,
+`With<Teleport>`, a missing `Transform` or velocity component, `Changed` velocities or `ExternalImpulse`,
+`Changed<BodyHandle>` (new bodies), on stepping ticks a nonzero `ExternalForce` or `ExternalTorque` and every
+live kinematic body (an engine set), and a backlog of the step-only candidates seen on ticks that did not
+step. On a stepping tick after a readback that wrote at least half of the owned bodies (a function of the two
+counts), `SyncToPhysics` walks every live body in raw order instead and drops the backlog: with most bodies
+awake the readback marks every `Transform` and both velocities, and gathering the candidates costs more than
+the walk. Either way the bodies whose visit changes something are the same. The property sync (D13) gathers
+candidates the same way with the nine property components. Contract, by owner decision:
+- A write that bypasses change detection (`bypass_change_detection`, `set_last_changed`) and a change older
+  than Bevy's `MAX_CHANGE_AGE` (an extremely long `Time<Virtual>` pause) are not guaranteed to be seen: they
+  are applied only when the body is visited for another reason (another edit, its readback while awake, a
+  full walk). `tests/law_sync_inputs.rs` pins a sleeper that never sees it (`bypassed_writes_are_not_seen`)
+  and a full walk that applies it (`full_walk_with_most_bodies_awake`).
+- Bevy's `Disabled` hides an entity from every query and its removal leaves no change mark, so an observer
+  of `Remove<Disabled>` puts the entity on a recheck list of both systems: edits made while it was hidden
+  apply on re-enable, the step-only ones on the next stepping tick. An entity hidden by a custom disabling
+  component (`World::register_disabling_component`) and edited while hidden is not rechecked.
+- Log-only: the pre-step systems no longer log an error on every tick for a live body whose entity is
+  disabled or holds no matching handle (a full walk skips a disabled body without a report,
+  `tests/law_sync_spans.rs`), and the crate-private `BodySync` is no longer marked changed for every live body
+  on every tick.
+- Any new writer of `BodySync` or of a synced component that runs in `Prepare` without a change mark must feed
+  a candidate source (`SyncRecheck`, `src/systems/sync_candidates.rs`).
+Every source but two is pinned by a test that sleeps the body first and makes one change on a tick no other
+source covers (`tests/law_sync_inputs.rs`, `tests/law_sync_properties.rs`). The two defensive sources,
+`Changed<BodyHandle>` in the property sync and the detach remainder's recheck, have no test: removing either
+is equivalent on today's creation and detach paths. The scene `sleeper_inputs` of law 4 drives the same
+inputs on sleepers at 1 and 2 collision steps.
 
 **Gate.** Laws 5 (kinematic target vs teleport, final sleep pose, impulses and forces) and 6 (no plugin force).
 
@@ -1062,10 +1100,13 @@ They are wrapped in M7, which amends the decision as follows.
   angular }`, `CollisionGroup`, and `Mass` (kg; game gap G2). A body without one gets oxijolt's default; the
   mass then is the shape's at 1000 kg/m³ (`body.rs` lines 384-400 [src][oj-body]). There is no density
   component: the default density is the shape's, and `Mass` overrides the total.
-- Live path: one system in `SyncToPhysics`, before the input sync, scans live bodies in raw-id order, compares
+- Live path: one system in `SyncToPhysics`, before the input sync, visits bodies in raw-id order, compares
   each field by bits with the value Jolt holds and calls only the setter of a changed field
   (`body/properties.rs` lines 158-476 [src][oj-props]), on the same `BodyId`, also on ticks that do not step.
   A removal applies the default again. No body is recreated, so constraints, contacts and sleep state stay.
+  Amended for the active-body sync: it visits only the bodies with a property component changed or inserted, one removed
+  (an observer per component), new bodies, bodies whose accepted mass a detach remainder rewrote, bodies
+  re-enabled after `Disabled`, and bodies whose mass was refused on their last visit; D10 states the contract.
 - `Mass` goes through `BodyMut::set_shape(creation shape, Some(mass) or None, activation)` (`body/structure.rs`
   lines 209-294 [src][oj-structure]) with the shape the body was created with (the plugin keeps it), so a
   replaced `Collider` does not change the native shape. oxijolt has no mass-only setter; this path refuses,

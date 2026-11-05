@@ -431,12 +431,16 @@ impl ActivePairs {
             !due
         });
         let mut stale = BTreeSet::new();
-        let doomed: Vec<PairKey> = self
-            .pairs
-            .keys()
-            .filter(|key| names(key, &removed))
-            .copied()
-            .collect();
+        // `names(key, ∅)` is false: an empty id set filters every walk below to nothing.
+        let doomed: Vec<PairKey> = if removed.is_empty() {
+            Vec::new()
+        } else {
+            self.pairs
+                .keys()
+                .filter(|key| names(key, &removed))
+                .copied()
+                .collect()
+        };
         for key in doomed {
             let Some(entry) = self.pairs.remove(&key) else {
                 continue;
@@ -524,17 +528,20 @@ impl ActivePairs {
         self.rename(view, batch, step, &mut candidates, out);
 
         // Sleep and wake.
-        let woken: Vec<PairKey> = self
-            .pairs
-            .iter()
-            .filter(|(key, entry)| {
-                !entry.cached
-                    && !grouped.contains(*key)
-                    && names(key, changed)
-                    && (view.active(entry.pair.body1) || view.active(entry.pair.body2))
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let woken: Vec<PairKey> = if changed.is_empty() {
+            Vec::new()
+        } else {
+            self.pairs
+                .iter()
+                .filter(|(key, entry)| {
+                    !entry.cached
+                        && !grouped.contains(*key)
+                        && names(key, changed)
+                        && (view.active(entry.pair.body1) || view.active(entry.pair.body2))
+                })
+                .map(|(key, _)| *key)
+                .collect()
+        };
         for key in woken {
             if let Some(entry) = self.pairs.remove(&key) {
                 push_end(out, &entry, step, |id, owner| view.live(id, owner));
@@ -549,13 +556,15 @@ impl ActivePairs {
                 ActivationEvent::Activated(_) => None,
             })
             .collect();
-        for (key, entry) in &self.pairs {
-            if entry.cached
-                && names(key, &slept)
-                && !view.active(entry.pair.body1)
-                && !view.active(entry.pair.body2)
-            {
-                self.sleep_due.insert(*key);
+        if !slept.is_empty() {
+            for (key, entry) in &self.pairs {
+                if entry.cached
+                    && names(key, &slept)
+                    && !view.active(entry.pair.body1)
+                    && !view.active(entry.pair.body2)
+                {
+                    self.sleep_due.insert(*key);
+                }
             }
         }
         changed.clear();

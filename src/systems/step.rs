@@ -1,7 +1,7 @@
 //! `Step`: the native step and its report.
 
 use bevy::ecs::system::ResMut;
-use bevy::log::{error, warn};
+use bevy::log::{error, info_span, warn};
 use bevy::platform::time::Instant;
 use oxijolt::StepReport;
 
@@ -20,6 +20,7 @@ pub(crate) fn step(
     mut step: ResMut<PhysicsStep>,
     mut diagnostics: ResMut<JoltDiagnostics>,
 ) {
+    let _span = info_span!("oxijolt_bevy_step").entered();
     let started = Instant::now();
     let result = jolt
         .engine_mut()

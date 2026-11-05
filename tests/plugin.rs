@@ -122,6 +122,26 @@ fn plugin_alone_has_no_schedule_ambiguities() -> Result<(), JoltInitError> {
     Ok(())
 }
 
+/// The pre-step systems read the inputs they also write through change filters; their queries
+/// must initialize and run without an access conflict (Bevy panics with B0001 otherwise).
+#[test]
+fn sync_systems_initialize_without_access_conflicts() -> Result<(), JoltInitError> {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(JoltPlugin::new(JoltSettings::default())?)
+        .insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
+    app.world_mut().spawn((
+        RigidBody::Dynamic,
+        Collider::cuboid(Vec3::splat(0.5)).expect("valid cube"),
+        Transform::default(),
+    ));
+    app.update();
+    app.update();
+    assert_eq!(app.world().resource::<PhysicsStep>().get(), 1);
+    assert_eq!(app.world().resource::<JoltWorld>().body_count(), 1);
+    Ok(())
+}
+
 #[test]
 #[should_panic(expected = "plugin was already added in application")]
 fn second_plugin_in_one_app_panics() {

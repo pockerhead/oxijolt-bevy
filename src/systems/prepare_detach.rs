@@ -39,6 +39,7 @@ use crate::property_sync::{PropertyQuery, ResolvedProperties};
 use crate::resource::JoltWorld;
 use crate::systems::prepare::creation_signature;
 use crate::systems::prepare_compounds::CompoundBatch;
+use crate::systems::sync_candidates::SyncRecheck;
 
 /// The detach transaction of one parent queued this `Prepare`, with what its outcomes change in
 /// the ECS.
@@ -557,6 +558,12 @@ fn apply_remainder_motion(
     let linear_unchanged = world
         .get::<LinearVelocity>(root)
         .is_some_and(|v| v.0.to_array().map(f32::to_bits) == cached_linear);
+    // `sync_properties` compares the `Mass` request with the accepted mass written below.
+    if outcome.remainder_mass.is_some()
+        && let Some(mut recheck) = world.get_resource_mut::<SyncRecheck>()
+    {
+        recheck.properties.insert(root);
+    }
     let mut entity = world.entity_mut(root);
     if let Some(share) = outcome.remainder_mass {
         if let Some(mut sync) = entity.get_mut::<BodySync>() {

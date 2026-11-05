@@ -33,6 +33,17 @@ use bevy::ecs::system::Res;
 ///
 /// Gameplay in `FixedUpdate` reads the last tick's results and writes this tick's inputs.
 ///
+/// Profiling: the plugin's systems open `info`-level tracing spans with these names (names to
+/// filter a profile by, not a typed API): `Prepare` `oxijolt_bevy_prepare` (with
+/// `oxijolt_bevy_compound_build` for every compound geometry built inline; an async build opens it
+/// on its worker thread); `SyncToPhysics` `oxijolt_bevy_sync_properties`, then
+/// `oxijolt_bevy_sync_to`; `Characters` `oxijolt_bevy_characters_sync`, then
+/// `oxijolt_bevy_characters_update` (feature `character`); `Step` `oxijolt_bevy_step`;
+/// `SyncFromPhysics` `oxijolt_bevy_sync_from`, then `oxijolt_bevy_interpolation_reconcile`;
+/// `Events` `oxijolt_bevy_events`; `Breakables` `oxijolt_bevy_breakables`. Around the fixed loop,
+/// `oxijolt_bevy_interpolation_restore` runs before it and `oxijolt_bevy_interpolation_ease` after
+/// it. A span covers the system's own work, not Bevy's parameter fetch.
+///
 /// ```
 /// use bevy::prelude::*;
 /// use oxijolt_bevy::PhysicsSystems;

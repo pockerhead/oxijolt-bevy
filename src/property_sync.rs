@@ -1,13 +1,31 @@
 //! The property components of a body resolved against its motion type, and the per-body cache of
 //! the values Jolt accepted.
 
-use bevy::ecs::query::{Has, QueryData};
+use bevy::ecs::component::Component;
+use bevy::ecs::lifecycle::Remove;
+use bevy::ecs::observer::On;
+use bevy::ecs::query::{Has, QueryData, With};
+use bevy::ecs::system::{Query, ResMut};
 use oxijolt::{BodyError, BodySettings, MotionQuality, ObjectLayer};
 
 use crate::components::RigidBody;
+use crate::ownership::BodyHandle;
 use crate::properties::{
     Ccd, CollisionGroup, CollisionLayer, Damping, Friction, GravityScale, Mass, Restitution, Sensor,
 };
+use crate::systems::sync_candidates::SyncRecheck;
+
+/// Observer: a body entity that loses the property component `T` is rechecked by
+/// `sync_properties`, which applies the default. A removal leaves no change tick to find it by.
+pub(crate) fn property_removed<T: Component>(
+    on: On<Remove<T>>,
+    bodies: Query<(), With<BodyHandle>>,
+    mut recheck: ResMut<SyncRecheck>,
+) {
+    if bodies.contains(on.entity) {
+        recheck.properties.insert(on.entity);
+    }
+}
 
 /// The property components of one entity, each optional.
 #[derive(QueryData)]

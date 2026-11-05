@@ -3,8 +3,10 @@
 
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::MessageWriter;
-use bevy::ecs::system::{Query, ResMut};
-use bevy::log::{error, warn};
+use std::collections::BTreeSet;
+
+use bevy::ecs::system::{Local, Query, ResMut};
+use bevy::log::{error, info_span, warn};
 use oxijolt::{Activation, BodyError, BodyId};
 
 use crate::components::RigidBody;
@@ -13,6 +15,7 @@ use crate::engine::Engine;
 use crate::ownership::{BodyHandle, BodySync};
 use crate::property_sync::{PropertyCache, PropertyQuery, PropertyRejections};
 use crate::resource::JoltWorld;
+use crate::systems::sync_candidates::{PropertyCandidates, SyncRecheck};
 
 /// The live bodies with their property components and caches.
 type Bodies<'w, 's> = Query<'w, 's, (&'static BodyHandle, PropertyQuery, &'static mut BodySync)>;
@@ -79,16 +82,29 @@ fn sync_sensor(
 /// every tick while it differs from the applied one, since a constraint or pending loads may go
 /// away; it is reported again only for another request or another error. A dynamic or kinematic
 /// body is woken by the filter and mass changes, a static one is not.
+///
+/// Only the bodies whose visit can change something are visited: those with a property component
+/// changed, inserted or removed, new bodies, bodies whose accepted mass `Prepare` rewrote, bodies
+/// re-enabled after Bevy's `Disabled`, and bodies whose mass request differed from the applied
+/// mass after their last visit. Any other body's request equals what Jolt holds. A write that
+/// bypasses change detection is not guaranteed to be seen: it is applied only when the body is
+/// visited for another reason.
 pub(crate) fn sync_properties(
     mut jolt: ResMut<JoltWorld>,
     mut bodies: Bodies,
+    candidates: PropertyCandidates,
+    mut retry: Local<BTreeSet<Entity>>,
+    mut recheck: ResMut<SyncRecheck>,
     mut rejected: MessageWriter<BodyInputRejected>,
 ) {
+    let _span = info_span!("oxijolt_bevy_sync_properties").entered();
     let engine = jolt.engine_mut();
-    for (owner, id) in engine.live_bodies() {
-        let Some(entity) = Entity::try_from_bits(owner) else {
-            continue;
-        };
+    let candidates = candidates.gather(
+        engine,
+        std::mem::take(&mut recheck.properties),
+        std::mem::take(&mut retry),
+    );
+    for (id, entity) in candidates {
         let Ok((handle, properties, mut sync)) = bodies.get_mut(entity) else {
             error!("live body {id:?} has no entity {entity} with a handle");
             continue;
@@ -224,6 +240,8 @@ pub(crate) fn sync_properties(
                         report(BodyInputError::Mass(error));
                     }
                     cache.rejected.mass = Some((desired.mass, error));
+                    // The body is visited again on the next tick for the retry.
+                    retry.insert(entity);
                 }
             }
         }

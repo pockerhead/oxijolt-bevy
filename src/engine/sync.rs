@@ -6,15 +6,20 @@ use oxijolt::{Activation, BodyError, BodyId, Quat, RVec3, Vec3};
 use super::world::Engine;
 
 impl Engine {
-    /// Every live body as `(owner, id)`, ascending by `BodyId::to_raw()`.
-    pub(crate) fn live_bodies(&self) -> Vec<(u64, BodyId)> {
-        let mut live: Vec<_> = self
-            .bodies
-            .live()
-            .map(|slot| (slot.owner, slot.id))
-            .collect();
-        live.sort_unstable_by_key(|&(_, id)| id.to_raw());
-        live
+    /// Every live body as `(owner, id)`, in index order. Not `BodyId::to_raw()` order: a reused
+    /// index carries a higher sequence number. Callers that need raw order must sort.
+    pub(crate) fn live_bodies(&self) -> impl Iterator<Item = (u64, BodyId)> + '_ {
+        self.bodies.live().map(|slot| (slot.owner, slot.id))
+    }
+
+    /// The number of owned bodies in any state, including those waiting for removal.
+    pub(crate) fn owned_body_count(&self) -> usize {
+        self.bodies.owned_count()
+    }
+
+    /// Every live body created kinematic as `(owner, id)`, ascending by `BodyId::to_raw()`.
+    pub(crate) fn live_kinematic(&self) -> impl Iterator<Item = (u64, BodyId)> + '_ {
+        self.bodies.live_kinematic()
     }
 
     /// Moves a body to `position` and `rotation`. A dynamic or kinematic body wakes; a static one

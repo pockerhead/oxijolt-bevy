@@ -9,7 +9,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageWriter;
 use bevy::ecs::query::Has;
 use bevy::ecs::system::{Commands, Query, Res, ResMut};
-use bevy::log::{error, warn};
+use bevy::log::{error, info_span, warn};
 use bevy::math::{Quat, Vec3};
 use bevy::transform::components::Transform;
 use oxijolt::{CharacterError, ExtendedUpdateSettings};
@@ -231,6 +231,7 @@ pub(crate) fn sync_characters(
     mut changes: MessageWriter<CharacterLiveChangeUnsupported>,
     mut rejected: MessageWriter<CharacterInputRejected>,
 ) {
+    let _span = info_span!("oxijolt_bevy_characters_sync").entered();
     let engine = jolt.engine_mut();
     for (owner, id) in engine.characters_in_order() {
         let Some(entity) = Entity::try_from_bits(owner) else {
@@ -366,6 +367,7 @@ pub(crate) fn update_characters(
     mut characters: UpdateQuery,
     mut rejected: MessageWriter<CharacterInputRejected>,
 ) {
+    let _span = info_span!("oxijolt_bevy_characters_update").entered();
     let mut inputs = BTreeMap::new();
     for (entity, _, velocity, settings, filter, transform, sync, _) in &characters {
         // Held, or waiting for a pose that replaces a refused one: not updated.

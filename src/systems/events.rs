@@ -6,7 +6,7 @@ use bevy::ecs::entity::Entity;
 use bevy::ecs::message::MessageWriter;
 use bevy::ecs::query::{Added, With};
 use bevy::ecs::system::{Query, ResMut};
-use bevy::log::{error, warn};
+use bevy::log::{error, info_span, warn};
 
 use crate::convert::{translation_from_jolt, vec3_from_jolt};
 use crate::engine::{ContactIssue, EndFact, StartFact, StartImpact, StepFacts};
@@ -27,6 +27,7 @@ pub(crate) fn publish_events(
     mut ends: MessageWriter<CollisionEnd>,
     mut raw: MessageWriter<StepEvents>,
 ) {
+    let _span = info_span!("oxijolt_bevy_events").entered();
     let opted_in: BTreeSet<u64> = newly.iter().map(Entity::to_bits).collect();
     let eligible = |owner: u64| Entity::try_from_bits(owner).is_some_and(|e| opted.contains(e));
     let published = jolt.engine_mut().publish(eligible, &opted_in);

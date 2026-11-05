@@ -620,10 +620,12 @@ impl Engine {
     ) {
         profile.created += u32::try_from(created.len()).unwrap_or(u32::MAX);
         for created in created {
-            let is_static = self
+            let motion = self
                 .world
                 .body(created.id)
-                .is_ok_and(|body| body.motion_type() == MotionType::Static);
+                .map(|body| body.motion_type())
+                .ok();
+            let is_static = motion == Some(MotionType::Static);
             let output = &outputs[created.index];
             let republished = created.compound.is_some();
             self.bodies.insert(
@@ -631,6 +633,7 @@ impl Engine {
                 output.owner,
                 output.key.0,
                 is_static,
+                motion == Some(MotionType::Kinematic),
                 created.shape,
                 created.compound,
             );

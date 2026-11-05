@@ -15,6 +15,7 @@ mod detach_motion;
 mod detach_moving;
 mod joint_solver;
 mod joints;
+mod kinematic_set;
 mod ordering;
 mod properties;
 mod queries;

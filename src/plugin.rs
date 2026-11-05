@@ -31,10 +31,15 @@ use crate::joint_diagnostics::{
     JointCreationFailed, JointLiveChangeUnsupported, JointOrphaned, JointRemovalFailed,
 };
 use crate::ownership::SpawnCounter;
+use crate::properties::{
+    Ccd, CollisionGroup, CollisionLayer, Damping, Friction, GravityScale, Mass, Restitution, Sensor,
+};
+use crate::property_sync::property_removed;
 use crate::resource::JoltWorld;
 use crate::schedule::{
     PhysicsPaused, PhysicsStep, PhysicsSystems, StepConfig, TickPlan, step_executed, tick_steps,
 };
+use crate::systems::sync_candidates::{SyncRecheck, body_enabled};
 use crate::systems::{
     break_joints, prepare, publish_events, reset_frame_counters, step, sync_from_physics,
     sync_properties, sync_to_physics,
@@ -494,6 +499,7 @@ impl Plugin for JoltPlugin {
             .init_resource::<JoltDiagnostics>()
             .init_resource::<TickPlan>()
             .init_resource::<InterpolationClock>()
+            .init_resource::<SyncRecheck>()
             .add_message::<BodyCreationFailed>()
             .add_message::<BodyRemovalFailed>()
             .add_message::<BodyInputRejected>()
@@ -575,7 +581,17 @@ impl Plugin for JoltPlugin {
             .add_observer(member_parent_inserted)
             .add_observer(rigid_body_inserted)
             .add_observer(root_parent_inserted)
-            .add_observer(root_parent_removed);
+            .add_observer(root_parent_removed)
+            .add_observer(body_enabled)
+            .add_observer(property_removed::<Friction>)
+            .add_observer(property_removed::<Restitution>)
+            .add_observer(property_removed::<CollisionLayer>)
+            .add_observer(property_removed::<GravityScale>)
+            .add_observer(property_removed::<Sensor>)
+            .add_observer(property_removed::<Ccd>)
+            .add_observer(property_removed::<Damping>)
+            .add_observer(property_removed::<CollisionGroup>)
+            .add_observer(property_removed::<Mass>);
         #[cfg(feature = "character")]
         {
             use crate::character::sync::{sync_characters, update_characters};

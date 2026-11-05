@@ -178,6 +178,12 @@ All notable changes to this crate are documented here. The format follows
   geometry build, on any thread), and one debug event of target `oxijolt_bevy::detach_profile` per `Prepare`
   that ran detach transactions (batches, outputs, created, and the nanoseconds of the creations, the parents'
   `set_shape`, the inline remainders and the broad-phase optimization).
+- Tracing spans at `info` level for every pre- and post-step system: `oxijolt_bevy_sync_properties`,
+  `oxijolt_bevy_sync_to`, `oxijolt_bevy_characters_sync`, `oxijolt_bevy_characters_update` (feature
+  `character`), `oxijolt_bevy_step`, `oxijolt_bevy_sync_from`, `oxijolt_bevy_events` and
+  `oxijolt_bevy_breakables`, listed on `PhysicsSystems`. Benchmark `sync_scale` (`benches/sync_scale.rs`,
+  results in `docs/bench/sync-scale.md`): the cost of each of these systems at 1000 to 9000 live bodies with
+  1 to 100 % of them awake.
 - `PhysicsInterpolation`, an opt-in marker that eases a body's rendered `Transform` (translation and
   rotation; scale untouched) between its last two physics ticks by `Time<Fixed>::overstep_fraction()`, after
   the fixed loop of every frame, and puts the authoritative pose back before the next one, so Jolt never sees
@@ -273,6 +279,27 @@ All notable changes to this crate are documented here. The format follows
 
 ### Changed
 
+- Performance: the two pre-step systems no longer visit every live body on every tick. The input sync
+  visits the bodies with a changed `Transform`, `LinearVelocity`, `AngularVelocity` or `ExternalImpulse`, a
+  pending `Teleport`, a missing synced component, a nonzero `ExternalForce` or `ExternalTorque`, every
+  kinematic body on a stepping tick, new bodies, and the bodies with a step-only input seen on a tick that
+  did not step. On a stepping tick after a readback that wrote at least half of the bodies it visits every
+  live body, as before. The property sync visits the bodies with a property component changed, inserted or
+  removed, new bodies, bodies whose `Mass` was refused (retried every tick, as before) and compound parents
+  whose mass a detach remainder rewrote. Both recheck a body whose Bevy `Disabled` is removed, so edits made
+  while it was hidden still apply. The event reduction skips its whole-table passes when nothing ended,
+  changed or slept, and the readback reuses the poses of awake bodies Jolt already read under one lock.
+  Results are bit-identical to before (for every write that goes through change detection). Measured in
+  `docs/bench/sync-scale.md`.
+- The body sync now relies on Bevy's change detection to find edited bodies (the bit cache still decides
+  what is applied). A write made with `bypass_change_detection` or `set_last_changed`, and a change older
+  than Bevy's `MAX_CHANGE_AGE` (only after an extremely long pause of `Time<Virtual>`), are no longer
+  guaranteed to be seen by the sync of `Transform`, the velocities, the impulse and the property components:
+  they are applied only when the body is visited for another reason. An entity hidden by
+  a custom disabling component (`World::register_disabling_component`) and edited while hidden is not
+  rechecked when it is shown again; Bevy's own `Disabled` is.
+- The pre-step systems no longer log an error on every tick for a live body whose entity is disabled or
+  holds no matching handle.
 - The `Debug` output of `JoltSettings` has the creation budget and the optimize interval and threshold.
 - `BodyCreationError::RequestInvalidated` also ends a request deferred by the creation budget; its `Display`
   text no longer names only the convex hull.

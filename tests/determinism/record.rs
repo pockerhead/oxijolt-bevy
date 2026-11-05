@@ -310,6 +310,10 @@ fn record(
         .map(|(entity, transform)| (entity, pose_bits(transform)))
         .collect();
     let step = step.get();
+    // A tick that did not step (`PhysicsPaused`) gets no record: digests are one per step.
+    if recording.ticks.last().is_some_and(|tick| tick.step == step) {
+        return;
+    }
     let mut digests = Vec::new();
     let mut labels = Vec::new();
     let mut sightings = Vec::new();
@@ -440,9 +444,10 @@ pub fn run(request: &Request) -> Report {
         support::update(&mut app, request.chunk, chunk);
     }
     let step = app.world().resource::<PhysicsStep>().get();
+    let steps = request.scene.steps();
     assert_eq!(
-        step, ticks,
-        "GATE broken: {step} physics steps ran, expected {ticks}"
+        step, steps,
+        "GATE broken: {step} physics steps ran, expected {steps}"
     );
     let diag = Diag {
         creation_failed: support::collected::<BodyCreationFailed>(&app).len() as u64,
