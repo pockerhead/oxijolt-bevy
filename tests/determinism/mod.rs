@@ -59,6 +59,7 @@ pub enum Scene {
     InlineCompounds,
     BodyBudget,
     SleeperInputs,
+    SleepSet,
     /// Characters (feature `character`): kept out of [`Scene::ALL`], run by its own law test.
     #[cfg(feature = "character")]
     Characters,
@@ -66,7 +67,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene, in the order the law runs them.
-    pub const ALL: [Scene; 16] = [
+    pub const ALL: [Scene; 17] = [
         Scene::BoxStack,
         Scene::ParallelSpawners,
         Scene::DespawnAfterEvents,
@@ -83,6 +84,7 @@ impl Scene {
         Scene::InlineCompounds,
         Scene::BodyBudget,
         Scene::SleeperInputs,
+        Scene::SleepSet,
     ];
 
     pub fn name(self) -> &'static str {
@@ -103,6 +105,7 @@ impl Scene {
             Scene::InlineCompounds => "inline_compounds",
             Scene::BodyBudget => "body_budget",
             Scene::SleeperInputs => "sleeper_inputs",
+            Scene::SleepSet => "sleep_set",
             #[cfg(feature = "character")]
             Scene::Characters => "characters",
         }

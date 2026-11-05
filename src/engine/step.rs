@@ -71,6 +71,8 @@ impl Engine {
     /// Immediately before the native step it records which breakable joints have an active
     /// endpoint; after a successful step it adds the joints of the bodies the step put to sleep.
     /// Together they are the joints the next break pass evaluates (empty after a failed step).
+    /// The bodies the step put to sleep, and the bodies a sleep request put to sleep before it,
+    /// are read back once; a failed step keeps the request's bodies for the next one.
     ///
     /// # Errors
     ///
@@ -100,7 +102,24 @@ impl Engine {
             }));
         self.deactivated.sort_by_key(|id| id.to_raw());
         self.deactivated.dedup();
-        self.breakables.admit_deactivated(&self.deactivated);
+        // A body a request put to sleep was inactive when the snapshot was taken, so its joints
+        // were not solved in this step and their impulses are stale.
+        self.slept.sort_by_key(|id| id.to_raw());
+        self.slept.dedup();
+        let fallen_asleep: Vec<BodyId> = self
+            .deactivated
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.slept
+                    .binary_search_by_key(&id.to_raw(), |slept| slept.to_raw())
+                    .is_err()
+            })
+            .collect();
+        self.breakables.admit_deactivated(&fallen_asleep);
+        self.deactivated.append(&mut self.slept);
+        self.deactivated.sort_by_key(|id| id.to_raw());
+        self.deactivated.dedup();
         let revisions = self.body_revisions(&events, true);
         self.facts.push(StepFacts {
             step: stamp,
@@ -143,7 +162,7 @@ impl Engine {
     }
 
     /// The owned live bodies whose state the last step changed: the awake ones and the ones it put
-    /// to sleep, ascending by raw id. An awake body carries the pose read for it under the
+    /// to sleep, and the bodies a sleep request put to sleep before it, ascending by raw id. An awake body carries the pose read for it under the
     /// world's one multi-body lock; a body the step put to sleep carries `None` (read it with
     /// [`body_state`](Self::body_state)). A `Deactivated` id of a body removed while awake, or of
     /// a reused index, matches no live record and is dropped.

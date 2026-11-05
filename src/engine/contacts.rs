@@ -214,9 +214,9 @@ pub(crate) struct Published {
 }
 
 /// Read access to what the reducer asks about bodies.
-struct View<'a> {
-    world: &'a PhysicsWorld,
-    bodies: &'a BodyTable,
+pub(super) struct View<'a> {
+    pub(super) world: &'a PhysicsWorld,
+    pub(super) bodies: &'a BodyTable,
 }
 
 impl View<'_> {
@@ -557,15 +557,7 @@ impl ActivePairs {
             })
             .collect();
         if !slept.is_empty() {
-            for (key, entry) in &self.pairs {
-                if entry.cached
-                    && names(key, &slept)
-                    && !view.active(entry.pair.body1)
-                    && !view.active(entry.pair.body2)
-                {
-                    self.sleep_due.insert(*key);
-                }
-            }
+            self.mark_sleep_due(view, &slept);
         }
         changed.clear();
 
@@ -604,6 +596,21 @@ impl ActivePairs {
                     };
                     push_end(out, &entry, step, |id, owner| view.live(id, owner));
                 }
+            }
+        }
+    }
+
+    /// Marks the cached pairs that name a body of `slept` and whose bodies are all inactive as
+    /// due to sleep: their next native Removed is the sleep removal, not a separation. Adds to the
+    /// marks already held.
+    pub(super) fn mark_sleep_due(&mut self, view: &View<'_>, slept: &BTreeSet<u32>) {
+        for (key, entry) in &self.pairs {
+            if entry.cached
+                && names(key, slept)
+                && !view.active(entry.pair.body1)
+                && !view.active(entry.pair.body2)
+            {
+                self.sleep_due.insert(*key);
             }
         }
     }

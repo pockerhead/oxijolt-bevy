@@ -298,6 +298,20 @@ All notable changes to this crate are documented here. The format follows
   10); the benchmark `body_budget` (`docs/bench/body-budget.md`: per-body creation and removal cost, the rest
   merge into an inline static root, and the worst tick of a 2400-body burst with and without the budget) and
   the example `body_budget`.
+- Sleep requests: the command `SleepBodies { bodies }` puts the native bodies of a set of entities to sleep in
+  one call, first in `PhysicsSystems::SyncToPhysics` of the first tick that steps (requests wait through
+  `PhysicsPaused` and rejected timesteps), each body once, in ascending body id. Each request gets one
+  `SleepOutcome` message, in command order: its entities, the ones no longer spawned (`despawned`, dropped
+  from the set without failing it) and a result. A request is all or nothing: `SleepError` lists every
+  `SleepRefused` entity with its `SleepRefusal` (`NoBody`, `Static`, `Kinematic`, `Character`), and then
+  nothing of it sleeps. The caller passes whole islands; a contact or joint with an awake body, inputs and the
+  other documented wakes wake the set again.
+- A body put to sleep by a request is read back in that tick (zero `LinearVelocity` and `AngularVelocity`,
+  the native pose) and leaves the readback set from the next tick on, like a body the step put to sleep. Its
+  contacts are kept through the sleep (no `CollisionEnd`), and its joints are not sampled by the breakable
+  pass of that step. The request tick's `StepEvents` step batch holds a `Deactivated` record, ascending by
+  body id, for each body that was awake.
+- Test `tests/law_sleep_set.rs`; law 4's corpus gains the scene `sleep_set`; the example `sleep_set`.
 
 ### Changed
 

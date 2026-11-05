@@ -786,6 +786,33 @@ jobs:
             bash ci/exact-test.sh "$name" --test law_body_budget_lifecycle || exit 1
           done
 
+      - name: Sleep requests
+        run: |
+          for name in sleep_calls_go_in_raw_order_once a_slept_island_stays_asleep_without_contacts \
+            a_partial_island_is_woken_again slept_bodies_are_read_back_once_and_leave \
+            a_request_slept_pair_is_kept_through_sleep request_slept_joints_are_not_evaluated \
+            a_removal_before_the_request_keeps_the_set_asleep \
+            a_natural_sleep_mark_survives_an_unrelated_request \
+            a_failed_step_keeps_the_request_for_the_next_one; do
+            bash ci/exact-test.sh "engine::tests::sleep::$name" --lib || exit 1
+          done
+          for name in a_pile_held_awake_by_its_rocking_blocker_sleeps_and_stays_asleep \
+            a_slept_body_leaves_the_readback_set_the_same_tick \
+            a_contact_with_an_awake_body_wakes_the_pile \
+            a_near_body_within_the_speculative_distance_wakes_it \
+            a_ground_layer_change_in_the_request_tick_wakes_the_set a_joint_to_an_awake_body_wakes_it \
+            a_nonzero_force_wakes_it_at_once a_same_tick_impulse_wakes_and_moves_it \
+            a_partial_island_is_woken_at_the_next_step \
+            a_despawned_member_is_dropped_and_the_rest_sleeps \
+            a_despawn_after_prepare_is_dropped_and_the_set_wakes \
+            a_despawn_of_a_slept_member_in_a_later_tick_wakes_the_set \
+            refusals_are_typed_and_nothing_sleeps a_request_in_a_pause_waits_for_the_first_step \
+            a_dynamic_compound_root_sleeps_whole the_body_put_to_sleep_renders_its_final_pose \
+            the_slept_pile_keeps_its_contacts a_slept_breakable_joint_is_not_sampled_again \
+            outcomes_follow_command_order; do
+            bash ci/exact-test.sh "$name" --test law_sleep_set || exit 1
+          done
+
       - name: Law 9 interpolation
         run: |
           for name in interpolation::tests::blend_equal_endpoints_are_verbatim \
@@ -878,6 +905,9 @@ jobs:
       - name: Example body_budget
         run: cargo run --locked --example body_budget
 
+      - name: Example sleep_set
+        run: cargo run --locked --example sleep_set
+
       - name: Clippy (character)
         run: cargo clippy --locked --all-targets --features character -- -D warnings
 
@@ -962,6 +992,9 @@ jobs:
 
       - name: Creation budget with characters
         run: bash ci/exact-test.sh a_character_gaining_a_rigid_body_waits_for_one_body --test law_body_budget_lifecycle --features character
+
+      - name: Sleep requests with characters
+        run: bash ci/exact-test.sh a_character_is_refused --test law_sleep_set --features character
 
       - name: Law 4 characters
         run: |

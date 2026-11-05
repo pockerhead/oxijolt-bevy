@@ -123,6 +123,7 @@ fn every_pre_and_post_step_system_has_its_span() {
     reset();
     update(&mut app, 1, 1);
     let mut names = vec![
+        "oxijolt_bevy_sleep_bodies",
         "oxijolt_bevy_sync_properties",
         "oxijolt_bevy_sync_to",
         "oxijolt_bevy_step",

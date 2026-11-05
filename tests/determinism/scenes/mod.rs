@@ -18,6 +18,7 @@ mod live_properties;
 mod moving_compounds;
 mod parallel_spawners;
 mod queries;
+mod sleep_set;
 mod sleeper_inputs;
 
 use std::num::NonZeroU32;
@@ -51,6 +52,7 @@ pub fn install(app: &mut App, request: &Request) {
         Scene::InlineCompounds => inline_compounds::install(app, request),
         Scene::BodyBudget => body_budget::install(app, request),
         Scene::SleeperInputs => sleeper_inputs::install(app, request.perturb),
+        Scene::SleepSet => sleep_set::install(app),
         #[cfg(feature = "character")]
         Scene::Characters => characters::install(app, request),
     }
@@ -75,6 +77,7 @@ pub fn expected_labels(scene: Scene, step: u64) -> Vec<u32> {
         Scene::InlineCompounds => inline_compounds::expected(step),
         Scene::BodyBudget => body_budget::expected(step),
         Scene::SleeperInputs => sleeper_inputs::expected(step),
+        Scene::SleepSet => sleep_set::expected(step),
         #[cfg(feature = "character")]
         Scene::Characters => characters::expected(step),
     };
@@ -106,10 +109,10 @@ pub fn expected_diag(scene: Scene) -> Diag {
 
 /// The fixed ticks of a scene that do not step (`PhysicsPaused`).
 pub fn paused_ticks(scene: Scene) -> u64 {
-    if scene == Scene::SleeperInputs {
-        sleeper_inputs::PAUSED_TICKS
-    } else {
-        0
+    match scene {
+        Scene::SleeperInputs => sleeper_inputs::PAUSED_TICKS,
+        Scene::SleepSet => sleep_set::PAUSED_TICKS,
+        _ => 0,
     }
 }
 
@@ -182,6 +185,7 @@ pub fn witnesses(scene: Scene, rows: &[(Request, Report)]) -> Result<(), String>
         Scene::InlineCompounds => inline_compounds::witnesses(rows),
         Scene::BodyBudget => body_budget::witnesses(rows),
         Scene::SleeperInputs => sleeper_inputs::witnesses(rows),
+        Scene::SleepSet => sleep_set::witnesses(rows),
         #[cfg(feature = "character")]
         Scene::Characters => characters::witnesses(rows),
     }

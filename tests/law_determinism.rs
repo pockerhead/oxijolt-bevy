@@ -623,6 +623,7 @@ fn law4_requests_round_trip_or_are_rejected() {
             }
         }
     }
+    assert_eq!(Scene::parse("sleep_set"), Some(Scene::SleepSet));
     assert_eq!(
         Request::parse("box_stack,pool1,1,0,0,1,0").map(|r| (r.substeps, r.interpolate)),
         Ok((1, false)),

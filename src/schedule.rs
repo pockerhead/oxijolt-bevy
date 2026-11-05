@@ -15,7 +15,8 @@ use bevy::ecs::system::Res;
 ///   The only place native objects are created or removed. With
 ///   [`JoltSettings::with_creation_budget`](crate::JoltSettings::with_creation_budget) it creates
 ///   at most that many leaf bodies per run; the other leaf requests wait for a later `Prepare`.
-/// - `SyncToPhysics`: user inputs written to Jolt.
+/// - `SyncToPhysics`: first, the queued [`SleepBodies`](crate::SleepBodies) requests, on stepping
+///   ticks; then user inputs written to Jolt.
 /// - `Step`: one native step of `Time<Fixed>::timestep()` in
 ///   [`JoltSettings::substeps`](crate::JoltSettings::substeps) collision steps; the step report goes
 ///   to [`JoltDiagnostics`](crate::JoltDiagnostics).
@@ -36,7 +37,8 @@ use bevy::ecs::system::Res;
 /// Profiling: the plugin's systems open `info`-level tracing spans with these names (names to
 /// filter a profile by, not a typed API): `Prepare` `oxijolt_bevy_prepare` (with
 /// `oxijolt_bevy_compound_build` for every compound geometry built inline; an async build opens it
-/// on its worker thread); `SyncToPhysics` `oxijolt_bevy_sync_properties`, then
+/// on its worker thread); `SyncToPhysics` `oxijolt_bevy_sleep_bodies`, then
+/// `oxijolt_bevy_sync_properties`, then
 /// `oxijolt_bevy_sync_to`; `Characters` `oxijolt_bevy_characters_sync`, then
 /// `oxijolt_bevy_characters_update` (feature `character`); `Step` `oxijolt_bevy_step`;
 /// `SyncFromPhysics` `oxijolt_bevy_sync_from`, then `oxijolt_bevy_interpolation_reconcile` and
@@ -105,7 +107,8 @@ impl PhysicsStep {
 /// While `PhysicsPaused(true)`: `Prepare` still runs (despawned bodies are removed natively, new ones
 /// created) and pose writes still reach Jolt; the step, the output sync, the events and the
 /// breakable pass skip; [`PhysicsStep`] does not advance; persistent forces are not applied and
-/// queued impulses are kept until a step runs. A paused `Time<Virtual>` instead runs no fixed tick
+/// queued impulses are kept until a step runs; [`SleepBodies`](crate::SleepBodies) requests wait
+/// for a tick that steps. A paused `Time<Virtual>` instead runs no fixed tick
 /// at all, so nothing physics runs. The plugin initialises it to `false` and keeps a value inserted
 /// before it.
 ///

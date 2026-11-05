@@ -106,7 +106,8 @@ PhysicsSystems::{Prepare, SyncToPhysics, Characters, Step, SyncFromPhysics, Even
 
 Users order against sets, never against plugin systems. The plugin runs no schedule of its own.
 Every plugin system except `reset_frame_counters` (in `First`) opens an `info`-level tracing span named after
-it, so a profile can split the window between two sets: `oxijolt_bevy_prepare`, `oxijolt_bevy_sync_properties`,
+it, so a profile can split the window between two sets: `oxijolt_bevy_prepare`, `oxijolt_bevy_sleep_bodies`,
+`oxijolt_bevy_sync_properties`,
 `oxijolt_bevy_sync_to`, `oxijolt_bevy_characters_sync`, `oxijolt_bevy_characters_update`, `oxijolt_bevy_step`,
 `oxijolt_bevy_sync_from`, `oxijolt_bevy_interpolation_reconcile`, `oxijolt_bevy_events` and
 `oxijolt_bevy_breakables` (plus `oxijolt_bevy_compound_build` and the interpolation restore and ease around
@@ -144,6 +145,11 @@ detection at `Error`, and a conflict with a Bevy system whose order cannot chang
    lower-id body of the same `Prepare` would have woken it first. A `Prepare` that creates or removes one body
    reports as before. Detach outputs (D6) and character inner bodies (D17) are still created one by one.
 2. `SyncToPhysics`: `Transform` teleports, kinematic targets, velocities, forces, impulses (D10).
+   Amended for sleep requests: first in the set, before the property sync, the queued `SleepBodies`
+   requests are applied, on stepping ticks only (D3), checked against the state after this tick's `Prepare`.
+   Phase rule: what this tick's `Prepare` did (creations, removals and the neighbours they wake, compound and
+   detach publications, joint changes) comes before the request and is overridden by it for the set; the
+   inputs of `SyncToPhysics`, the characters and the step come after it, so an input that wakes wins.
    Then `Characters` (D17): character teleports and holds on every tick, the character updates on stepping
    ticks; empty without the `character` feature.
 3. `Step`: `step_with_collision_steps(timestep, substeps)` (oxijolt `world.rs` line 729 [src][oj-world]), then
@@ -215,7 +221,9 @@ Two pauses:
   oxijolt `constraint/world.rs` lines 648-649 [src][oj-cworld]; body removal wakes non-static bodies within the speculative
   contact distance, `body/access.rs` lines 167-168 [src][oj-access]). So a paused `Prepare` drains `take_events` into
   maintenance facts stamped with the current `PhysicsStep`; they are published at the next `Events` run,
-  flagged as maintenance facts, and the native queue stays bounded. Leaf creations deferred by the creation
+  flagged as maintenance facts, and the native queue stays bounded. Sleep requests (`SleepBodies`, D11) wait,
+  untouched and without an outcome, for the first tick that steps, and are checked against that tick's
+  state; so do they on a tick whose timestep is rejected. Leaf creations deferred by the creation
   budget (D4) drain under `PhysicsPaused`, one budget per `Prepare`; under a paused `Time<Virtual>` no
   `Prepare` runs and they keep waiting.
 
@@ -843,6 +851,9 @@ game's measurements.
   the last collision step against a 0.5 s timer, `PhysicsSystem.cpp` lines 2517-2519 [src][sys-ps]; activation
   resets that timer, `BodyManager.cpp` line 511 [src][sys-bm]) and the `Deactivated` union then admits its
   stale sample; such step lengths are not a destruction configuration.
+  Amended for sleep requests: the `Deactivated` union covers the bodies the step put to sleep, not the bodies
+  a sleep request put to sleep before the step. Those were inactive in the snapshot, so their joints were not
+  solved in that step and a sample would be stale; their confirmation count is not touched.
 - **Confirmation.** Per joint `(count, last_step)`. A sample counts only if `last_step == PhysicsStep - 1`;
   otherwise the count restarts at 1. An under-threshold sample, disabling, or a changed `BreakableJoint` value
   reset it; re-inserting an equal value keeps the count (equality by value, amended in M9). Validation at insert: thresholds finite and > 0, or `f32::INFINITY` (never on that
@@ -932,6 +943,12 @@ source covers (`tests/law_sync_inputs.rs`, `tests/law_sync_properties.rs`). The 
 is equivalent on today's creation and detach paths. The scene `sleeper_inputs` of law 4 drives the same
 inputs on sleepers at 1 and 2 collision steps.
 
+**Amended for sleep requests.** `SleepBodies` requests run first in `SyncToPhysics`, before the property sync
+and the inputs above (D2). A same-tick input that wakes a body (an accepted pose or `Teleport`, a velocity not
+near zero, an `ExternalImpulse`, a nonzero `ExternalForce` or `ExternalTorque`, which is added on every
+stepping tick) therefore wins over the request and the outcome is still `Ok`; the opposite order would zero
+this tick's velocity and impulse writes.
+
 **Gate.** Laws 5 (kinematic target vs teleport, final sleep pose, impulses and forces) and 6 (no plugin force).
 
 ### D11. Events and step facts
@@ -997,6 +1014,35 @@ normal at `toi == 0`.
   they are in-crate engine tests (section 4, row 7). Since M7 the sensor and restitution cases also have App
   rows through the `Sensor` and `Restitution` components (`tests/law_events_layers.rs`), next to the layer and
   group rows; the engine cases stay as the in-step transient twins.
+
+**Amended for sleep requests.** The readback set (D2, item 4) also holds the bodies a sleep request put to
+sleep in this tick, awake or not before it: each is read back once (zero velocities, the native pose) and leaves
+the set from the next tick on, like a body the step put to sleep. The request's `Deactivated` records (awake
+bodies only, ascending by body id) follow the tick's `Prepare` records in the step batch. Contact reducer: when
+a request is applied, the cached pairs whose bodies are now both inactive are marked as due to sleep, so the
+`Removed` Jolt reports for them in the same step (in a normal update and in the early-out when no body is
+active, `PhysicsSystem.cpp` lines 188-205 [src][sys-ps]) is read as sleep, not as a separation: no
+`CollisionEnd`, and no new `CollisionStart` when they wake.
+
+**Note (sleep requests).** Jolt sleeps islands whole, and a few rocking bodies can hold a large island awake.
+`SleepBodies { bodies }` deactivates a given set in one call (oxijolt's `BodyMut::deactivate` per body,
+ascending body id; a batch call is requested upstream). Contract, from the owner's decisions:
+- The caller passes whole islands (bodies linked by contacts within the speculative contact distance and by
+  joints). A contact constraint or joint with an awake body, an awake body's continuous collision sweep, a
+  waking input or property change from this tick's `SyncToPhysics` on (a layer, group, sensor or mass change
+  of a set body, or of any body, static included, whose bounds come within the speculative contact distance
+  of a set body's bounds), a later `Prepare` that removes a body
+  near the set, publishes a compound or detach, or changes one of its joints, a joint break in `Breakables`,
+  and a character's push wake it again; the rustdoc of `SleepBodies` lists each with its timing.
+- One `SleepOutcome` per request, in command order. All or nothing: an entity without a live body (also a
+  compound child), a static or kinematic body or a character fails the whole request with a typed
+  `SleepError`. Bodies under a nonzero persistent force or torque are not refused; they wake at once.
+- An entity despawned between the request and its application is dropped from the set and listed in
+  `SleepOutcome::despawned` without failing it. A despawn applied before the tick's `Prepare` has removed the
+  body there, and that removal has woken its neighbours already, so the rest still sleeps as one island. Limit:
+  an entity despawned after `Prepare` (a system between `Prepare` and `SyncToPhysics`), one whose native
+  removal failed and is retried, or a despawned compound child whose root is in the set still wakes the set
+  in a later `Prepare`, while the outcome says `Ok`.
 
 **Note (M11).** What M11 settled for the queries contract, against oxijolt `0e6d94b` (`QueryFilter::body_filter`,
 #17; `PhysicsWorld::cast_ray_all`, #18):
@@ -1408,7 +1454,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 1 | Ordering, `src/engine/tests/ordering.rs` (in-crate) | same pending set in permuted arrival orders gives the same ids; `Stable` before `Spawn`; duplicate `StableId` diagnostic; index reuse | sort by arrival order |
 | 2 | Removal closure, `src/engine/tests/removal.rs`; batched adds and removals, `src/engine/tests/batch.rs` and `tests/law_body_batches.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids. Batches: creation activations in body-id order with reused and mixed ids, records and `created_bodies` in request order, native motion, a refused add destroys the batch and fails each request, a full world fails the same requests; a refused body fails alone and the rest go, a removed sleeper reports nothing, `Deactivated` before the neighbours' `Activated`, the woken union in id order, one removal as before | drop the reverse-reference step; remove bodies before constraints; add in creation order; always remove one by one; drop the one-by-one fallback |
 | 3 | No orphans, `tests/law_no_orphans.rs` | seeded spawn/despawn/remove/re-add sequences of bodies, joints, couplings, compound children, hierarchy despawn, joint and body in the same frame in both orders, creation failure, `Time<Virtual>` paused despawn, zero-tick updates, `PhysicsPaused`; D5 clauses (1)-(4) after every update, via read-only diagnostics | skip the removal hook; skip the coupling closure |
-| 4 | Determinism, `tests/law_determinism.rs` (since M11 also a per-tick query digest, `tests/determinism/queries.rs`) | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, detach from dynamic and kinematic parents incl. the fallback, live property changes (M7), spatial queries before `Prepare` and after `SyncFromPhysics` over despawns, a dead compound child and a detach (M11), a budgeted burst with the optimize interval and threshold (scene `body_budget`, with the deferred count and the optimize counter in the digest) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
+| 4 | Determinism, `tests/law_determinism.rs` (since M11 also a per-tick query digest, `tests/determinism/queries.rs`) | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, detach from dynamic and kinematic parents incl. the fallback, live property changes (M7), spatial queries before `Prepare` and after `SyncFromPhysics` over despawns, a dead compound child and a detach (M11), a budgeted burst with the optimize interval and threshold (scene `body_budget`, with the deferred count and the optimize counter in the digest), sleep requests held awake, refused, waiting through a pause and with a despawned member (scene `sleep_set`) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
 | 6 | Gravity, `tests/law_gravity.rs` | default, configured and zero gravity; free fall then sleep with no plugin force; bit parity with a bare `PhysicsWorld` (supplemental) | add a per-tick plugin force |
 | 7 | Events and queries, `tests/law_events_queries.rs` and, since M7, `tests/law_events_layers.rs` (layers, groups, sensors, restitution); the events part also has in-crate engine cases in `src/engine/tests/contacts.rs` and `contacts_sleep.rs` (sensors, restitution, transients); the queries part (M11) is `tests/law_queries.rs`, `tests/law_queries_shapes.rs`, `tests/law_queries_start_overlaps.rs` and the engine cases in `src/engine/tests/queries.rs` | declared layer pairs, live layer and group changes, start/end pairing, repeated records, sleep, sensor sleep, mid-contact opt-in, despawn mid-contact, multi-substep batches, maintenance facts in `PhysicsPaused`, stale root-shape revision, pending body invisible to queries, query freshness, sorted deepest hits, inside-ray zero normal, shape-cast start-overlap depths against `overlaps` | break pair-key aggregation; let pending bodies through; drop a live layer, group or sensor setter |
@@ -1420,6 +1466,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 13 | Public API, CI from the first release | `cargo public-api` or `cargo-semver-checks` diff; rustdoc on every `pub` item | n/a (diff tool) |
 | 14 | Characters (D17), `tests/law_characters_lifecycle.rs`, `tests/law_characters.rs`, `tests/law_characters_motion.rs`, `tests/law_characters_live.rs`, `tests/law_characters_live_shape.rs`, `tests/law_interpolation_characters.rs`, engine cases in `src/engine/tests/characters.rs` and `src/engine/tests/characters_live.rs`; law 3 and law 4 (`characters` scene, feature `character`) | every creation failure and input refusal typed and reported once per value; holds; teleports on paused ticks; stairs, slopes, stick to floor, push vs stand by motion type, inner body, layer filter, compounds edited every tick, at substeps 1 and 2; creation and removal position in `Prepare`; every live setting applied on its tick and refused once per value; a new collider fitted after the pose, a did-not-fit reported once and retried until it lands, the offset waiting with it; the ground velocity read after the step | decode against the stepped revision; drop `dirty_parents` on the controller hooks; shift character history only after an update; update in `Entity` order; remove characters outside `Prepare`; create characters before the detach transactions; skip one setting's write; geometry before the pose; never retry a did-not-fit; drop the inner-body pre-check; refresh the ground velocity before the update or for every character |
 | 15 | Creation budget and optimize policy (D2, D4), `tests/law_body_budget.rs`, `tests/law_body_budget_lifecycle.rs`, in-crate `src/engine/tests/budget.rs` and `src/systems/budget_tests.rs`; law 4 scene `body_budget` | budget off unchanged (one `Prepare`, query-order messages); exactly `n` admitted in `(StableId, spawn)` order, not `Entity` order; drain and visibility, also under `PhysicsPaused`, kept under a paused `Time<Virtual>`; rejections free; compound roots and detach outputs never budgeted; a deferred leaf merged into an inline static root never gets a body; one outcome for every input that changes while a request waits; `OwnerTaken` deferred only with a budget; optimize interval with catch-up and threshold (detach outputs and the moving fallback counted), through the engine and the plugin; the `body_profile` event | sort by `Entity`; count rejections; keep the hull record or `CreationFailed` of a fresh record; drop the generation check; reconcile before the compound scan; drop `end_deferred` for rejections; `>` for `>=`; drop a creation count; route no-budget through the budget walk; budget compound roots; record `OwnerTaken` without a budget |
+| 16 | Sleep requests (D2, D9, D10, D11), `tests/law_sleep_set.rs`, in-crate `src/engine/tests/sleep.rs`; law 4 scene `sleep_set` | a pile held awake by its spinning top sleeps and stays asleep; wakes by contact, near body, joint, force, same-tick impulse, partial island, later despawn; the despawn drop before and after `Prepare`; typed refusals, all or nothing; pause and rejected timestep with lifecycle rows; readback once and leave, final pose rendered; contacts kept and joints not sampled through the request, both native removal paths; native calls in ascending id; outcomes in command order; a ground layer change wakes the set and a ground friction change does not; every row at substeps 1 and 2 except the rendered final pose (default substeps) and the command order (substeps 1) | drop the deactivate call; skip an id; no readback merge; drop the sleep-due mark; admit request sleeps to breakables; request order; apply on paused ticks; skip the static, kinematic or character check; partial success; run after the input sync or in `Prepare`; despawn as `NoBody`; empty `despawned`; replace the sleep-due marks instead of adding; drop the request's bodies on a failed step |
 
 The three laws the project names first live at: no orphan Jolt objects, law 3; determinism digest 1 vs N
 workers, law 4; settle, law 11.

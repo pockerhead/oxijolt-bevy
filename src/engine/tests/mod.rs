@@ -23,4 +23,5 @@ mod ordering;
 mod properties;
 mod queries;
 mod removal;
+mod sleep;
 mod support;

@@ -279,6 +279,10 @@ impl StepEvents {
     /// before the next one's. Detach outputs (and the outputs a failed detach removes again) and
     /// character inner bodies are not in these batches: they are created and removed one by one,
     /// and their records follow in the order those calls happen.
+    ///
+    /// A [`SleepBodies`](crate::SleepBodies) request applied in a tick puts its bodies to sleep
+    /// before that tick's step: their `Deactivated` records, ascending by body id, follow that
+    /// tick's `Prepare` records in the step's batch.
     pub fn events(&self) -> &WorldEvents {
         &self.events
     }

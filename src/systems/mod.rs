@@ -24,6 +24,7 @@ mod prepare_joints;
 mod properties;
 #[cfg(test)]
 mod property_tests;
+mod sleep;
 mod step;
 pub(crate) mod sync_candidates;
 mod sync_from;
@@ -35,6 +36,7 @@ pub(crate) use breakables::break_joints;
 pub(crate) use events::publish_events;
 pub(crate) use prepare::prepare;
 pub(crate) use properties::sync_properties;
+pub(crate) use sleep::sleep_bodies;
 pub(crate) use step::{reset_frame_counters, step};
 pub(crate) use sync_from::sync_from_physics;
 pub(crate) use sync_to::sync_to_physics;

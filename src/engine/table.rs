@@ -160,6 +160,11 @@ impl BodyTable {
         self.by_owner.len()
     }
 
+    /// Whether `id` was created kinematic.
+    pub(crate) fn is_kinematic(&self, id: BodyId) -> bool {
+        self.kinematic.contains_key(&id.to_raw())
+    }
+
     /// The number of entries of the kinematic set, live or waiting for removal.
     #[cfg(test)]
     pub(crate) fn kinematic_len(&self) -> usize {

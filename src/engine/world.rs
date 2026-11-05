@@ -38,8 +38,14 @@ pub(crate) struct Engine {
     pub(super) joint_removals: BTreeSet<AnyConstraintId>,
     /// Whether a static body was created, removed or moved since the last broad-phase optimization.
     pub(super) statics_dirty: bool,
-    /// The bodies the last step put to sleep (`Deactivated`), ascending by raw id.
+    /// The bodies put to sleep by the last step, or by a request before it (`Deactivated`),
+    /// ascending by raw id.
     pub(super) deactivated: Vec<BodyId>,
+    /// The bodies a sleep request deactivated since the last successful step.
+    pub(super) slept: Vec<BodyId>,
+    /// Every body a sleep request called the native deactivate on, in call order.
+    #[cfg(test)]
+    pub(super) sleep_calls: Vec<BodyId>,
     /// The events taken from the world, one batch per step or maintenance drain, oldest first.
     pub(super) facts: Vec<StepFacts>,
     /// The active-pair set that turns the batches into start and end facts.
@@ -98,6 +104,9 @@ impl Engine {
             joint_removals: BTreeSet::new(),
             statics_dirty: false,
             deactivated: Vec::new(),
+            slept: Vec::new(),
+            #[cfg(test)]
+            sleep_calls: Vec::new(),
             facts: Vec::new(),
             contacts: ActivePairs::default(),
             broad_phase_optimizations: 0,

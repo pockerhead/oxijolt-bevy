@@ -39,10 +39,11 @@ use crate::resource::JoltWorld;
 use crate::schedule::{
     PhysicsPaused, PhysicsStep, PhysicsSystems, StepConfig, TickPlan, step_executed, tick_steps,
 };
+use crate::sleep::{SleepOutcome, SleepQueue};
 use crate::systems::sync_candidates::{SyncRecheck, body_enabled};
 use crate::systems::{
-    break_joints, prepare, publish_events, reset_frame_counters, step, sync_from_physics,
-    sync_properties, sync_to_physics,
+    break_joints, prepare, publish_events, reset_frame_counters, sleep_bodies, step,
+    sync_from_physics, sync_properties, sync_to_physics,
 };
 
 /// Configuration of [`JoltPlugin`].
@@ -503,6 +504,7 @@ impl Plugin for JoltPlugin {
             .init_resource::<TickPlan>()
             .init_resource::<InterpolationClock>()
             .init_resource::<SyncRecheck>()
+            .init_resource::<SleepQueue>()
             .add_message::<BodyCreationFailed>()
             .add_message::<BodyRemovalFailed>()
             .add_message::<BodyInputRejected>()
@@ -518,6 +520,7 @@ impl Plugin for JoltPlugin {
             .add_message::<StepEvents>()
             .add_message::<CompoundRebuildFailed>()
             .add_message::<DetachFailed>()
+            .add_message::<SleepOutcome>()
             .configure_sets(
                 FixedPostUpdate,
                 (
@@ -541,6 +544,12 @@ impl Plugin for JoltPlugin {
                     prepare
                         .in_set(PhysicsSystems::Prepare)
                         .ambiguous_with(signal_message_update_system),
+                    // First in `SyncToPhysics`: after `Prepare`'s removals have woken their
+                    // neighbours, and before the inputs, so that this tick's inputs that wake a
+                    // body win over the request.
+                    sleep_bodies
+                        .in_set(PhysicsSystems::SyncToPhysics)
+                        .before(sync_properties),
                     // Before `sync_to_physics`: the forces it adds on stepping ticks would make
                     // a mass change fail.
                     sync_properties

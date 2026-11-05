@@ -94,6 +94,10 @@
 //!   is live is reported once as a [`BodyInputRejected`] message. The body keeps simulating and
 //!   only that component gets no input and no readback, until it is inserted again. Absence is
 //!   seen at fixed ticks only: a removal undone before the next fixed tick is not observed.
+//! - [`SleepBodies`] puts a given set of dynamic bodies to sleep in one call, at the start of
+//!   [`PhysicsSystems::SyncToPhysics`] of the next stepping tick, with one [`SleepOutcome`] per
+//!   request. Jolt sleeps islands whole, so pass whole islands; a contact with an awake body wakes
+//!   them again.
 //!
 //! # Interpolation
 //!
@@ -236,6 +240,7 @@ mod properties;
 mod property_sync;
 mod resource;
 mod schedule;
+mod sleep;
 mod spatial_query;
 mod systems;
 
@@ -308,6 +313,8 @@ pub use properties::{
 pub use resource::JoltWorld;
 /// The physics sets, the step counter and the pause switch.
 pub use schedule::{PhysicsPaused, PhysicsStep, PhysicsSystems};
+/// Sleep requests: put a given set of bodies to sleep in one call.
+pub use sleep::{SleepBodies, SleepError, SleepOutcome, SleepRefusal, SleepRefused};
 /// Ray casts, shape casts and overlaps over the committed physics state.
 pub use spatial_query::{
     OverlapHit, RayHit, ShapeHit, SpatialQuery, SpatialQueryError, SpatialQueryFilter,
