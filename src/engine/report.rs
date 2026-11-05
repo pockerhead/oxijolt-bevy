@@ -210,9 +210,10 @@ pub(crate) struct BodyProfile {
     pub(crate) removed: u32,
     /// The body removal loop.
     pub(crate) remove: Duration,
-    /// The bodies of the body batch created natively (leaf and compound root bodies).
+    /// The bodies of the body batch created natively (leaf and compound root bodies), detached
+    /// and then added in one batch.
     pub(crate) created: u32,
-    /// The body batch loop.
+    /// Detached creation of the body batch and its one `add_bodies`.
     pub(crate) create: Duration,
     /// Every native body the prepare created, detach outputs included.
     pub(crate) created_native: u32,

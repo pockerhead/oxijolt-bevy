@@ -1,16 +1,19 @@
 //! Queueing, the prepare pass that applies the queues natively, and the ownership check.
 
+use std::collections::BTreeSet;
 use std::mem;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Instant;
 
 use oxijolt::{
-    AnyConstraintId, BodyId, ConstraintId, ConstraintKind, HingeConstraint, MotionType,
-    SliderConstraint,
+    Activation, AnyConstraintId, BodyError, BodyId, ConstraintId, ConstraintKind, HingeConstraint,
+    MotionType, Shape, SliderConstraint,
 };
 
 use super::closure::removal_closure;
-use super::order::duplicate_stable_ids;
+use super::compounds::CompoundRevision;
+use super::order::{OrderKey, duplicate_stable_ids};
 use super::report::{
     CreationError, CreationFailure, CreationObject, JointOrphaned, NativeObject, OrphanReport,
     PrepareReport, QueueError, RemovalError, RemovalFailure,
@@ -85,11 +88,14 @@ impl Engine {
     /// transactions, character creations, then joint creations.
     ///
     /// Removal takes the removal closure of the queued bodies and joints and runs it in tiers
-    /// (couplings, other constraints, bodies, then characters), each ascending by raw id. Characters
+    /// (couplings, other constraints, bodies, then characters), each ascending by raw id. The bodies
+    /// go in one `remove_bodies`; when oxijolt refuses that batch, one by one. Characters
     /// are created after the detach transactions, in `(key, spawn)` order: an inner body takes a
     /// `BodyId`, so both positions are physics state. A failed removal keeps its
     /// record waiting for removal and stays queued for the next prepare. Creation sorts each batch
-    /// by `(key, spawn)` and creates bodies, then non-coupling joints, then couplings. Between the
+    /// by `(key, spawn)` and creates bodies, then non-coupling joints, then couplings. The bodies
+    /// are created detached in that order and added in one `add_bodies`: bodies are added, and
+    /// those that are not static woken, in ascending raw id. Between the
     /// bodies and the joints, compound shape commits and detach transactions run, each in the
     /// parent's `(key, spawn)` order (see the `compounds` module), so joints can name a detached
     /// body in the same prepare. A detach transaction carries every output of its parent and
@@ -123,9 +129,7 @@ impl Engine {
         // Timed only when there is work, so an empty prepare reports the default profile.
         if !plan.bodies.is_empty() {
             let start = Instant::now();
-            for &id in &plan.bodies {
-                self.remove_body(id, &mut report);
-            }
+            self.remove_bodies(&plan.bodies, &mut report);
             report.body_profile.remove = start.elapsed();
             report.body_profile.removed = count(report.removed_bodies.len());
         }
@@ -142,9 +146,7 @@ impl Engine {
         );
         if !batch.is_empty() {
             let start = Instant::now();
-            for request in batch {
-                self.create_body(request, &mut report);
-            }
+            self.create_bodies(batch, &mut report);
             report.body_profile.create = start.elapsed();
             report.body_profile.created = count(report.created_bodies.len());
         }
@@ -290,13 +292,7 @@ impl Engine {
             return;
         };
         match self.world.remove_body(id) {
-            Ok(()) => {
-                self.bodies.remove(id);
-                self.contacts.removals.push((id, self.facts.len()));
-                self.statics_dirty |= is_static;
-                self.body_removals.remove(&id);
-                report.removed_bodies.push((owner, id));
-            }
+            Ok(()) => self.forget_removed(id, owner, is_static, report),
             Err(error) => report.removal_failures.push(RemovalFailure {
                 owner,
                 object: NativeObject::Body(id),
@@ -305,45 +301,128 @@ impl Engine {
         }
     }
 
-    /// Creates one queued body natively and records it, or reports why not.
-    fn create_body(&mut self, request: BodyRequest, report: &mut PrepareReport) {
-        let owner = request.owner;
-        if self.bodies.is_reserved(owner) {
-            report.creation_failures.push(CreationFailure {
-                owner,
-                object: CreationObject::Body,
-                error: CreationError::OwnerTaken,
-            });
+    /// Removes the bodies of the removal plan natively in one batch and, on success, their records.
+    /// When oxijolt refuses the batch (it changes nothing then), removes them one by one so that each
+    /// refused body gets its own typed failure.
+    fn remove_bodies(&mut self, ids: &[BodyId], report: &mut PrepareReport) {
+        let owned: Vec<(BodyId, u64, bool)> = ids
+            .iter()
+            .filter_map(|&id| self.bodies.get(id).map(|s| (id, s.owner, s.is_static)))
+            .collect();
+        let native: Vec<BodyId> = owned.iter().map(|&(id, ..)| id).collect();
+        match self.world.remove_bodies(&native) {
+            Ok(()) => {
+                for (id, owner, is_static) in owned {
+                    self.forget_removed(id, owner, is_static, report);
+                }
+            }
+            Err(_) => {
+                for &id in ids {
+                    self.remove_body(id, report);
+                }
+            }
+        }
+    }
+
+    /// Drops the record of a body removed natively and reports it.
+    fn forget_removed(
+        &mut self,
+        id: BodyId,
+        owner: u64,
+        is_static: bool,
+        report: &mut PrepareReport,
+    ) {
+        self.bodies.remove(id);
+        self.contacts.removals.push((id, self.facts.len()));
+        self.statics_dirty |= is_static;
+        self.body_removals.remove(&id);
+        report.removed_bodies.push((owner, id));
+    }
+
+    /// Creates the queued bodies of one batch natively, in the given order, and records them, or
+    /// reports why not. The bodies are created detached, one outcome per request, and the
+    /// created ones are added in one `add_bodies`.
+    fn create_bodies(&mut self, batch: Vec<BodyRequest>, report: &mut PrepareReport) {
+        let mut owners = BTreeSet::new();
+        let mut detached = Vec::with_capacity(batch.len());
+        for request in batch {
+            let owner = request.owner;
+            if self.bodies.is_reserved(owner) || owners.contains(&owner) {
+                report.creation_failures.push(CreationFailure {
+                    owner,
+                    object: CreationObject::Body,
+                    error: CreationError::OwnerTaken,
+                });
+                continue;
+            }
+            let settings = request.settings.user_data(owner);
+            match self.world.create_body_detached(&request.shape, &settings) {
+                Ok(id) => {
+                    owners.insert(owner);
+                    detached.push(Detached {
+                        owner,
+                        key: request.key,
+                        id,
+                        shape: request.shape,
+                        compound: request.compound,
+                    });
+                }
+                Err(error) => report.creation_failures.push(CreationFailure {
+                    owner,
+                    object: CreationObject::Body,
+                    error: CreationError::Body(error),
+                }),
+            }
+        }
+        if detached.is_empty() {
             return;
         }
-        let settings = request.settings.user_data(owner);
-        match self.world.create_body(&request.shape, &settings) {
-            Ok(id) => {
-                self.count_creation();
-                // `body` cannot fail for an id `create_body` just returned.
-                let motion = self.world.body(id).map(|body| body.motion_type()).ok();
-                let is_static = motion == Some(MotionType::Static);
-                let compound = request.compound.is_some();
-                self.bodies.insert(
-                    id,
-                    owner,
-                    request.key,
-                    is_static,
-                    motion == Some(MotionType::Kinematic),
-                    request.shape,
-                    request.compound,
-                );
-                if compound {
-                    self.republished.insert(id);
-                }
-                self.statics_dirty |= is_static;
-                report.created_bodies.push((owner, id));
+        let ids: Vec<BodyId> = detached.iter().map(|body| body.id).collect();
+        if let Err(error) = self.world.add_bodies(&ids, Activation::Activate) {
+            self.contain_failed_add(detached, error, report);
+            return;
+        }
+        for body in detached {
+            self.count_creation();
+            // `body` cannot fail for an id `add_bodies` just added.
+            let motion = self.world.body(body.id).map(|b| b.motion_type()).ok();
+            let is_static = motion == Some(MotionType::Static);
+            let compound = body.compound.is_some();
+            self.bodies.insert(
+                body.id,
+                body.owner,
+                body.key,
+                is_static,
+                motion == Some(MotionType::Kinematic),
+                body.shape,
+                body.compound,
+            );
+            if compound {
+                self.republished.insert(body.id);
             }
-            Err(error) => report.creation_failures.push(CreationFailure {
-                owner,
+            self.statics_dirty |= is_static;
+            report.created_bodies.push((body.owner, body.id));
+        }
+    }
+
+    /// Destroys the detached bodies of a batch that `add_bodies` refused and fails each request.
+    /// Unreachable: the ids are this world's, distinct and detached. Contained like failed
+    /// creations: one outcome per request.
+    pub(super) fn contain_failed_add(
+        &mut self,
+        detached: Vec<Detached>,
+        error: BodyError,
+        report: &mut PrepareReport,
+    ) {
+        for body in detached {
+            let destroyed = self.world.destroy_body(body.id);
+            // A detached body of this world is always destroyable.
+            debug_assert!(destroyed.is_ok(), "destroy_body refused {:?}", body.id);
+            report.creation_failures.push(CreationFailure {
+                owner: body.owner,
                 object: CreationObject::Body,
                 error: CreationError::Body(error),
-            }),
+            });
         }
     }
 
@@ -458,6 +537,21 @@ impl Engine {
             kind: id.kind(),
         })
     }
+}
+
+/// A body of a creation batch, created natively detached and not added yet, with what its record
+/// needs.
+pub(super) struct Detached {
+    /// The owner key the body is recorded under.
+    pub(super) owner: u64,
+    /// The creation order key.
+    pub(super) key: OrderKey,
+    /// The detached native body.
+    pub(super) id: BodyId,
+    /// The collision shape.
+    pub(super) shape: Arc<Shape>,
+    /// The first compound revision of a compound body; `None` for a leaf body.
+    pub(super) compound: Option<Arc<CompoundRevision>>,
 }
 
 /// Whether a prepare ends with a broad-phase optimization: it created at least `threshold` native

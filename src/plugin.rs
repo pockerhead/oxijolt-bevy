@@ -335,9 +335,12 @@ impl JoltSettings {
     /// compound root bodies and detach outputs, including outputs a failed detach removed again.
     /// The optimization runs whatever
     /// [`with_broad_phase_optimize_interval`](Self::with_broad_phase_optimize_interval) says, and
-    /// counts as the last optimization for it. Jolt adds bodies to the broad phase one by one, which
-    /// slows the next steps until the tree is rebuilt; this rebuilds it at once. Fixed at
-    /// construction; there is no error.
+    /// counts as the last optimization for it. Leaf and root bodies of one `Prepare` are added in
+    /// one batch; in the body-budget bench (`docs/bench/body-budget.md`) the next step after such
+    /// a burst was about as fast as after an optimization, so there this added the optimization's
+    /// cost without making the step cheaper. Detach outputs are added one by one, which slows the next
+    /// steps until the tree is rebuilt; this rebuilds it at once. Fixed at construction; there is
+    /// no error.
     ///
     /// ```
     /// use std::num::NonZeroU32;

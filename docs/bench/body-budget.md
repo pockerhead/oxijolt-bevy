@@ -3,7 +3,7 @@
 The cost of leaf body creation and removal in `Prepare`, and what the creation budget
 (`JoltSettings::with_creation_budget`) and the broad-phase optimize threshold
 (`with_broad_phase_optimize_after_bodies`) do to the worst tick of a 2400-body burst. This is one machine's
-measurement of one scene, recorded once. It is a reference point, not a gate.
+measurement of one scene. It is a reference point, not a gate.
 
 ## Run
 
@@ -15,6 +15,10 @@ measurement of one scene, recorded once. It is a reference point, not a gate.
 - Machine: 11th Gen Intel Core i9-11900K @ 3.50 GHz, 16 logical processors, Windows 11 Pro 10.0.26200. Another
   process was measuring on the machine at the same time, so the absolute numbers carry that load; the rows of
   one run share it.
+- Batched adds and removals (the before / after section below): oxijolt rev `ac0c44a`. "Before" adds and removes
+  bodies one by one (the plugin just before batching), "after" batches them. Both bench binaries
+  were built first and then run interleaved, before, after, before, after, before, after, with no other build in
+  between. Each value is the median of the three runs' medians.
 
 ## Scene
 
@@ -47,8 +51,10 @@ creations and removals counted by the profile, and one optimization in the thres
 - A tick is one update with one fixed tick: `Prepare`, then the step. Read by a `tracing_subscriber` layer:
   - Prepare: busy time of the `oxijolt_bevy_prepare` span.
   - creations, removals, optimize, gather: the `create_ns`, `remove_ns`, `optimize_ns` and `gather_ns` fields of
-    the `oxijolt_bevy::body_profile` debug event (the body batch's `create_body` loop, the body removal loop,
-    `optimize_broad_phase`, and the leaf candidate scan with the budget's walk).
+    the `oxijolt_bevy::body_profile` debug event (the body batch's creation, the body removal,
+    `optimize_broad_phase`, and the leaf candidate scan with the budget's walk). In the results table creation
+    is one `create_body` per body and removal one `remove_body` per body; in the "after" column of the before /
+    after table creation is detached creation plus one `add_bodies`, and removal is one `remove_bodies`.
   - step: `JoltDiagnostics::last_step_duration`.
 - "worst tick" is the largest Prepare + step over the measured ticks, "sum" their total; creations, removals and
   optimize are sums, gather is the largest. Median and max of the five repetitions, in milliseconds.
@@ -79,6 +85,26 @@ creations and removals counted by the profile, and one optimization in the thres
 | native remove, per body (remove915) | 0.718 us |
 | Prepare slope per merged piece (leaf_to_child915 - leaf_to_child1) | 1.171 us |
 
+## Batched adds and removals (before / after)
+
+Before: the bodies of one `Prepare` added and removed one by one. After: created detached and added in one
+`add_bodies`, removed in one `remove_bodies`. Medians in milliseconds, before / after (see Run). The machine
+was busier than in the results table above, so the absolute numbers are higher there; compare before with after
+only.
+
+| row | worst tick | sum | Prepare (first) | step (first) | creations | removals | optimize |
+|---|---|---|---|---|---|---|---|
+| create1 | 0.152 / 0.162 | 0.152 / 0.162 | 0.054 / 0.054 | 0.099 / 0.102 | 0.015 / 0.016 | 0.000 / 0.000 | 0.000 / 0.000 |
+| create2400 | 8.457 / 8.050 | 8.457 / 8.050 | 6.661 / 7.728 | 1.749 / 0.325 | 2.836 / 3.767 | 0.000 / 0.000 | 0.000 / 0.000 |
+| create2400_scaled | 9.889 / 9.517 | 9.889 / 9.517 | 7.952 / 9.158 | 1.771 / 0.334 | 2.916 / 3.787 | 0.000 / 0.000 | 0.000 / 0.000 |
+| create2400_budget250 | 2.670 / 2.661 | 13.111 / 13.685 | 2.498 / 2.509 | 0.178 / 0.144 | 2.736 / 3.432 | 0.000 / 0.000 | 0.000 / 0.000 |
+| create2400_budget1000 | 4.576 / 4.885 | 9.586 / 9.916 | 3.981 / 4.661 | 0.485 / 0.228 | 2.693 / 3.467 | 0.000 / 0.000 | 0.000 / 0.000 |
+| create2400_optimize_after1000 | 8.113 / 9.562 | 8.113 / 9.562 | 7.812 / 9.172 | 0.321 / 0.354 | 2.733 / 3.851 | 0.000 / 0.000 | 1.000 / 0.937 |
+| remove1 | 0.074 / 0.074 | 0.074 / 0.074 | 0.068 / 0.068 | 0.006 / 0.005 | 0.000 / 0.000 | 0.037 / 0.036 | 0.000 / 0.000 |
+| remove915 | 1.354 / 1.079 | 1.354 / 1.079 | 1.326 / 1.057 | 0.027 / 0.026 | 0.000 / 0.000 | 1.222 / 0.957 | 0.000 / 0.000 |
+| leaf_to_child915 | 2.641 / 2.325 | 2.641 / 2.325 | 2.619 / 2.308 | 0.025 / 0.022 | 0.000 / 0.000 | 1.195 / 0.896 | 0.639 / 0.675 |
+| idle | 0.026 / 0.029 | 0.026 / 0.029 | 0.021 / 0.024 | 0.004 / 0.004 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+
 ## Reading
 
 - Dosing: one dynamic cube costs about 1.6 us of `Prepare` and 2.2 us of tick in a 2400 burst on a 4000-body
@@ -96,10 +122,23 @@ creations and removals counted by the profile, and one optimization in the thres
 - The rest merge of 915 pieces into an inline static root costs 1.6 ms of `Prepare` (1.2 us per piece over one
   piece): the 915 removals (0.65 ms), the root's inline build and `set_shape`, and one optimize (0.45 ms, the
   static root changed). One merged piece already costs 0.55 ms, almost all the optimize.
+- Batched adds (before / after table): the first step after the 2400 burst drops from 1.75 to 0.33 ms, about
+  the cost after an optimize, because `add_bodies` builds the new bodies' broad-phase subtree in one piece.
+  That build is paid in `Prepare`: the creations grow by 0.93 ms (1.18 to 1.57 us per body). The burst tick
+  nets 0.4 ms less (8.46 to 8.05 ms). Budget drains show no net gain: their creations grow by 0.7-0.8 ms
+  over the burst while the first step shrinks by only 0.03 / 0.26 ms (budget 250 / 1000), and the sums
+  (13.11 to 13.69 ms, 9.59 to 9.92 ms) stay within the overlap of the raw runs.
+- With batched adds the threshold no longer helps a leaf burst: `create2400_optimize_after1000` costs 9.56 ms
+  against 8.05 ms without it, and its first step (0.35 ms) is no cheaper. It still applies to detach outputs,
+  which are added one by one; this bench does not measure them.
+- Batched removal: 915 removals take 0.96 ms instead of 1.22 ms (1.05 instead of 1.34 us per body), and
+  `remove915` and `leaf_to_child915` tick 0.3 ms less. One body (`create1`, `remove1`) and `idle` stay within
+  the run-to-run spread.
 
 ## Limits
 
-- One machine, one scene, one run, under load from another process. Cubes only; no contacts during the
+- One machine, one scene, one run (three per side for the before / after table), under load from another
+  process. Cubes only; no contacts during the
   measured ticks.
-- oxijolt creates and removes bodies one at a time; a batch add (`AddBodiesPrepare` / `AddBodiesFinalize`) is
-  not available, so the first-step cost of one-by-one adds and the per-body costs above are those of that path.
+- Leaf and root bodies are added in one batch; detach outputs are still created and added one by one. The
+  results table was recorded before batching, with one-by-one adds and removals.

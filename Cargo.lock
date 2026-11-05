@@ -1794,7 +1794,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "oxijolt"
 version = "1.5.0+jolt-5.6.0"
-source = "git+https://github.com/pockerhead/oxijolt?rev=d4c8f893e2f703fb7db4a4884e950c4f98864356#d4c8f893e2f703fb7db4a4884e950c4f98864356"
+source = "git+https://github.com/pockerhead/oxijolt?rev=ac0c44ae71c7eb214991739fb5621d3e67193ccb#ac0c44ae71c7eb214991739fb5621d3e67193ccb"
 dependencies = [
  "glam",
  "oxijolt-sys",
@@ -1815,7 +1815,7 @@ dependencies = [
 [[package]]
 name = "oxijolt-sys"
 version = "1.5.0+jolt-5.6.0"
-source = "git+https://github.com/pockerhead/oxijolt?rev=d4c8f893e2f703fb7db4a4884e950c4f98864356#d4c8f893e2f703fb7db4a4884e950c4f98864356"
+source = "git+https://github.com/pockerhead/oxijolt?rev=ac0c44ae71c7eb214991739fb5621d3e67193ccb#ac0c44ae71c7eb214991739fb5621d3e67193ccb"
 dependencies = [
  "anyhow",
  "cc",

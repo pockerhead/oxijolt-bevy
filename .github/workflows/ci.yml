@@ -61,6 +61,26 @@ jobs:
             bash ci/exact-test.sh "engine::tests::removal::$name" --lib || exit 1
           done
 
+      - name: Batched body adds and removals
+        run: |
+          for name in creations_of_one_prepare_activate_in_body_id_order \
+            mixed_reused_and_fresh_creations_activate_in_body_id_order \
+            a_failed_add_destroys_the_batch_and_fails_each_request \
+            a_full_world_fails_the_same_requests_as_before \
+            batched_records_carry_the_native_motion \
+            a_refused_body_fails_alone_and_the_rest_go \
+            a_refused_batch_removes_one_by_one_in_the_old_order \
+            a_batch_removal_reports_nothing_for_a_removed_sleeper \
+            removed_awake_bodies_report_deactivated_before_the_neighbours_activated \
+            removal_wakes_the_neighbour_union_in_body_id_order \
+            a_single_removal_reports_as_before; do
+            bash ci/exact-test.sh "engine::tests::batch::$name" --lib || exit 1
+          done
+          for name in creation_activations_of_one_prepare_are_in_body_id_order \
+            removal_of_a_sleeper_with_its_support_reports_no_wake_of_it; do
+            bash ci/exact-test.sh "$name" --test law_body_batches || exit 1
+          done
+
       - name: Gate crate alias outside the engine
         run: |
           for name in crate_self_alias_outside_the_engine_is_a_violation; do

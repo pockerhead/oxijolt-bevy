@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
-- **Targets:** Bevy 0.20.1, oxijolt main @ d4c8f89 (version 1.5.0+jolt-5.6.0, git dependency until 1.6.0),
+- **Targets:** Bevy 0.20.1, oxijolt main @ ac0c44a (version 1.5.0+jolt-5.6.0, git dependency until 1.6.0),
   rustc 1.97.1
 
 How sources are cited. Bevy links point at tag `v0.20.1` on GitHub with line anchors. oxijolt and
@@ -10,7 +10,7 @@ oxijolt-sys links point at the docs.rs source view of version 1.5.0, with the li
 reference links at the end of this document list every file). Two links stay on 1.4.0, because text cited
 through them changed in 1.5.0: `body/access.rs` and one of the two `constraint/coupling.rs` links. The vendored
 Jolt 5.6.0 sources are cited through the oxijolt-sys 1.5.0 source view. The plugin builds against oxijolt
-main at `d4c8f893e2f703fb7db4a4884e950c4f98864356` (D14). Files that changed between v1.5.0 and the earlier
+main at `ac0c44ae71c7eb214991739fb5621d3e67193ccb` (D14). Files that changed between v1.5.0 and the earlier
 pin `f57b66c` keep their 1.5.0 links where the cited lines did not move; four links whose cited lines moved
 (`world.rs`, `world/settings.rs`, `listener/mod.rs`, `job_system.rs`) point at `f57b66c` on GitHub instead,
 with the cited text unchanged; these four files are the same at `e054be4`. The files `e054be4` changes against
@@ -26,8 +26,13 @@ whose cited text `0e6d94b` keeps. Against `0e6d94b`, `f8c6053` adds `PhysicsWorl
 link stays on `e054be4`). Against `f8c6053`, `f17f220` computes the `distance` of ray and shape-cast hits with
 the sweep length in `f64` (`hit_distance` in `query/mod.rs`, pockerhead/oxijolt#21). Against `f17f220`,
 `d4c8f89` adds the live character setters and getters (`character/handle.rs`, pockerhead/oxijolt#22) and
-`limits::MAX_CHARACTER_HITS`, with joltc glue for them in oxijolt-sys; no file cited here changes. Vendored
-Jolt sources are the same in all seven. Nothing here relies on an oxijolt change that is not on the pinned
+`limits::MAX_CHARACTER_HITS`, with joltc glue for them in oxijolt-sys; no file cited here changes. Against
+`d4c8f89`, `ac0c44a` adds the batch body API (`body/batch.rs`, pockerhead/oxijolt#23), `active_body_states` and
+`active_body_states_into` (`body/poses.rs`, pockerhead/oxijolt#24) and `Shape::local_bounds`, with joltc_ext glue
+for the batch calls in oxijolt-sys; of the files cited here, `body/access.rs` gains a `BodyError::Detached`
+refusal for a body created but not added and `shape.rs` gains `local_bounds`, and their links stay on 1.5.0,
+whose cited behaviour is unchanged for every call the plugin makes. Vendored Jolt sources are the same in all
+eight. Nothing here relies on an oxijolt change that is not on the pinned
 commit.
 
 ## 1. Context
@@ -111,7 +116,9 @@ detection at `Error`, and a conflict with a Bevy system whose order cannot chang
 `ambiguous_with` on that pair with the reason, never ignored per resource or per schedule.
 
 1. `Prepare`: (a) compute the removal closure (D4) and remove natively, couplings, then other constraints,
-   then bodies; (b) create bodies (a compound root at its first eligible build, D6); (c) apply the compound
+   then bodies, in one `remove_bodies` (one by one when oxijolt refuses the batch); (b) create bodies (a
+   compound root at its first eligible build, D6) detached in `(OrderKey, SpawnSeq)` order and add them in one
+   `add_bodies`; (c) apply the compound
    shape commits, then the detach transactions, each in the parents' `(OrderKey, SpawnSeq)` order (D6; amended
    in M10: before joints, so a joint naming a detached body is created in the same `Prepare`; a detach
    transaction carries a parent's whole batch and publishes once per parent); (d) create
@@ -126,7 +133,16 @@ detection at `Error`, and a conflict with a Bevy system whose order cannot chang
    rebuilds at most one dirty broad-phase layer, round-robin (`BroadPhaseQuadTree::UpdatePrepare`), while
    `OptimizeBroadPhase` rebuilds every layer and resets that round-robin (`BroadPhaseQuadTree.cpp` lines
    71-128). Amended for characters (D17): character removals run right after the body removals,
-   character creations right after the detach transactions and before joints.
+   character creations right after the detach transactions and before joints. Amended for batched adds and
+   removals (pockerhead/oxijolt#23): ids and the set of woken bodies are as with one-by-one calls, and so was
+   the simulation on every scene compared (law 4's corpus at substeps 1 and 2); the raw activations of
+   `StepEvents` are not. The `Activated` records of the bodies one `Prepare`
+   creates come in ascending body id, not creation order (they differ when the `Prepare` reuses freed ids, the
+   most recently freed first, or mixes reused and fresh ids, a reused id being larger). Of the bodies one
+   `Prepare` removes, the awake ones report `Deactivated` first, in id order, then the woken neighbours report
+   `Activated`, in id order; a removed body that was asleep reports nothing, also where the removal of a
+   lower-id body of the same `Prepare` would have woken it first. A `Prepare` that creates or removes one body
+   reports as before. Detach outputs (D6) and character inner bodies (D17) are still created one by one.
 2. `SyncToPhysics`: `Transform` teleports, kinematic targets, velocities, forces, impulses (D10).
    Then `Characters` (D17): character teleports and holds on every tick, the character updates on stepping
    ticks; empty without the `character` feature.
@@ -270,7 +286,8 @@ inputs only.
   plugin's own reverse-reference table. A gear B-C referencing hinges A-B and A-C is not attached to A, and
   `remove_constraint` on a referenced hinge fails with `UsedByConstraint` (`constraint/world.rs` lines 650-667
   [src][oj-cworld]; gear references, `constraint/coupling.rs` lines 156-165 [src][oj-coupling14]). Remove in
-  tiers, couplings, then constraints, then bodies, each tier ascending by raw id. A surviving joint entity
+  tiers, couplings, then constraints, then bodies, each tier ascending by raw id; the body tier is one batch
+  (`remove_bodies`, one by one when oxijolt refuses it). A surviving joint entity
   whose native constraint was removed gets a `JointOrphaned` message plus `JointDisabled`, and its handle is
   cleared. (M8) A joint the closure took whose native removal is blocked keeps its handle, hidden from
   `JoltEntities` and `JointImpulses`, until the removal succeeds; only then is it orphaned, so a recreation in
@@ -1156,15 +1173,17 @@ not wrap.
   (create or adopt native objects under plugin ownership) and contact hooks (one plugin-owned listener slot,
   oxijolt `listener/mod.rs` line 641 [src][oj-listener]) are later milestones.
 - **oxijolt dependency (amended in M10).** `oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev =
-  "d4c8f893e2f703fb7db4a4884e950c4f98864356", default-features = false, features = ["glam033"] }`, a git
+  "ac0c44ae71c7eb214991739fb5621d3e67193ccb", default-features = false, features = ["glam033"] }`, a git
   dependency on oxijolt main pinned to one commit (owner decision, 2026-11-02): oxijolt 1.6.0 is held back until
   the plugin and the game ship, and the plugin follows main meanwhile. The rev moves only by a deliberate bump
-  (the last one, from `f17f220`, brought pockerhead/oxijolt#22, D17; the one before, from `0e6d94b`, brought
+  (the last one, from `d4c8f89`, brought pockerhead/oxijolt#23, #24 and `Shape::local_bounds`; the one before,
+  from `f17f220`, brought pockerhead/oxijolt#22, D17; before that, from `0e6d94b`,
   pockerhead/oxijolt#20 and #21; before that, from `e054be4`,
   pockerhead/oxijolt#19; before that, from `f57b66c`, pockerhead/oxijolt#12-#18; section 6). The commit carries
   version 1.5.0 and the same vendored Jolt and joltc sources as the 1.5.0 release; of the API added after 1.5.0
   the plugin uses #12, #15, #16 and #19 for detach from moving parents (D6), and #17, #18, #20 and #21 for
-  spatial queries (D11), and #22 for characters (D17); #13 and #14 are not wrapped. Its build inputs (`native/`,
+  spatial queries (D11), #22 for characters (D17), and #23 for batched adds and removals in `Prepare` (D2);
+  #13, #14, #24 and `Shape::local_bounds` are not wrapped. Its build inputs (`native/`,
   `build.rs`) differ from those of the 1.5.0 release archives, so `prebuilt` finds no matching archive and
   oxijolt-sys builds from source with one warning; the build needs CMake and a C++ toolchain, locally and on
   CI. With 1.6.0 the
@@ -1243,7 +1262,7 @@ open to it: no `std::thread` outside the Jolt pool choice. A single-threaded spi
 
 **Context.** Games move heroes with a kinematic controller, not a simulated body: it must stand on static
 geometry, climb steps, be blocked by some static bodies and pass through others, and push debris without being
-stopped by it. oxijolt wraps Jolt's `CharacterVirtual` (`oxijolt::character`, pinned commit `d4c8f89`): creation,
+stopped by it. oxijolt wraps Jolt's `CharacterVirtual` (`oxijolt::character`, pinned commit `ac0c44a`): creation,
 `ExtendedUpdate` with a filter, ground and contact read-back with compound child and object layer, an optional
 kinematic inner body, save and restore, and since `d4c8f89` (pockerhead/oxijolt#22) live setters for the settings
 Jolt changes after creation, a fit-checked `set_shape`, `set_inner_body_shape` and `update_ground_velocity`.
@@ -1387,7 +1406,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | # | Law, location | Cases | Mutation that must turn it red |
 |---|---|---|---|
 | 1 | Ordering, `src/engine/tests/ordering.rs` (in-crate) | same pending set in permuted arrival orders gives the same ids; `Stable` before `Spawn`; duplicate `StableId` diagnostic; index reuse | sort by arrival order |
-| 2 | Removal closure, `src/engine/tests/removal.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids | drop the reverse-reference step; remove bodies before constraints |
+| 2 | Removal closure, `src/engine/tests/removal.rs`; batched adds and removals, `src/engine/tests/batch.rs` and `tests/law_body_batches.rs` | every permutation of a removal batch; anchor A of hinges A-B, A-C with gear B-C; hinge-only removal under gear/rack; zero errors, same final ids. Batches: creation activations in body-id order with reused and mixed ids, records and `created_bodies` in request order, native motion, a refused add destroys the batch and fails each request, a full world fails the same requests; a refused body fails alone and the rest go, a removed sleeper reports nothing, `Deactivated` before the neighbours' `Activated`, the woken union in id order, one removal as before | drop the reverse-reference step; remove bodies before constraints; add in creation order; always remove one by one; drop the one-by-one fallback |
 | 3 | No orphans, `tests/law_no_orphans.rs` | seeded spawn/despawn/remove/re-add sequences of bodies, joints, couplings, compound children, hierarchy despawn, joint and body in the same frame in both orders, creation failure, `Time<Virtual>` paused despawn, zero-tick updates, `PhysicsPaused`; D5 clauses (1)-(4) after every update, via read-only diagnostics | skip the removal hook; skip the coupling closure |
 | 4 | Determinism, `tests/law_determinism.rs` (since M11 also a per-tick query digest, `tests/determinism/queries.rs`) | child processes (Bevy's task pools are process-global, [usages.rs](https://github.com/bevyengine/bevy/blob/v0.20.1/crates/bevy_tasks/src/usages.rs)): Jolt pool 1 vs 4, `SingleThreaded`, `BevyCompute` 1 vs 4 Bevy threads; the same inputs fed with chunk sizes 1 and 7 ticks per update; every row at substeps 1 and at 2, compared within each substeps group (since M9); per-tick digest of `BodyId::to_raw`, pose and velocity bits, sleep flags, joint enabled flags, canonical event stream (never `Entity` or `user_data`). Corpus: box stack, breakable fixed-joint tower collapse, two parallel spawners, despawns from a system after `PhysicsSystems::Events`, compound children, detach, controlled async readiness, detach from dynamic and kinematic parents incl. the fallback, live property changes (M7), spatial queries before `Prepare` and after `SyncFromPhysics` over despawns, a dead compound child and a detach (M11), a budgeted burst with the optimize interval and threshold (scene `body_budget`, with the deferred count and the optimize counter in the digest) | sensitivity: a 1-ulp change of one initial velocity in one child makes digests differ; implementation: remove creation sorting; move native removal out of `Prepare` (to `Last`), so chunk-1 and chunk-7 digests differ |
 | 5 | Time and sync, `tests/law_time_and_sync.rs` | 0/1/N ticks; both pauses; substep and dt validation; impulse kept across a pause and consumed once; persistent force once per tick; final sleep pose equals native pose; kinematic target vs teleport; `PhysicsStep` only on executed steps | omit `Deactivated` sync; consume impulses while paused |
@@ -1435,14 +1454,14 @@ feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
 Status checked on 2026-11-02 against the oxijolt 1.5.0 source (docs.rs source view), oxijolt main at the
 earlier pin `f57b66c` and `gh issue view`, again on 2026-11-03 for #12-#18 against the commit `e054be4`, for
 #19 against the commit `0e6d94b`, for #20 and #21 against the commit `f17f220`, and on 2026-11-05 for #22
-against the pinned commit `d4c8f89` (D14). #4, #6, #7, #8
+against the commit `d4c8f89` and for #23 and #24 against the pinned commit `ac0c44a` (D14). #4, #6, #7, #8
 and #9 shipped in 1.5.0; their GitHub issues were still open on 2026-11-01. #5 and #10-#21 are open on GitHub on
 2026-11-03. Work for #5, #10 and #11 is on main at `f57b66c` (the cited files are the same at `e054be4`), work
-for #12-#18 is on main at `e054be4`, work for #19 at `0e6d94b`, work for #20 at `f8c6053`, work for #21 at `f17f220` and work for #22 at `d4c8f89`; none of it is in a
+for #12-#18 is on main at `e054be4`, work for #19 at `0e6d94b`, work for #20 at `f8c6053`, work for #21 at `f17f220`, work for #22 at `d4c8f89`, work for #23 at `9ca8ac0` and work for #24 at `f9b1221`; none of it is in a
 release. The decisions above state 1.5.0 capability; nothing here relies on work that is not on the pinned commit. Shipped means available in oxijolt, not yet
 wrapped by the plugin: each one is wrapped by the milestone of the decision it affects.
 
-| Issue | Title (as filed) | Affects | Status in 1.5.0 and on main (`f57b66c`, `e054be4`, `0e6d94b`, `f8c6053`, `f17f220`, `d4c8f89`), or until it ships |
+| Issue | Title (as filed) | Affects | Status in 1.5.0 and on main (`f57b66c`, `e054be4`, `0e6d94b`, `f8c6053`, `f17f220`, `d4c8f89`, `ac0c44a`), or until it ships |
 |---|---|---|---|
 | [pockerhead/oxijolt#4](https://github.com/pockerhead/oxijolt/issues/4) | Add a glam033 feature for Bevy 0.20 | D14 conversion | shipped: feature `glam033` (`Cargo.toml` line 60 [src][oj-cargo], `glam_interop/conversions.rs` lines 24-67 [src][oj-glam]); `convert` uses it |
 | [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | open; no wasm target in 1.5.0 (oxijolt-sys `build/targets.rs` lines 78-82 [src][sys-targets]); wasm32 builds are merged on main at `f57b66c`, not released; D16 unchanged |
@@ -1462,6 +1481,8 @@ wrapped by the plugin: each one is wrapped by the milestone of the decision it a
 | [pockerhead/oxijolt#19](https://github.com/pockerhead/oxijolt/issues/19) | Non-mutating PhysicsWorld::check_body, and document what keeps a check_shape verdict valid | D6 detach from a moving parent | open; on main at `0e6d94b`, not released: `PhysicsWorld::check_body` runs the checks of `create_body` without creating anything and never returns `TooManyBodies` (`body/access.rs` line 97 [src][oj-n-access]); the rustdoc of `BodyMut::check_shape` lists what its verdict depends on (motion type, sensor, pending forces, holders, presence), not other bodies. Used by D6 (*Moving parents*): every output's settings are checked first; the breach rule rests on these two documented rules |
 | [pockerhead/oxijolt#20](https://github.com/pockerhead/oxijolt/issues/20) | All-hits shape cast (cast_shape_all), sorted like cast_ray_all | D11 queries (shape casts) | open; on main at `f8c6053`, not released: `PhysicsWorld::cast_shape_all`, sorted by Jolt's closest-hit key (fraction, at fraction 0 minus the reported penetration depth), body id, sub-shape id and the query shape's leaf (`query/cast.rs` line 217 [src][oj-f-cast]); `cast_shape` keeps its closest-hit collector; wrapped: `SpatialQuery::cast_shape` is derived from it, so a despawned compound child is skipped and exact ties go to the lowest body (D11, Note (M11)); no public all-hits shape cast |
 | [pockerhead/oxijolt#22](https://github.com/pockerhead/oxijolt/issues/22) | `CharacterMut` setters for mass, max strength, max slope, shape offset, hit reduction, enhanced internal edge removal, max hits, shape, inner body shape, ground velocity, user data | D17 live changes | on main at `d4c8f89`, not released: 12 `CharacterMut` setters with getters on `CharacterRef`, `set_shape` with a maximum penetration and the caller's filter, `limits::MAX_CHARACTER_HITS` (`character/handle.rs`); wrapped (D17.8): live settings, live colliders, the ground velocity after the step; user data stays the plugin's. Jolt 5.6 has no padding setter |
+| [pockerhead/oxijolt#23](https://github.com/pockerhead/oxijolt/issues/23) | Batch body insertion and removal: `add_bodies` / create-without-add / `remove_bodies` (Jolt `AddBodiesPrepare` / `AddBodiesFinalize` / `AddBodiesAbort`, `RemoveBodies`) | D2 `Prepare` creation and removal | on main at `9ca8ac0`, not released: `PhysicsWorld::create_body_detached`, `add_body`, `destroy_body`, `add_bodies` and `remove_bodies`, all-or-nothing checks, `BodyError::Detached`, `AlreadyAdded` and `DuplicateId` (`body/batch.rs`); used by D2 step 1 (a) and (b): the bodies one `Prepare` removes go in one `remove_bodies` (one by one when it refuses), the leaf and root bodies it creates are created detached and added in one `add_bodies`; detach outputs and character inner bodies stay one by one |
+| [pockerhead/oxijolt#24](https://github.com/pockerhead/oxijolt/issues/24) | `PhysicsWorld::active_body_states_into`: id, pose and velocities of every awake body under one lock | D10 readback | on main at `f9b1221`, not released: `PhysicsWorld::active_body_states` and `active_body_states_into`, a `BodyMotionState` per awake body in ascending `BodyId` order (`body/poses.rs`); not wrapped yet |
 | (draft, not filed) | A public inner-body shape check, or an atomic shape-plus-inner-body setter | D17 live colliders | a draft for the owner to file; until it ships the plugin checks the collider with `check_body` as a kinematic body in the inner layer (the same rule for the four primitives) before `set_shape` |
 | [pockerhead/oxijolt#21](https://github.com/pockerhead/oxijolt/issues/21) | RayCastHit::distance overflows to inf for very long sweeps (f32 length) | D11 queries (hit distance) | open; on main at `f17f220`, not released: the `distance` of `RayCastHit` and `ShapeCastHit` takes the sweep length in `f64` (`query/mod.rs` line 103 [src][oj-g-query]); wrapped: `RayHit::distance` and `ShapeHit::distance` are oxijolt's, the plugin's own `f64` distance is removed (D11, Note (M11)) |
 

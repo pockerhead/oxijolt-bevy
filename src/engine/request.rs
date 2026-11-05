@@ -16,7 +16,8 @@ use super::order::{OrderKey, SpawnSeq};
 /// `spawn` is unique per engine. That is a precondition the caller's counter supplies; the engine
 /// does not check it (with equal `(key, spawn)` the stable sort keeps arrival order). The body's
 /// `user_data` is overwritten with `owner` at creation. A compound body carries its first revision
-/// in `compound`, whose shape is `shape`.
+/// in `compound`, whose shape is `shape`. `settings.activation` is not used: the batch is added
+/// with `Activation::Activate` (a static body is not woken).
 #[derive(Debug)]
 pub(crate) struct BodyRequest {
     /// The owner key the body is recorded under.

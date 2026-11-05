@@ -269,6 +269,16 @@ impl StepEvents {
     /// inner body (`CharacterController::inner_body`), which no entity owns:
     /// [`collider`](Self::collider) and [`JoltEntities::entity_of`](crate::JoltEntities::entity_of)
     /// return `None` for it.
+    ///
+    /// Activations recorded between steps keep the order they happened in. One `Prepare` adds its
+    /// leaf and compound-root bodies in one batch, woken in ascending body id. Of the leaf and
+    /// compound-root bodies one `Prepare` removes, the awake ones report `Deactivated` in id order
+    /// before the neighbours' `Activated`, and a removed sleeper reports nothing. When oxijolt
+    /// refuses that removal batch, the `Prepare` removes them one by one in ascending body id, as
+    /// one-body removals: the records of each removal (its own and its woken neighbours') come
+    /// before the next one's. Detach outputs (and the outputs a failed detach removes again) and
+    /// character inner bodies are not in these batches: they are created and removed one by one,
+    /// and their records follow in the order those calls happen.
     pub fn events(&self) -> &WorldEvents {
         &self.events
     }

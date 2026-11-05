@@ -370,22 +370,51 @@ All notable changes to this crate are documented here. The format follows
   (`oxijolt::limits::MAX_SHAPE_EXTENT`) keeps one detach per `Prepare`, and so does a root whose `Collider`
   was replaced while it was a leaf body (its creation shape's extent is not known). The cost of a 1000-child
   batch is measured in `docs/bench/detach-batch.md` (`benches/detach_batch.rs`).
+- Leaf and compound-root bodies created in one `Prepare` are created detached and added in one batch
+  (`add_bodies`), and the bodies removed in one `Prepare` go in one `remove_bodies`; when oxijolt refuses that
+  batch, they are removed one by one as before, with the same `BodyRemovalFailed`. The first step after a
+  burst no longer pays for one-by-one broad-phase adds, so in the body-budget bench the broad-phase optimize
+  threshold (`with_broad_phase_optimize_after_bodies`) no longer pays off for leaf bursts. Detach outputs are
+  still created and added one by one. Measured in `docs/bench/body-budget.md`.
+- Observable, in the raw activations of `StepEvents` (step and maintenance batches):
+  - the `Activated` records of the leaf and compound-root bodies one `Prepare` creates come in ascending body
+    id instead of creation order. They differ when creation order is not id order: a `Prepare` that reuses
+    freed ids (the most recently freed is reused first), or one that mixes reused and fresh ids (a reused id
+    is larger);
+  - of the leaf and compound-root bodies one `Prepare` removes, the awake ones report `Deactivated` first, in
+    id order, then the woken neighbours report `Activated`, in id order. A removed body that was asleep
+    reports nothing, also where the removal of a lower-id body of the same `Prepare` would have woken it
+    first;
+  - each side is decided on its own: one created body reports as before whatever the removals, and one
+    removed body reports as before whatever the creations. Detach outputs and character inner bodies keep
+    their one-by-one order after the batch.
+
+  Body ids, the set of woken bodies, collision messages and every body, joint and character state are
+  unchanged on the law-4 determinism scenes (substeps 1 and 2, every feature set) and on scenes with bursts
+  added to an unoptimized broad phase and multi-body removals.
 
 - Body properties are live. The architecture decision had planned an `UnsupportedLiveChange` message for live
   changes until oxijolt shipped the setters; oxijolt 1.5 ships them, so that message does not exist.
 - The oxijolt dependency is a git dependency on oxijolt main pinned to commit
-  `d4c8f893e2f703fb7db4a4884e950c4f98864356` (version 1.5.0, same vendored Jolt as the 1.5.0 release)
+  `ac0c44ae71c7eb214991739fb5621d3e67193ccb` (version 1.5.0, same vendored Jolt as the 1.5.0 release)
   instead of crates.io 1.5.0, until oxijolt 1.6.0. The crate cannot be published while the dependency is
-  git-only. The pin moved from `f17f220` to `d4c8f89`, which adds pockerhead/oxijolt#22: the re-exported
+  git-only. The pin moved from `d4c8f89` to `ac0c44a`, which adds pockerhead/oxijolt#23: the re-exported
+  `oxijolt::PhysicsWorld` gains `create_body_detached`, `add_body`, `destroy_body`, `add_bodies` and
+  `remove_bodies`; `oxijolt::BodyError` gains `Detached`, `AlreadyAdded` and `DuplicateId`. It also adds
+  pockerhead/oxijolt#24 (`PhysicsWorld::active_body_states` and `active_body_states_into`, returning the new
+  `oxijolt::BodyMotionState`) and `oxijolt::Shape::local_bounds`. `Prepare` uses #23 (batched adds and
+  removals, above); #24 and `local_bounds` are not used yet. Everything else behaves as before (the same
+  digest of every body, joint and character at the old and the new pin); oxijolt-sys builds from source as
+  before. Before that the pin moved from `f17f220` to `d4c8f89`, which adds pockerhead/oxijolt#22: the re-exported
   `oxijolt::CharacterMut` gains `set_mass`, `set_max_strength`, `set_max_slope_angle`, `set_supporting_volume`,
   `set_shape_offset`, `set_hit_reduction_cos_max_angle`, `set_enhanced_internal_edge_removal`,
   `set_max_num_hits`, `set_user_data`, `update_ground_velocity`, `set_shape` and `set_inner_body_shape`;
   `oxijolt::CharacterRef` gains `mass`, `max_strength`, `cos_max_slope_angle`, `supporting_volume`,
   `shape_offset`, `hit_reduction_cos_max_angle`, `enhanced_internal_edge_removal`, `max_num_hits` and
   `user_data`; `oxijolt::CharacterError` gains `NoInnerBody` and `oxijolt::limits` gains `MAX_CHARACTER_HITS`.
-  The auto traits of `CharacterMut` and `CharacterRef` are unchanged. Everything else behaves as before (the
-  same digest of every body, joint and character at the old and the new pin); oxijolt-sys builds from source
-  as before. Before that the pin moved from `0e6d94b` to `f17f220`, which adds pockerhead/oxijolt#20 and #21: the re-exported
+  The auto traits of `CharacterMut` and `CharacterRef` are unchanged. Everything else behaved as before (the
+  same digest of every body, joint and character at the old and the new pin). Before that the pin moved from
+  `0e6d94b` to `f17f220`, which adds pockerhead/oxijolt#20 and #21: the re-exported
   `oxijolt::PhysicsWorld` gains `cast_shape_all` (every hit of a shape cast, sorted by Jolt's closest-hit
   measure, then body id, then sub-shape id, then the query shape's leaf), and the rustdoc of `cast_shape`
   states that its choice among tied hits follows Jolt's traversal; `cast_shape` and `cast_ray` return the
