@@ -685,6 +685,7 @@ jobs:
             law_8_inline_a_refused_edit_publishes_with_a_failing_detach_once_its_blocker_is_gone \
             law_8_inline_an_invalid_swapped_child_with_a_failing_detach_is_reported_once \
             law_8_inline_the_failing_detach_fallback_is_for_marked_roots_only \
+            law_8_inline_the_failing_detach_fallback_wakes_like_a_rebuild \
             law_8_inline_diagnostics_count_every_inline_build_and_time_the_last_prepare; do
             bash ci/exact-test.sh "$name" --test law_compounds_inline || exit 1
           done

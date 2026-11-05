@@ -7,7 +7,9 @@
 //! flush on static, kinematic and dynamic roots. A failing detach plus an independent edit still
 //! publishes the edit on a marked static root, once, with one outcome per command and no duplicate
 //! failure, also when the edit was built earlier and its commit refused by a joint removed in the
-//! update of the detach; unmarked roots keep their timing. The two diagnostics count and time inline builds.
+//! update of the detach; unmarked roots keep their timing. The whole-root publication of a batch
+//! whose every detach fails wakes the sleepers near the root and no others, as a rebuild does, at
+//! 1 and 2 collision steps. The two diagnostics count and time inline builds.
 //!
 //! Waiting inputs, pauses, refusals and hulls on marked roots are in
 //! `law_compounds_inline_lifecycle.rs`.
@@ -777,4 +779,84 @@ fn law_8_inline_diagnostics_count_every_inline_build_and_time_the_last_prepare()
     assert_eq!(rebuild_failures(&app).len(), failed + 1, "the build failed");
     assert_eq!(d(&app).0, after + 1, "a failed inline build counts");
     assert_eq!(diagnostics(&app).late_compound_builds(), 0);
+}
+
+/// A dynamic cube (half extent 0.25) resting on a static support at `(x, 0.75)`, its body created.
+fn sleeper(app: &mut App, x: f32) -> BodyId {
+    let cube = app
+        .world_mut()
+        .spawn((RigidBody::Dynamic, cube(0.25), at(x, 0.75, 0.0)))
+        .id();
+    until_body(app, cube, 2 * LATENCY + 2)
+}
+
+/// Whether `id` is active natively.
+fn awake(app: &App, id: BodyId) -> bool {
+    support::native(app, id)
+        .expect("GATE broken: the sleeper is native")
+        .active
+}
+
+#[test]
+fn law_8_inline_the_failing_detach_fallback_wakes_like_a_rebuild() {
+    for substeps in SUBSTEPS {
+        for fallback in [false, true] {
+            let what = format!("substeps {substeps}, fallback {fallback}");
+            let mut app = app_with(LATENCY, true, substeps);
+            tick(&mut app);
+            // A marked static root with members at x = 0 and -3, and a far slab at x = 20.
+            let world = app.world_mut();
+            let root = world
+                .spawn((RigidBody::Static, Transform::IDENTITY, InlineCompoundBuilds))
+                .id();
+            let m = [0.0, -3.0].map(|x| {
+                world
+                    .spawn((cube(0.5), at(x, 0.0, 0.0), ChildOf(root)))
+                    .id()
+            });
+            world.spawn((RigidBody::Static, cube(0.5), at(20.0, 0.0, 0.0)));
+            until_body(&mut app, root, 2 * LATENCY + 2);
+            let near = sleeper(&mut app, 0.0);
+            let far = sleeper(&mut app, 20.0);
+            let mut asleep = false;
+            for _ in 0..600 {
+                tick(&mut app);
+                if !awake(&app, near) && !awake(&app, far) {
+                    asleep = true;
+                    break;
+                }
+            }
+            assert!(
+                asleep,
+                "GATE broken: {what}: the sleepers never fell asleep"
+            );
+            let (r0, f0) = (rebuilds(&app), failures(&app).len());
+
+            // The edit: a new member at x = -6. With `fallback`, the batch's only detach fails
+            // too, so the root is published whole instead of rebuilt.
+            let added = app
+                .world_mut()
+                .spawn((cube(0.5), at(-6.0, 0.0, 0.0), ChildOf(root)))
+                .id();
+            if fallback {
+                app.world_mut().entity_mut(m[1]).insert(Mass(0.0));
+                detach(&mut app, m[1], RigidBody::Dynamic);
+            }
+            tick(&mut app);
+            assert_eq!(rebuilds(&app) - r0, 1, "{what}: one publication");
+            assert_eq!(
+                hit_at(&mut app, -6.0),
+                Some((Some(root), Some(added))),
+                "{what}: the edit is published"
+            );
+            assert_eq!(
+                failures(&app).len() - f0,
+                usize::from(fallback),
+                "{what}: {:?}",
+                failures(&app)
+            );
+            assert!(awake(&app, near), "{what}: the sleeper on the root wakes");
+            assert!(!awake(&app, far), "{what}: the far sleeper stays asleep");
+        }
+    }
 }
