@@ -39,7 +39,8 @@ use bevy::ecs::system::Res;
 /// on its worker thread); `SyncToPhysics` `oxijolt_bevy_sync_properties`, then
 /// `oxijolt_bevy_sync_to`; `Characters` `oxijolt_bevy_characters_sync`, then
 /// `oxijolt_bevy_characters_update` (feature `character`); `Step` `oxijolt_bevy_step`;
-/// `SyncFromPhysics` `oxijolt_bevy_sync_from`, then `oxijolt_bevy_interpolation_reconcile`;
+/// `SyncFromPhysics` `oxijolt_bevy_sync_from`, then `oxijolt_bevy_interpolation_reconcile` and
+/// `oxijolt_bevy_characters_ground_velocity` (feature `character`);
 /// `Events` `oxijolt_bevy_events`; `Breakables` `oxijolt_bevy_breakables`. Around the fixed loop,
 /// `oxijolt_bevy_interpolation_restore` runs before it and `oxijolt_bevy_interpolation_ease` after
 /// it. A span covers the system's own work, not Bevy's parameter fetch.

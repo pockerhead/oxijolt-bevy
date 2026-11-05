@@ -335,6 +335,7 @@ pub(crate) fn apply_characters(
             sync.rejected.update = Some(UpdateRejection::new(
                 CharacterInputError::Update(error),
                 &input,
+                sync.applied.mass(),
             ));
             refused.push(CharacterInputRejected {
                 entity,

@@ -518,10 +518,6 @@ fn every_input_error_is_reported_once_per_value() -> TestResult {
 fn setting_edits() -> Vec<(CharacterController, CharacterChange)> {
     let c = controller();
     vec![
-        (c.with_max_slope_angle(0.3), CharacterChange::MaxSlopeAngle),
-        (c.with_mass(80.0), CharacterChange::Mass),
-        (c.with_max_strength(1.0), CharacterChange::MaxStrength),
-        (c.with_shape_offset(Vec3::Y), CharacterChange::ShapeOffset),
         (
             c.with_predictive_contact_distance(0.2),
             CharacterChange::PredictiveContactDistance,
@@ -539,15 +535,6 @@ fn setting_edits() -> Vec<(CharacterController, CharacterChange)> {
             CharacterChange::BackFaceCollision,
         ),
         (
-            c.with_enhanced_internal_edge_removal(true),
-            CharacterChange::EnhancedInternalEdgeRemoval,
-        ),
-        (c.with_max_num_hits(8), CharacterChange::MaxNumHits),
-        (
-            c.with_hit_reduction_cos_max_angle(0.9),
-            CharacterChange::HitReductionCosMaxAngle,
-        ),
-        (
             c.with_max_collision_iterations(2),
             CharacterChange::MaxCollisionIterations,
         ),
@@ -558,10 +545,6 @@ fn setting_edits() -> Vec<(CharacterController, CharacterChange)> {
         (
             c.with_min_time_remaining(0.001),
             CharacterChange::MinTimeRemaining,
-        ),
-        (
-            c.with_supporting_volume((Vec3::Y, -0.5)),
-            CharacterChange::SupportingVolume,
         ),
         (
             c.with_inner_body(Some(ObjectLayer::MOVING)),
@@ -588,20 +571,28 @@ fn every_live_change_is_reported_once_per_value_and_every_hold_resumes() -> Test
         expected.push(change);
     }
     // A second field changed while the first stays changed: only the second is new.
-    let mass = controller().with_mass(81.0);
-    app.world_mut().entity_mut(entity).insert(mass);
+    let padding = controller().with_character_padding(0.04);
+    app.world_mut().entity_mut(entity).insert(padding);
     tick(&mut app);
     app.world_mut()
         .entity_mut(entity)
-        .insert(mass.with_max_strength(2.0));
+        .insert(padding.with_min_time_remaining(0.002));
     tick(&mut app);
     app.world_mut().entity_mut(entity).insert(controller());
     tick(&mut app);
-    expected.extend([CharacterChange::Mass, CharacterChange::MaxStrength]);
-    // A replaced collider and a scale.
+    expected.extend([
+        CharacterChange::CharacterPadding,
+        CharacterChange::MinTimeRemaining,
+    ]);
+    // A replaced primitive collider is applied live; a convex hull is reported once.
     app.world_mut().entity_mut(entity).insert(capsule());
     run(&mut app, 2);
+    let hull = Collider::convex_hull(vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z])?;
+    app.world_mut().entity_mut(entity).insert(hull);
+    run(&mut app, 2);
     expected.push(CharacterChange::Collider);
+    app.world_mut().entity_mut(entity).insert(capsule());
+    run(&mut app, 2);
     let scale = Vec3::new(1.0, 2.0, 1.0);
     app.world_mut()
         .get_mut::<Transform>(entity)
@@ -677,11 +668,16 @@ fn every_live_change_is_reported_once_per_value_and_every_hold_resumes() -> Test
             "resumed after the {hold} hold"
         );
     }
-    // The re-added collider is a new one, reported as such.
+    // The re-added capsule is applied live: no report after the collider hold, only the hull's.
     assert_eq!(
         changes(&app).last().map(|m| m.change),
-        Some(CharacterChange::Collider)
+        Some(CharacterChange::ColliderRemoved)
     );
+    let colliders = changes(&app)
+        .iter()
+        .filter(|m| m.change == CharacterChange::Collider)
+        .count();
+    assert_eq!(colliders, 1, "only the hull is reported");
     assert!(rejections(&app).is_empty(), "{:?}", rejections(&app));
     assert!(consistent(&mut app));
     Ok(())

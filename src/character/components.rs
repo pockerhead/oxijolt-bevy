@@ -26,11 +26,39 @@ use crate::resource::JoltWorld;
 /// a capsule typically) and no [`RigidBody`](crate::RigidBody). The native character is created
 /// at the next [`PhysicsSystems::Prepare`](crate::PhysicsSystems::Prepare) from the `Transform`
 /// (unit scale) and these settings; failures are [`CharacterCreationFailed`](crate::CharacterCreationFailed)
-/// messages. Up is `+Y`. Every setting except
-/// [`penetration_recovery_speed`](Self::penetration_recovery_speed) is read at creation only: a
-/// later change is reported as [`CharacterLiveChangeUnsupported`](crate::CharacterLiveChangeUnsupported).
-/// oxijolt validates the values at creation (`oxijolt::CharacterSettings`). The defaults are
-/// Jolt's.
+/// messages. Up is `+Y`. oxijolt validates the values at creation (`oxijolt::CharacterSettings`).
+/// The defaults are Jolt's.
+///
+/// Live changes, in [`PhysicsSystems::Characters`](crate::PhysicsSystems::Characters) on every
+/// tick (also a paused one):
+/// - The settings marked "applied live" below are written to Jolt on the tick they change, also
+///   while the character is held or its pose is refused: these writes move nothing. A value
+///   oxijolt refuses is reported once as
+///   [`CharacterInputError::Setting`](crate::CharacterInputError::Setting) and the character keeps
+///   the value it has.
+/// - A new primitive [`Collider`](crate::Collider) replaces the shape (and the inner body's
+///   shape) after the pose of the tick, when it fits there: no contact deeper than 1.5 times the
+///   world's penetration slop with what the [`CharacterFilter`] selects. A shape that does not fit
+///   is reported once as
+///   [`CharacterInputError::ColliderDidNotFit`](crate::CharacterInputError::ColliderDidNotFit),
+///   the old one is kept, and the change is retried on every tick the character is not held
+///   until it fits (a crouching character stands up where there is room). The contacts and
+///   [`CharacterStatus`] are those of the new shape from that tick on.
+/// - A [`shape_offset`](Self::shape_offset) change made while a new collider waits lands with it:
+///   the fit is tested at the new offset, and both stay as they were until it fits. Otherwise it
+///   applies at once.
+/// - With an [`inner_body`](Self::inner_body), a collider the inner body cannot take is refused
+///   ([`CharacterInputError::Setting`](crate::CharacterInputError::Setting)) before any native
+///   change. A new inner-body shape wakes nothing.
+/// - A shape or inner-body change makes earlier `oxijolt::WorldState`s taken through the
+///   [`JoltWorld`] hatch unrestorable (oxijolt's rule); inserting the same `Collider` again does
+///   not.
+/// - A fit test that refuses the shape may leave Jolt's own "max hits exceeded" flag changed
+///   until the next update; [`CharacterStatus::max_hits_exceeded`] keeps the last update's.
+///
+/// [`inner_body`](Self::inner_body) and the settings without the mark are read at creation only:
+/// a later change, and a convex hull collider, are reported as
+/// [`CharacterLiveChangeUnsupported`](crate::CharacterLiveChangeUnsupported).
 ///
 /// Pushing: a dynamic body the character walks into is pushed with at most
 /// [`max_strength`](Self::max_strength) newtons (Jolt's contact rules); it moves only while that
@@ -200,19 +228,19 @@ macro_rules! settings {
 }
 
 settings! {
-    /// The steepest floor the character stands on, radians. Default 50 degrees.
+    /// The steepest floor the character stands on, radians. Default 50 degrees. Applied live.
     max_slope_angle, with_max_slope_angle: f32;
-    /// Mass, kg, with which the character presses on what it stands on. Default 70.
+    /// Mass, kg, with which the character presses on what it stands on. Default 70. Applied live.
     mass, with_mass: f32;
-    /// The largest force, N, with which the character pushes bodies. Default 100.
+    /// The largest force, N, with which the character pushes bodies. Default 100. Applied live.
     max_strength, with_max_strength: f32;
     /// Offset of the shape from the entity's position, meters, in the character's frame; a
     /// capsule's half height plus radius along `+Y` puts the position at the feet. Default zero.
+    /// Applied live, with a waiting [`Collider`](crate::Collider) when there is one.
     shape_offset, with_shape_offset: Vec3;
     /// How far ahead, meters, contacts are collected. Default 0.1.
     predictive_contact_distance, with_predictive_contact_distance: f32;
-    /// Fraction in `[0, 1]` of a penetration resolved per update. Default 1. The only setting
-    /// applied live.
+    /// Fraction in `[0, 1]` of a penetration resolved per update. Default 1. Applied live.
     penetration_recovery_speed, with_penetration_recovery_speed: f32;
     /// How far, meters, the character keeps away from geometry. Default 0.02.
     character_padding, with_character_padding: f32;
@@ -221,10 +249,12 @@ settings! {
     /// Whether back faces of triangles collide. Default `true`.
     back_face_collision, with_back_face_collision: bool;
     /// Jolt's enhanced internal edge removal for the character's contacts. Default `false`.
+    /// Applied live.
     enhanced_internal_edge_removal, with_enhanced_internal_edge_removal: bool;
-    /// The most contacts collected per update. Default 256.
+    /// The most contacts collected per update, 1 to `oxijolt::limits::MAX_CHARACTER_HITS`
+    /// (4096), also at creation. Default 256. Applied live.
     max_num_hits, with_max_num_hits: u32;
-    /// Cosine of the angle under which two contacts merge. Default 0.999.
+    /// Cosine of the angle under which two contacts merge. Default 0.999. Applied live.
     hit_reduction_cos_max_angle, with_hit_reduction_cos_max_angle: f32;
     /// Collision iterations per update. Default 5.
     max_collision_iterations, with_max_collision_iterations: u32;
@@ -233,7 +263,7 @@ settings! {
     /// Time, seconds, below which an update stops moving. Default 0.0001.
     min_time_remaining, with_min_time_remaining: f32;
     /// The plane `(normal, constant)` in the character's frame below which contacts can support
-    /// it. Default `(+Y, -1e10)`: every contact.
+    /// it. Default `(+Y, -1e10)`: every contact. Applied live.
     supporting_volume, with_supporting_volume: (Vec3, f32);
     /// A kinematic inner body in this object layer, with the character's shape, so bodies collide
     /// with the character and other characters are blocked by it. `None` (default): no body.
@@ -416,10 +446,11 @@ impl CharacterStatus {
         self.ground_position
     }
 
-    /// The velocity of the ground, m/s, as it was before the step of this tick: one step stale
-    /// for a moving ground (oxijolt does not wrap Jolt's `UpdateGroundVelocity`). A controller
-    /// that keeps a character on a moving platform uses it as the vertical velocity while
-    /// `OnGround`, as Jolt's character sample does.
+    /// The velocity of the ground, m/s. For a character updated on this tick it is read after
+    /// the step, from the ground body's new velocity (Jolt's `UpdateGroundVelocity`); otherwise
+    /// as of the character's last update, teleport or collider change. A controller that keeps a
+    /// character on a moving platform uses it as the vertical velocity while `OnGround`, as
+    /// Jolt's character sample does.
     pub fn ground_velocity(&self) -> Vec3 {
         self.ground_velocity
     }
@@ -461,7 +492,9 @@ pub(crate) struct CharacterHandle(pub(crate) CharacterId);
 pub(crate) struct CharacterSync {
     /// The controller the character was created with.
     pub(crate) created: CharacterController,
-    /// The collider generation the character was created with.
+    /// The values Jolt has of the settings applied live.
+    pub(crate) applied: CharacterController,
+    /// The collider generation whose shape Jolt has.
     pub(crate) generation: u64,
     pub(crate) translation: [u32; 3],
     pub(crate) rotation: [u32; 4],
@@ -494,6 +527,7 @@ impl CharacterSync {
     ) -> Self {
         Self {
             created: controller,
+            applied: controller,
             generation,
             translation,
             rotation,
@@ -537,6 +571,30 @@ pub(crate) struct CharacterRejected {
     pub(crate) recovery: Option<u32>,
     /// A refused update or creation refresh, with its inputs.
     pub(crate) update: Option<UpdateRejection>,
+    /// The refused bits of each setting applied live, by its live index.
+    pub(crate) settings: [Option<Vec<u32>>; 8],
+    /// A refused or waiting collider.
+    pub(crate) collider: Option<ColliderRefusal>,
+    /// The collider generation whose did-not-fit was reported. Kept apart from `collider`, which
+    /// a filter refusal overwrites while the collider waits, so it is reported once.
+    pub(crate) did_not_fit: Option<u64>,
+}
+
+/// Why the collider of one generation has not landed yet.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ColliderRefusal {
+    pub(crate) generation: u64,
+    pub(crate) kind: ColliderRefusalKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ColliderRefusalKind {
+    /// It did not fit at the character's pose; retried every tick the character is not held.
+    DidNotFit,
+    /// A value oxijolt refused (the inner body cannot take it); never retried.
+    Value,
+    /// Refused for this filter; retried once the filter changes.
+    Filter(CharacterScope),
 }
 
 /// A refused update and the inputs it was refused for.
@@ -548,12 +606,15 @@ pub(crate) struct UpdateRejection {
     /// two values apart that differ in bits (NaN payloads aside).
     pub(crate) settings: String,
     pub(crate) scope: CharacterScope,
+    /// The mass bits Jolt had: its weight impulse check reads it.
+    pub(crate) mass: u32,
 }
 
 impl UpdateRejection {
-    pub(crate) fn new(error: CharacterInputError, input: &CharacterInput) -> Self {
+    pub(crate) fn new(error: CharacterInputError, input: &CharacterInput, mass: f32) -> Self {
         Self {
             error,
+            mass: mass.to_bits(),
             velocity: vec3_from_jolt(input.velocity).to_array().map(f32::to_bits),
             settings: format!("{:?}", input.settings),
             scope: input.scope.clone(),

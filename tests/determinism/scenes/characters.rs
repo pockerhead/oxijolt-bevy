@@ -6,6 +6,11 @@
 //! teleported behind the hero and runs into its inner body; at tick 170, after the events, the
 //! hero is despawned.
 //!
+//! Live edits: at tick 40 the guard gets a new mass and strength and a wider capsule with a new
+//! offset (it fits), and the walker the same wider capsule, which does not fit next to an obstacle
+//! until the obstacle is despawned at tick 50; landed, it touches a rail the narrow capsule does
+//! not reach.
+//!
 //! The hero and the runner get their components at install time in a fixed order, but on two
 //! empty entities handed out by the row's offset parity, so the `Entity` order of the two flips
 //! between rows while their spawn order stays.
@@ -13,9 +18,9 @@
 use bevy::prelude::*;
 use oxijolt::ObjectLayer;
 use oxijolt_bevy::{
-    CharacterController, CharacterCreationFailed, CharacterFilter, CharacterInputRejected,
-    CharacterLiveChangeUnsupported, CharacterVelocity, Collider, DetachCollider,
-    InlineCompoundBuilds, PhysicsStep, PhysicsSystems, RigidBody, StableId,
+    CharacterController, CharacterCreationFailed, CharacterFilter, CharacterInputError,
+    CharacterInputRejected, CharacterLiveChangeUnsupported, CharacterVelocity, Collider,
+    DetachCollider, InlineCompoundBuilds, PhysicsStep, PhysicsSystems, RigidBody, StableId,
 };
 
 use super::{GROUND, spawn_ground};
@@ -36,8 +41,12 @@ const GAP: u32 = TILE + 2;
 const DETACHED: u32 = TILE + 3;
 const HEAP: u32 = 20;
 const WALL: u32 = 30;
+const OBSTACLE: u32 = 31;
+const RAIL: u32 = 32;
 
 const SPAWN_TICK: u64 = 3;
+const SWAP_TICK: u64 = 40;
+const OBSTACLE_TICK: u64 = 50;
 const GAP_TICK: u64 = 60;
 const TELEPORT_TICK: u64 = 100;
 const DESPAWN_TICK: u64 = 170;
@@ -51,6 +60,24 @@ fn controller() -> CharacterController {
 
 fn capsule() -> Collider {
     Collider::capsule(HALF_HEIGHT, RADIUS).expect("valid capsule")
+}
+
+/// The wider capsule of the live edits.
+const WIDE: f32 = 0.5;
+
+fn wide() -> Collider {
+    Collider::capsule(HALF_HEIGHT, WIDE).expect("valid capsule")
+}
+
+/// A static slab along x next to the walker's path (z = -3), whose face toward the path is
+/// `gap` metres from the path's axis on the side `side` (+1 or -1).
+fn beside_walker(world: &mut World, gap: f32, side: f32, label: u32) {
+    world.spawn((
+        RigidBody::Static,
+        Collider::cuboid(Vec3::new(3.0, 1.0, 0.25)).expect("valid slab"),
+        Transform::from_xyz(1.0, 1.0, -3.0 + side * (gap + 0.25)),
+        Label(label),
+    ));
 }
 
 pub fn install(app: &mut App, request: &Request) {
@@ -117,6 +144,10 @@ pub fn install(app: &mut App, request: &Request) {
             Label(TILE + k),
         ));
     }
+    // The wide capsule is 0.05 m into the obstacle (more than 1.5 x the default slop) and 0.05 m
+    // from the rail (within the predictive distance); the narrow one is 0.15 m and 0.25 m away.
+    beside_walker(world, 0.45, 1.0, OBSTACLE);
+    beside_walker(world, 0.55, -1.0, RAIL);
     app.add_systems(FixedUpdate, (spawn_walker, spawn_guard, script))
         .add_systems(
             FixedPostUpdate,
@@ -164,7 +195,8 @@ fn entity_of(labelled: &Query<(Entity, &Label)>, label: u32) -> Option<Entity> {
         .map(|(entity, _)| entity)
 }
 
-/// The detach of tick 3, the gap of tick 60, the teleport of tick 100.
+/// The detach of tick 3, the live edits of tick 40, the obstacle of tick 50, the gap of tick 60,
+/// the teleport of tick 100.
 fn script(
     mut commands: Commands,
     labelled: Query<(Entity, &Label)>,
@@ -178,6 +210,27 @@ fn script(
         commands.entity(tile).queue(DetachCollider {
             motion: RigidBody::Dynamic,
         });
+    }
+    if tick == SWAP_TICK {
+        let wide_controller =
+            controller().with_shape_offset(Vec3::new(0.0, HALF_HEIGHT + WIDE, 0.0));
+        if let Some(guard) = entity_of(&labelled, GUARD) {
+            commands.entity(guard).insert((
+                wide_controller
+                    .with_inner_body(Some(ObjectLayer::MOVING))
+                    .with_mass(80.0)
+                    .with_max_strength(300.0),
+                wide(),
+            ));
+        }
+        if let Some(walker) = entity_of(&labelled, WALKER) {
+            commands.entity(walker).insert((wide_controller, wide()));
+        }
+    }
+    if tick == OBSTACLE_TICK
+        && let Some(obstacle) = entity_of(&labelled, OBSTACLE)
+    {
+        commands.entity(obstacle).despawn();
     }
     if tick == GAP_TICK
         && let Some(tile) = entity_of(&labelled, GAP)
@@ -202,13 +255,15 @@ fn despawn_hero(mut commands: Commands, labelled: Query<(Entity, &Label)>, step:
     }
 }
 
-/// Per tick: the runner's translation bits, and the character messages so far.
+/// Per tick: the runner's translation bits, and the character messages so far (read here, so
+/// the count does not depend on the order of this system and the collectors).
 fn probe(
     labelled: Query<(&Label, &Transform)>,
     step: Res<PhysicsStep>,
-    created: Res<support::Collected<CharacterCreationFailed>>,
-    rejected: Res<support::Collected<CharacterInputRejected>>,
-    changes: Res<support::Collected<CharacterLiveChangeUnsupported>>,
+    mut created: MessageReader<CharacterCreationFailed>,
+    mut rejected: MessageReader<CharacterInputRejected>,
+    mut changes: MessageReader<CharacterLiveChangeUnsupported>,
+    mut seen: Local<(u64, u64)>,
     mut recording: ResMut<Recording>,
 ) {
     let step = step.get();
@@ -221,14 +276,26 @@ fn probe(
             recording.probe(step, RUNNER, "runner", bits.to_vec());
         }
     }
-    let messages = (created.0.len() + rejected.0.len() + changes.0.len()) as u64;
-    recording.probe(step, 0, "character_messages", vec![messages]);
+    let mut did_not_fit = 0;
+    for message in rejected.read() {
+        seen.0 += 1;
+        if message.error == CharacterInputError::ColliderDidNotFit {
+            did_not_fit += 1;
+        }
+    }
+    seen.0 += (created.read().count() + changes.read().count()) as u64;
+    seen.1 += did_not_fit;
+    recording.probe(step, 0, "character_messages", vec![seen.0]);
+    recording.probe(step, 0, "did_not_fit", vec![seen.1]);
 }
 
-/// The bodies labelled after `step`: the ground, the root, the heap, the wall, and the detached
-/// tile from tick 3 on.
+/// The bodies labelled after `step`: the ground, the root, the heap, the wall, the rail, the
+/// obstacle until tick 50, and the detached tile from tick 3 on.
 pub fn expected(step: u64) -> Vec<u32> {
-    let mut labels = vec![GROUND, ROOT, HEAP, HEAP + 1, HEAP + 2, WALL];
+    let mut labels = vec![GROUND, ROOT, HEAP, HEAP + 1, HEAP + 2, WALL, RAIL];
+    if step < OBSTACLE_TICK {
+        labels.push(OBSTACLE);
+    }
     if step >= SPAWN_TICK {
         labels.push(DETACHED);
     }
@@ -263,14 +330,30 @@ pub fn witnesses(rows: &[(Request, Report)]) -> Result<(), String> {
         ));
     }
     let reference = &rows[0].1;
+    // The only character message is the walker's one `ColliderDidNotFit`, from tick 40 on.
     for tick in &reference.ticks {
         let messages = reference.meta.probe(tick.step, 0, "character_messages")?;
-        if messages != [0] {
+        let did_not_fit = reference.meta.probe(tick.step, 0, "did_not_fit")?;
+        let want = u64::from(tick.step >= SWAP_TICK);
+        if messages != [want] || did_not_fit != [want] {
             return Err(format!(
-                "character messages {messages:?} by step {}",
+                "character messages {messages:?}, did not fit {did_not_fit:?} by step {}",
                 tick.step
             ));
         }
+    }
+    // The walker's wide capsule landed when the obstacle went: only it reaches the rail.
+    let on_rail: Vec<u64> = reference
+        .ticks
+        .iter()
+        .filter(|t| t.characters.iter().any(|c| c.contacts.contains(&RAIL)))
+        .map(|t| t.step)
+        .collect();
+    if on_rail.first() != Some(&OBSTACLE_TICK) {
+        return Err(format!(
+            "the rail is touched from step {:?}, expected {OBSTACLE_TICK}",
+            on_rail.first()
+        ));
     }
     let at = |step: u64| {
         reference

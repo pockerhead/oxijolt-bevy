@@ -62,11 +62,23 @@ All notable changes to this crate are documented here. The format follows
 - `PhysicsSystems` has a new variant `Characters`, between `SyncToPhysics` and `Step`, present with and without
   the `character` feature (an empty set without it). `PhysicsSystems` is not `#[non_exhaustive]`, so an
   exhaustive `match` on it needs the new arm.
+- Characters (feature `character`): the settings Jolt changes live (max slope angle, mass, max strength, shape
+  offset, enhanced internal edge removal, max hits, hit reduction, supporting volume) and a new primitive
+  `Collider` are applied to the live character and no longer reported as `CharacterLiveChangeUnsupported`; it
+  now carries only the creation-only settings, `InnerBody`, a convex hull collider, a scale and the holds.
+  Refusals of the live ones are the new `CharacterInputError::Setting(CharacterChange, CharacterError)` and
+  `CharacterInputError::ColliderDidNotFit` (the enum is `#[non_exhaustive]`).
+- Behaviour change: `CharacterStatus::ground_velocity` of a character updated on a tick is read after that
+  tick's step, so it is one step fresher; a game that reads `velocity - ground_velocity` sees a value one step
+  fresher. A character not updated on the tick keeps the one of its last update, teleport or collider change.
+- `CharacterController::max_num_hits` must be 1 to `oxijolt::limits::MAX_CHARACTER_HITS` (4096), also at
+  creation: a larger value fails the creation with `CharacterCreationError::Native(InvalidValue)`.
 
 ### Added
 
 - Feature `character` (opt-in): virtual characters, Jolt's `CharacterVirtual`. `CharacterController` (creation
-  settings with Jolt's defaults, read at creation; only the penetration recovery speed applies live) makes a
+  settings with Jolt's defaults, read at creation; the penetration recovery speed and the settings Jolt
+  changes live apply live, see below) makes a
   root entity with a primitive `Collider` and no `RigidBody` own one native character, created and removed in
   `Prepare`. Inputs `CharacterVelocity` (m/s, no plugin gravity), `CharacterUpdateSettings` (stick to floor,
   walk stairs) and `CharacterFilter` (object layers, excluded entities); a changed `Transform` or `Teleport`
@@ -81,6 +93,15 @@ All notable changes to this crate are documented here. The format follows
   untracked, missing and pending characters, live characters without a handle and handles without a live
   record; `JoltDiagnostics::duplicate_character_stable_ids`.
 - The `character` example (`cargo run --example character --features character`).
+- Live character settings and colliders (feature `character`), in `PhysicsSystems::Characters` on every tick,
+  also a paused one: the live settings are written on the tick they change, also while the character is held.
+  A new primitive `Collider` replaces the character's shape (and its inner body's) after the tick's pose when
+  it fits there (no penetration deeper than 1.5 times the world's penetration slop with what the
+  `CharacterFilter` selects); one that does not fit is reported once, keeps the old shape and offset, and is
+  retried on every tick the character is not held until it fits. A `shape_offset` change made while a new
+  collider waits lands with it. With an inner body, a collider the inner body cannot take is refused before
+  any native change. A shape or inner-body change makes earlier `WorldState`s taken through the `JoltWorld`
+  hatch unrestorable; inserting the same `Collider` again does not.
 
 - `JoltSettings::with_layers` sets the collision layer table (broad-phase layers, object layers, enabled
   pairs); an invalid table is `JoltInitError::World(WorldError::InvalidLayers(_))`.
@@ -180,7 +201,8 @@ All notable changes to this crate are documented here. The format follows
   `set_shape`, the inline remainders and the broad-phase optimization).
 - Tracing spans at `info` level for every pre- and post-step system: `oxijolt_bevy_sync_properties`,
   `oxijolt_bevy_sync_to`, `oxijolt_bevy_characters_sync`, `oxijolt_bevy_characters_update` (feature
-  `character`), `oxijolt_bevy_step`, `oxijolt_bevy_sync_from`, `oxijolt_bevy_events` and
+  `character`), `oxijolt_bevy_step`, `oxijolt_bevy_sync_from`, `oxijolt_bevy_characters_ground_velocity`
+  (feature `character`), `oxijolt_bevy_events` and
   `oxijolt_bevy_breakables`, listed on `PhysicsSystems`. Benchmark `sync_scale` (`benches/sync_scale.rs`,
   results in `docs/bench/sync-scale.md`): the cost of each of these systems at 1000 to 9000 live bodies with
   1 to 100 % of them awake.
@@ -352,9 +374,18 @@ All notable changes to this crate are documented here. The format follows
 - Body properties are live. The architecture decision had planned an `UnsupportedLiveChange` message for live
   changes until oxijolt shipped the setters; oxijolt 1.5 ships them, so that message does not exist.
 - The oxijolt dependency is a git dependency on oxijolt main pinned to commit
-  `f17f2205979d2eac72da63fabeac2a48d625a628` (version 1.5.0, same vendored Jolt and joltc as the 1.5.0
-  release) instead of crates.io 1.5.0, until oxijolt 1.6.0. The crate cannot be published while the dependency
-  is git-only. The pin moved from `0e6d94b` to `f17f220`, which adds pockerhead/oxijolt#20 and #21: the re-exported
+  `d4c8f893e2f703fb7db4a4884e950c4f98864356` (version 1.5.0, same vendored Jolt as the 1.5.0 release)
+  instead of crates.io 1.5.0, until oxijolt 1.6.0. The crate cannot be published while the dependency is
+  git-only. The pin moved from `f17f220` to `d4c8f89`, which adds pockerhead/oxijolt#22: the re-exported
+  `oxijolt::CharacterMut` gains `set_mass`, `set_max_strength`, `set_max_slope_angle`, `set_supporting_volume`,
+  `set_shape_offset`, `set_hit_reduction_cos_max_angle`, `set_enhanced_internal_edge_removal`,
+  `set_max_num_hits`, `set_user_data`, `update_ground_velocity`, `set_shape` and `set_inner_body_shape`;
+  `oxijolt::CharacterRef` gains `mass`, `max_strength`, `cos_max_slope_angle`, `supporting_volume`,
+  `shape_offset`, `hit_reduction_cos_max_angle`, `enhanced_internal_edge_removal`, `max_num_hits` and
+  `user_data`; `oxijolt::CharacterError` gains `NoInnerBody` and `oxijolt::limits` gains `MAX_CHARACTER_HITS`.
+  The auto traits of `CharacterMut` and `CharacterRef` are unchanged. Everything else behaves as before (the
+  same digest of every body, joint and character at the old and the new pin); oxijolt-sys builds from source
+  as before. Before that the pin moved from `0e6d94b` to `f17f220`, which adds pockerhead/oxijolt#20 and #21: the re-exported
   `oxijolt::PhysicsWorld` gains `cast_shape_all` (every hit of a shape cast, sorted by Jolt's closest-hit
   measure, then body id, then sub-shape id, then the query shape's leaf), and the rustdoc of `cast_shape`
   states that its choice among tied hits follows Jolt's traversal; `cast_shape` and `cast_ray` return the

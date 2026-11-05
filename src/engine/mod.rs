@@ -32,7 +32,7 @@ pub(crate) use breakables::Limits;
 #[cfg(feature = "character")]
 pub(crate) use characters::{
     BodyWord, CharacterInput, CharacterReadback, CharacterRequest, CharacterScope, CharacterSpec,
-    CharacterUpdateError,
+    CharacterUpdateError, GeometryOutcome, LiveSetting,
 };
 pub(crate) use compound_parts::CompoundPart;
 pub(crate) use compounds::{

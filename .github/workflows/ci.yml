@@ -909,6 +909,28 @@ jobs:
             law_9_characters_refused_or_held_render_still_at_every_fraction law_9_characters_teleport_resets_and_pause_freezes             law_9_characters_a_turn_every_tick_is_eased_like_a_kinematic_body             law_9_characters_a_turn_while_paused_is_kept_and_the_translation_stays_frozen; do
             bash ci/exact-test.sh "$name" --test law_interpolation_characters --features character || exit 1
           done
+          for name in shape_change_depth_follows_the_world_slop an_inner_body_shape_the_body_rule_refuses_is_caught_by_the_pre_check \
+            a_did_not_fit_restores_the_offset_and_the_inner_body_position a_fit_with_a_new_offset_tests_at_the_new_offset \
+            the_same_shape_again_keeps_world_states_restorable refreshing_the_ground_velocity_changes_no_body \
+            the_updated_list_is_this_ticks; do
+            bash ci/exact-test.sh "engine::tests::characters_live::$name" --lib --features character || exit 1
+          done
+          for name in max_slope_angle_is_applied_live mass_is_applied_live max_strength_is_applied_live \
+            enhanced_internal_edge_removal_is_applied_live max_num_hits_is_applied_live \
+            hit_reduction_cos_max_angle_is_applied_live supporting_volume_is_applied_live shape_offset_is_applied_live \
+            a_creation_with_too_many_hits_fails a_refused_setting_is_kept_apart_per_field \
+            a_value_setting_applies_while_held a_second_mass_that_fails_the_weight_check_is_reported             a_refused_value_sent_again_after_a_valid_one_is_reported_again; do
+            bash ci/exact-test.sh "$name" --test law_characters_live --features character || exit 1
+          done
+          for name in a_new_collider_is_applied_live_with_its_inner_body \
+            a_collider_that_does_not_fit_is_reported_once_keeps_the_old_shape_and_lands_when_there_is_room \
+            standing_up_with_a_new_offset_under_a_ceiling_lands_after_leaving_it the_same_collider_again_applies_a_new_offset_at_once \
+            an_inner_body_character_refuses_a_collider_its_inner_body_cannot_take an_offset_change_with_a_refused_collider_still_applies \
+            a_waiting_collider_follows_every_lifecycle_input a_collider_refused_for_its_filter_waits_for_a_new_filter \
+            a_hull_collider_stays_unsupported a_teleport_and_a_collider_in_one_tick_fit_at_the_new_pose \
+            a_refused_pose_character_still_gets_its_collider ground_velocity_is_read_after_the_step             a_collider_that_does_not_fit_is_reported_once_across_a_filter_refusal             an_invalid_shape_offset_with_a_collider_is_reported_once; do
+            bash ci/exact-test.sh "$name" --test law_characters_live_shape --features character || exit 1
+          done
 
       - name: Sync spans with characters
         run: bash ci/exact-test.sh every_pre_and_post_step_system_has_its_span --test law_sync_spans --features character

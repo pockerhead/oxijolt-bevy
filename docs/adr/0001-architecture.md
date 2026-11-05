@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
-- **Targets:** Bevy 0.20.1, oxijolt main @ f17f220 (version 1.5.0+jolt-5.6.0, git dependency until 1.6.0),
+- **Targets:** Bevy 0.20.1, oxijolt main @ d4c8f89 (version 1.5.0+jolt-5.6.0, git dependency until 1.6.0),
   rustc 1.97.1
 
 How sources are cited. Bevy links point at tag `v0.20.1` on GitHub with line anchors. oxijolt and
@@ -10,7 +10,7 @@ oxijolt-sys links point at the docs.rs source view of version 1.5.0, with the li
 reference links at the end of this document list every file). Two links stay on 1.4.0, because text cited
 through them changed in 1.5.0: `body/access.rs` and one of the two `constraint/coupling.rs` links. The vendored
 Jolt 5.6.0 sources are cited through the oxijolt-sys 1.5.0 source view. The plugin builds against oxijolt
-main at `f17f2205979d2eac72da63fabeac2a48d625a628` (D14). Files that changed between v1.5.0 and the earlier
+main at `d4c8f893e2f703fb7db4a4884e950c4f98864356` (D14). Files that changed between v1.5.0 and the earlier
 pin `f57b66c` keep their 1.5.0 links where the cited lines did not move; four links whose cited lines moved
 (`world.rs`, `world/settings.rs`, `listener/mod.rs`, `job_system.rs`) point at `f57b66c` on GitHub instead,
 with the cited text unchanged; these four files are the same at `e054be4`. The files `e054be4` changes against
@@ -24,9 +24,11 @@ whose cited text `0e6d94b` keeps. Against `0e6d94b`, `f8c6053` adds `PhysicsWorl
 `query/cast.rs` and gives ray and shape casts one hit collector in `query/mod.rs` (pockerhead/oxijolt#20);
 `cast_shape` and `cast_ray` return what they returned before, and the cited text of `query/mod.rs` is kept (its
 link stays on `e054be4`). Against `f8c6053`, `f17f220` computes the `distance` of ray and shape-cast hits with
-the sweep length in `f64` (`hit_distance` in `query/mod.rs`, pockerhead/oxijolt#21). Vendored Jolt sources and
-oxijolt-sys are the same in all six. Nothing here relies on
-an oxijolt change that is not on the pinned commit.
+the sweep length in `f64` (`hit_distance` in `query/mod.rs`, pockerhead/oxijolt#21). Against `f17f220`,
+`d4c8f89` adds the live character setters and getters (`character/handle.rs`, pockerhead/oxijolt#22) and
+`limits::MAX_CHARACTER_HITS`, with joltc glue for them in oxijolt-sys; no file cited here changes. Vendored
+Jolt sources are the same in all seven. Nothing here relies on an oxijolt change that is not on the pinned
+commit.
 
 ## 1. Context
 
@@ -1154,14 +1156,15 @@ not wrap.
   (create or adopt native objects under plugin ownership) and contact hooks (one plugin-owned listener slot,
   oxijolt `listener/mod.rs` line 641 [src][oj-listener]) are later milestones.
 - **oxijolt dependency (amended in M10).** `oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev =
-  "f17f2205979d2eac72da63fabeac2a48d625a628", default-features = false, features = ["glam033"] }`, a git
+  "d4c8f893e2f703fb7db4a4884e950c4f98864356", default-features = false, features = ["glam033"] }`, a git
   dependency on oxijolt main pinned to one commit (owner decision, 2026-11-02): oxijolt 1.6.0 is held back until
   the plugin and the game ship, and the plugin follows main meanwhile. The rev moves only by a deliberate bump
-  (the last one, from `0e6d94b`, brought pockerhead/oxijolt#20 and #21; the one before, from `e054be4`, brought
+  (the last one, from `f17f220`, brought pockerhead/oxijolt#22, D17; the one before, from `0e6d94b`, brought
+  pockerhead/oxijolt#20 and #21; before that, from `e054be4`,
   pockerhead/oxijolt#19; before that, from `f57b66c`, pockerhead/oxijolt#12-#18; section 6). The commit carries
   version 1.5.0 and the same vendored Jolt and joltc sources as the 1.5.0 release; of the API added after 1.5.0
   the plugin uses #12, #15, #16 and #19 for detach from moving parents (D6), and #17, #18, #20 and #21 for
-  spatial queries (D11); #13 and #14 are not wrapped. Its build inputs (`native/`,
+  spatial queries (D11), and #22 for characters (D17); #13 and #14 are not wrapped. Its build inputs (`native/`,
   `build.rs`) differ from those of the 1.5.0 release archives, so `prebuilt` finds no matching archive and
   oxijolt-sys builds from source with one warning; the build needs CMake and a C++ toolchain, locally and on
   CI. With 1.6.0 the
@@ -1240,18 +1243,24 @@ open to it: no `std::thread` outside the Jolt pool choice. A single-threaded spi
 
 **Context.** Games move heroes with a kinematic controller, not a simulated body: it must stand on static
 geometry, climb steps, be blocked by some static bodies and pass through others, and push debris without being
-stopped by it. oxijolt wraps Jolt's `CharacterVirtual` (`oxijolt::character`, pinned commit `f17f220`): creation,
+stopped by it. oxijolt wraps Jolt's `CharacterVirtual` (`oxijolt::character`, pinned commit `d4c8f89`): creation,
 `ExtendedUpdate` with a filter, ground and contact read-back with compound child and object layer, an optional
-kinematic inner body, save and restore.
+kinematic inner body, save and restore, and since `d4c8f89` (pockerhead/oxijolt#22) live setters for the settings
+Jolt changes after creation, a fit-checked `set_shape`, `set_inner_body_shape` and `update_ground_velocity`.
 
 **Decision.** Behind the opt-in feature `character` (D14), `CharacterController` makes a root entity with a
 primitive `Collider` and no `RigidBody` own one native character.
 
 1. **Sets.** `PhysicsSystems::Characters` sits between `SyncToPhysics` and `Step` and is declared without the
-   feature too (an empty set). Every tick, also a paused one, `sync_characters` reports live changes and holds,
-   applies a changed penetration recovery speed, and teleports (a changed translation or `Teleport`, with a
-   contact refresh) or turns (rotation only, no refresh). On stepping ticks `update_characters` runs one
-   `ExtendedUpdate` per character that is not held. A game orders its velocity writer before the set.
+   feature too (an empty set). Every tick, also a paused one, `sync_characters` handles each character in
+   `(OrderKey, SpawnSeq)` order: reports unsupported changes and holds, applies a changed penetration recovery
+   speed and the changed live value settings (also while held), then, unless held, the pose (a teleport on a
+   changed translation or `Teleport`, with a contact refresh, or a turn on a rotation alone, no refresh) and last
+   the geometry (a new collider and the shape offset, item 8) at the pose just set. On stepping ticks
+   `update_characters` runs one `ExtendedUpdate` per character that is not held. A game orders its velocity
+   writer before the set. After the step, in `SyncFromPhysics` after the body read-back, on ticks whose step
+   ran, `refresh_ground_velocities` asks Jolt for the ground velocity of every character updated on the tick
+   (`update_ground_velocity`, which reads the ground body's velocity after the step and changes no body).
 2. **Creation and removal are id-state.** An inner body takes a `BodyId`, so where characters are created and
    removed in `Prepare` decides body ids. Removals run right after the body removals, ascending raw
    `CharacterId`; creations right after the detach transactions and before joints, in `(OrderKey, SpawnSeq)`
@@ -1274,13 +1283,41 @@ primitive `Collider` and no `RigidBody` own one native character.
    (newtons) times the timestep; it moves only while that beats what holds it. Gravity from `WorldSettings` is
    passed to the update only for the weight impulse on the ground; the plugin adds no gravity to the character.
 8. **Holds and live changes.** A character with a parent, or without `Transform` or `Collider`, is held (no
-   update, no teleport, status kept); each entry is reported once as `CharacterLiveChangeUnsupported`. A
-   creation-only setting, a replaced collider or a scale other than one changed live is reported once per value
-   and the character keeps its creation value (oxijolt has no setters for them; an upstream request is drafted
-   for the owner). A refused pose keeps `Teleport` and the character waits until the `Transform` changes; a
-   teleport refused with its filter (an unknown layer) is also retried once the `CharacterFilter` changes.
+   update, no teleport, no geometry, status kept); each entry is reported once as
+   `CharacterLiveChangeUnsupported`. A refused pose keeps `Teleport` and the character waits until the
+   `Transform` changes; a teleport refused with its filter (an unknown layer) is also retried once the
+   `CharacterFilter` changes.
+   - *Live settings.* Max slope angle, mass, max strength, enhanced internal edge removal, max hits, hit
+     reduction and supporting volume are member writes (oxijolt `character/handle.rs`): applied on the tick they
+     change, also while held or with a refused pose, since they move nothing. oxijolt's refusal is reported once
+     per value as `CharacterInputError::Setting(change, error)`, per field, and the character keeps what it has.
+     A refused update is reported again when the mass changes (the weight check reads the live mass).
+   - *Geometry.* A new primitive `Collider` and the shape offset are one input, applied after the pose. A new
+     collider goes through `set_shape` with a fixed maximum penetration of 1.5 times the world's penetration
+     slop (Jolt's `CharacterVirtualTest` stance change) and the character's filter, at the new offset when the
+     offset changed with it. A shape that does not fit keeps the old shape and the old offset (the offset is
+     put back, which also moves the inner body back), is reported once per collider as
+     `CharacterInputError::ColliderDidNotFit` and is retried on every tick the character is not held, paused
+     ticks included; a shape refused for the filter is retried once the filter changes. An offset change with
+     no collider waiting, or with one refused for its value, applies at once. Inserting the collider Jolt
+     already has (the same shape `Arc`) changes nothing native.
+   - *Inner body.* A character with an inner body checks a new collider with `PhysicsWorld::check_body` as a
+     kinematic body in the inner body's layer (for the four primitives the same rule as
+     `set_inner_body_shape`, oxijolt `body/structure.rs`, `character/settings.rs`) once per collider, before any
+     native change: a shape the inner body cannot take is refused as `Setting(Collider, ..)` and never sent.
+     `set_inner_body_shape` follows a fitted `set_shape`; it wakes nothing (Jolt's `SetInnerBodyShape` uses
+     `DontActivate`).
+   - *Snapshots.* A shape or inner-body change makes `WorldState`s taken earlier through the hatch
+     unrestorable (oxijolt's rule); the same-`Arc` skip keeps them restorable.
+   - *Not live.* Predictive contact distance, character padding, collision tolerance, back-face collision, the
+     iteration counts, min time remaining and the inner body (Jolt has no setters for them), a convex hull
+     collider (owner decision: hulls stay refused, at creation and live) and a scale other than one are reported
+     once per value as `CharacterLiveChangeUnsupported`; the character keeps its creation value.
+   - *User data.* The plugin owns the character's user data (the owner mapping); it is not exposed.
 9. **Limits.** No character contact listener, no save and restore, up is `+Y`, no character-vs-character
-   collision, hull colliders refused. The ground velocity is the one before this tick's step.
+   collision, hull colliders refused at creation and live (owner decision, 2026-11-05). The ground velocity of
+   a character updated on a tick is read after that tick's step (owner decision, 2026-11-05; before, it was the
+   one before the step); a character not updated keeps the one of its last update, teleport or collider change.
 
 **Alternatives.**
 - Characters in `SyncToPhysics`: user systems that write velocity could not order between pose sync and the
@@ -1288,14 +1325,19 @@ primitive `Collider` and no `RigidBody` own one native character.
 - Creation before the detach transactions: detach outputs would get later ids whenever a character with an
   inner body is created in the same `Prepare`.
 - Contacts decoded when read: a compound rebuilt between the update and the read names the wrong child.
+- A new collider applied before the pose: the fit would be tested where the character no longer is.
+- The ground velocity refreshed for every live character: a held or refused character would get a ground
+  velocity its status does not belong to.
 
 **Consequences.** `PhysicsSystems` gains a variant (breaking for exhaustive matches). The inner body keeps
 resting debris awake.
 
 **Gate.** `tests/law_characters_lifecycle.rs`, `tests/law_characters.rs`, `tests/law_characters_motion.rs`,
-`tests/law_interpolation_characters.rs`, the engine cases in `src/engine/tests/characters.rs`, the character
-sequences of law 3, and law 4's `characters` scene at substeps 1 and 2 (update in `Entity` order, removal
-outside `Prepare`, creation before the detach transactions must turn it red).
+`tests/law_characters_live.rs`, `tests/law_characters_live_shape.rs`, `tests/law_interpolation_characters.rs`,
+the engine cases in `src/engine/tests/characters.rs` and `src/engine/tests/characters_live.rs`, the character
+sequences of law 3 (with a live collider swap and a live setting edit), and law 4's `characters` scene at
+substeps 1 and 2 (update in `Entity` order, removal outside `Prepare`, creation before the detach transactions
+must turn it red; a skipped `set_shape` or a did-not-fit never retried turns its witnesses red).
 
 ## 3. Schedule figure
 
@@ -1311,9 +1353,11 @@ RunFixedMainLoop
     FixedPostUpdate
       Prepare           removal closure -> NATIVE REMOVAL (only here) -> creation -> rebuilds
       SyncToPhysics     teleports, kinematic targets, velocities, forces, impulses
-      Characters        character holds and teleports; ExtendedUpdate per character on stepping ticks (D17)
+      Characters        character holds, live settings, teleports, colliders; ExtendedUpdate per character
+                        on stepping ticks (D17)
       Step              step_with_collision_steps, take_events -> step facts, PhysicsStep += 1
-      SyncFromPhysics   awake + Deactivated poses, interpolation history shift
+      SyncFromPhysics   awake + Deactivated poses, interpolation history shift; ground velocity of the
+                        characters updated on the tick (D17)
       Events            messages for this tick's facts
       Breakables        break pass
   AfterFixedMainLoop    interpolation: write lerp/slerp(prev, curr, overstep), record bits   (D7)
@@ -1355,7 +1399,7 @@ output. CI runs each law by exact name and fails if a filter matches zero tests;
 | 11 | Settle, `tests/law_settle.rs` | box stack, pyramid, fixed-joint tower, compound on a plane; whole-trajectory finite and peak bounds; final sleep by a stated tick; resting depth vs analytic half-extent; baselines named by cargo profile | disable sleeping in the implementation |
 | 12 | Engine is Bevy-free, `tests/gate_engine_bevy_free.rs` | non-empty `src/engine/**/*.rs`; no `bevy` path or alias | plant `use bevy_ecs`; an empty directory gives "GATE broken" |
 | 13 | Public API, CI from the first release | `cargo public-api` or `cargo-semver-checks` diff; rustdoc on every `pub` item | n/a (diff tool) |
-| 14 | Characters (D17), `tests/law_characters_lifecycle.rs`, `tests/law_characters.rs`, `tests/law_characters_motion.rs`, `tests/law_interpolation_characters.rs`, engine cases in `src/engine/tests/characters.rs`; law 3 and law 4 (`characters` scene, feature `character`) | every creation failure and input refusal typed and reported once per value; holds; teleports on paused ticks; stairs, slopes, stick to floor, push vs stand by motion type, inner body, layer filter, compounds edited every tick, at substeps 1 and 2; creation and removal position in `Prepare` | decode against the stepped revision; drop `dirty_parents` on the controller hooks; shift character history only after an update; update in `Entity` order; remove characters outside `Prepare`; create characters before the detach transactions |
+| 14 | Characters (D17), `tests/law_characters_lifecycle.rs`, `tests/law_characters.rs`, `tests/law_characters_motion.rs`, `tests/law_characters_live.rs`, `tests/law_characters_live_shape.rs`, `tests/law_interpolation_characters.rs`, engine cases in `src/engine/tests/characters.rs` and `src/engine/tests/characters_live.rs`; law 3 and law 4 (`characters` scene, feature `character`) | every creation failure and input refusal typed and reported once per value; holds; teleports on paused ticks; stairs, slopes, stick to floor, push vs stand by motion type, inner body, layer filter, compounds edited every tick, at substeps 1 and 2; creation and removal position in `Prepare`; every live setting applied on its tick and refused once per value; a new collider fitted after the pose, a did-not-fit reported once and retried until it lands, the offset waiting with it; the ground velocity read after the step | decode against the stepped revision; drop `dirty_parents` on the controller hooks; shift character history only after an update; update in `Entity` order; remove characters outside `Prepare`; create characters before the detach transactions; skip one setting's write; geometry before the pose; never retry a did-not-fit; drop the inner-body pre-check; refresh the ground velocity before the update or for every character |
 | 15 | Creation budget and optimize policy (D2, D4), `tests/law_body_budget.rs`, `tests/law_body_budget_lifecycle.rs`, in-crate `src/engine/tests/budget.rs` and `src/systems/budget_tests.rs`; law 4 scene `body_budget` | budget off unchanged (one `Prepare`, query-order messages); exactly `n` admitted in `(StableId, spawn)` order, not `Entity` order; drain and visibility, also under `PhysicsPaused`, kept under a paused `Time<Virtual>`; rejections free; compound roots and detach outputs never budgeted; a deferred leaf merged into an inline static root never gets a body; one outcome for every input that changes while a request waits; `OwnerTaken` deferred only with a budget; optimize interval with catch-up and threshold (detach outputs and the moving fallback counted), through the engine and the plugin; the `body_profile` event | sort by `Entity`; count rejections; keep the hull record or `CreationFailed` of a fresh record; drop the generation check; reconcile before the compound scan; drop `end_deferred` for rejections; `>` for `>=`; drop a creation count; route no-budget through the budget walk; budget compound roots; record `OwnerTaken` without a budget |
 
 The three laws the project names first live at: no orphan Jolt objects, law 3; determinism digest 1 vs N
@@ -1390,14 +1434,15 @@ feature flags (D14); wasm (D16); gates (section 4); milestones (section 7).
 
 Status checked on 2026-11-02 against the oxijolt 1.5.0 source (docs.rs source view), oxijolt main at the
 earlier pin `f57b66c` and `gh issue view`, again on 2026-11-03 for #12-#18 against the commit `e054be4`, for
-#19 against the commit `0e6d94b`, and for #20 and #21 against the pinned commit `f17f220` (D14). #4, #6, #7, #8
+#19 against the commit `0e6d94b`, for #20 and #21 against the commit `f17f220`, and on 2026-11-05 for #22
+against the pinned commit `d4c8f89` (D14). #4, #6, #7, #8
 and #9 shipped in 1.5.0; their GitHub issues were still open on 2026-11-01. #5 and #10-#21 are open on GitHub on
 2026-11-03. Work for #5, #10 and #11 is on main at `f57b66c` (the cited files are the same at `e054be4`), work
-for #12-#18 is on main at `e054be4`, work for #19 at `0e6d94b`, work for #20 at `f8c6053` and work for #21 at `f17f220`; none of it is in a
+for #12-#18 is on main at `e054be4`, work for #19 at `0e6d94b`, work for #20 at `f8c6053`, work for #21 at `f17f220` and work for #22 at `d4c8f89`; none of it is in a
 release. The decisions above state 1.5.0 capability; nothing here relies on work that is not on the pinned commit. Shipped means available in oxijolt, not yet
 wrapped by the plugin: each one is wrapped by the milestone of the decision it affects.
 
-| Issue | Title (as filed) | Affects | Status in 1.5.0 and on main (`f57b66c`, `e054be4`, `0e6d94b`, `f8c6053`, `f17f220`), or until it ships |
+| Issue | Title (as filed) | Affects | Status in 1.5.0 and on main (`f57b66c`, `e054be4`, `0e6d94b`, `f8c6053`, `f17f220`, `d4c8f89`), or until it ships |
 |---|---|---|---|
 | [pockerhead/oxijolt#4](https://github.com/pockerhead/oxijolt/issues/4) | Add a glam033 feature for Bevy 0.20 | D14 conversion | shipped: feature `glam033` (`Cargo.toml` line 60 [src][oj-cargo], `glam_interop/conversions.rs` lines 24-67 [src][oj-glam]); `convert` uses it |
 | [pockerhead/oxijolt#5](https://github.com/pockerhead/oxijolt/issues/5) | wasm32 support (browser builds) | D16 | open; no wasm target in 1.5.0 (oxijolt-sys `build/targets.rs` lines 78-82 [src][sys-targets]); wasm32 builds are merged on main at `f57b66c`, not released; D16 unchanged |
@@ -1416,7 +1461,8 @@ wrapped by the plugin: each one is wrapped by the milestone of the decision it a
 | [pockerhead/oxijolt#18](https://github.com/pockerhead/oxijolt/issues/18) | All-hits ray cast (cast_ray_all) | D11 queries | open; on main at `e054be4`, not released: `PhysicsWorld::cast_ray_all`, sorted by fraction, body id and sub-shape id (`query/mod.rs` line 189 [src][oj-e-query]); `cast_ray` keeps its closest-hit collector; wrapped (M11): `SpatialQuery::cast_ray` and `ray_hits` are derived from it |
 | [pockerhead/oxijolt#19](https://github.com/pockerhead/oxijolt/issues/19) | Non-mutating PhysicsWorld::check_body, and document what keeps a check_shape verdict valid | D6 detach from a moving parent | open; on main at `0e6d94b`, not released: `PhysicsWorld::check_body` runs the checks of `create_body` without creating anything and never returns `TooManyBodies` (`body/access.rs` line 97 [src][oj-n-access]); the rustdoc of `BodyMut::check_shape` lists what its verdict depends on (motion type, sensor, pending forces, holders, presence), not other bodies. Used by D6 (*Moving parents*): every output's settings are checked first; the breach rule rests on these two documented rules |
 | [pockerhead/oxijolt#20](https://github.com/pockerhead/oxijolt/issues/20) | All-hits shape cast (cast_shape_all), sorted like cast_ray_all | D11 queries (shape casts) | open; on main at `f8c6053`, not released: `PhysicsWorld::cast_shape_all`, sorted by Jolt's closest-hit key (fraction, at fraction 0 minus the reported penetration depth), body id, sub-shape id and the query shape's leaf (`query/cast.rs` line 217 [src][oj-f-cast]); `cast_shape` keeps its closest-hit collector; wrapped: `SpatialQuery::cast_shape` is derived from it, so a despawned compound child is skipped and exact ties go to the lowest body (D11, Note (M11)); no public all-hits shape cast |
-| (draft, not filed) | `CharacterMut` setters for mass, max strength, max slope, shape offset, hit reduction, enhanced internal edge removal, max hits, shape, inner body shape, ground velocity, user data | D17 live changes | a draft for the owner to file; until it ships these changes are reported as `CharacterLiveChangeUnsupported`. Jolt 5.6 has no padding setter and `SetSupportingVolume` has no joltc function |
+| [pockerhead/oxijolt#22](https://github.com/pockerhead/oxijolt/issues/22) | `CharacterMut` setters for mass, max strength, max slope, shape offset, hit reduction, enhanced internal edge removal, max hits, shape, inner body shape, ground velocity, user data | D17 live changes | on main at `d4c8f89`, not released: 12 `CharacterMut` setters with getters on `CharacterRef`, `set_shape` with a maximum penetration and the caller's filter, `limits::MAX_CHARACTER_HITS` (`character/handle.rs`); wrapped (D17.8): live settings, live colliders, the ground velocity after the step; user data stays the plugin's. Jolt 5.6 has no padding setter |
+| (draft, not filed) | A public inner-body shape check, or an atomic shape-plus-inner-body setter | D17 live colliders | a draft for the owner to file; until it ships the plugin checks the collider with `check_body` as a kinematic body in the inner layer (the same rule for the four primitives) before `set_shape` |
 | [pockerhead/oxijolt#21](https://github.com/pockerhead/oxijolt/issues/21) | RayCastHit::distance overflows to inf for very long sweeps (f32 length) | D11 queries (hit distance) | open; on main at `f17f220`, not released: the `distance` of `RayCastHit` and `ShapeCastHit` takes the sweep length in `f64` (`query/mod.rs` line 103 [src][oj-g-query]); wrapped: `RayHit::distance` and `ShapeHit::distance` are oxijolt's, the plugin's own `f64` distance is removed (D11, Note (M11)) |
 
 ## 7. Milestones

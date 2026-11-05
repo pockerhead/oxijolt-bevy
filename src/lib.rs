@@ -174,8 +174,15 @@
 //!   [`StableId`]-then-spawn order, and the result is written to its `Transform`. On every tick,
 //!   also a paused one, a changed translation or a [`Teleport`] teleports it, a changed rotation
 //!   turns it, and a character without `Transform` or `Collider`, or with a parent, is held.
-//!   Creation-only settings changed live are reported as `CharacterLiveChangeUnsupported`, refused
-//!   inputs as `CharacterInputRejected`, each once per value.
+//!   After the step, the ground velocity of each updated character is read from its ground.
+//! - Most `CharacterController` settings (mass, strength, slope, shape offset, contact limits,
+//!   supporting volume) apply live, and a new primitive `Collider` replaces the shape once it fits
+//!   at the character's pose (a crouch, a stand where there is room). The creation-only settings
+//!   (contact distances, padding, tolerance, back faces, iterations, minimum time remaining,
+//!   `inner_body`), a scale other than one and hull colliders changed live are reported as
+//!   `CharacterLiveChangeUnsupported`; refused inputs and
+//!   settings, and colliders that do not fit yet, as `CharacterInputRejected`, each once per
+//!   value.
 //! - [`PhysicsInterpolation`] eases characters too. The `character` example walks one over
 //!   stairs, a rubble heap and debris.
 //!

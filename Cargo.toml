@@ -17,7 +17,7 @@ debug-renderer = ["oxijolt/debug-renderer"]
 character = []
 
 [dependencies]
-oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev = "f17f2205979d2eac72da63fabeac2a48d625a628", default-features = false, features = ["glam033"] }
+oxijolt = { git = "https://github.com/pockerhead/oxijolt", rev = "d4c8f893e2f703fb7db4a4884e950c4f98864356", default-features = false, features = ["glam033"] }
 bevy = { version = "0.20.1", default-features = false, features = ["std", "bevy_log"] }
 
 [dev-dependencies]

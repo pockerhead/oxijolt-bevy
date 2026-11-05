@@ -5,6 +5,8 @@ mod breakables;
 mod budget;
 #[cfg(feature = "character")]
 mod characters;
+#[cfg(feature = "character")]
+mod characters_live;
 mod compound_contacts;
 mod compounds;
 mod contacts;

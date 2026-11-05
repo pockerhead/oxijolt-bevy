@@ -10,9 +10,9 @@ use std::mem;
 use std::sync::Arc;
 
 use oxijolt::{
-    BodyId, CharacterContact, CharacterError, CharacterId, CharacterRef, CharacterSettings,
-    ExtendedUpdateSettings, GroundState, InnerBody, ObjectLayer, PhysicsWorld, Quat, QueryFilter,
-    RVec3, Shape, SubShapeId, Vec3,
+    BodyError, BodyId, BodySettings, CharacterContact, CharacterError, CharacterId, CharacterRef,
+    CharacterSettings, ExtendedUpdateSettings, GroundState, InnerBody, ObjectLayer, PhysicsWorld,
+    Quat, QueryFilter, RVec3, Shape, SubShapeId, Vec3,
 };
 
 use super::order::{OrderKey, SpawnSeq, duplicate_stable_ids};
@@ -148,6 +148,56 @@ pub(crate) struct CharacterRecord {
     pub(crate) spawn: SpawnSeq,
     pub(crate) inner: Option<BodyId>,
     pub(crate) state: SlotState,
+    /// The shape Jolt has: the creation shape, then the last one `set_shape` accepted.
+    pub(crate) shape: Arc<Shape>,
+    /// The inner body's object layer; `None` without an inner body.
+    pub(crate) inner_layer: Option<ObjectLayer>,
+}
+
+/// A setting of a live character that Jolt changes with a member write: nothing moves and no
+/// contact is collected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LiveSetting {
+    MaxSlopeAngle(f32),
+    Mass(f32),
+    MaxStrength(f32),
+    EnhancedInternalEdgeRemoval(bool),
+    MaxNumHits(u32),
+    HitReductionCosMaxAngle(f32),
+    /// The supporting volume plane: normal and constant.
+    SupportingVolume(Vec3, f32),
+    ShapeOffset(Vec3),
+}
+
+/// The deepest penetration a new character shape may have, in units of the world's penetration
+/// slop. Jolt's `CharacterVirtualTest` sample uses `1.5 * PhysicsSettings::mPenetrationSlop` for
+/// stance changes; fixed by decision, not configurable.
+pub(crate) const SHAPE_CHANGE_SLOP_FACTOR: f32 = 1.5;
+
+/// How a shape change of a live character ended.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum GeometryOutcome {
+    /// The shape (and the inner body's shape) changed; the contacts are those of the new shape.
+    Fitted {
+        /// Boxed: a read-back is large next to the other variants (`f64` positions with
+        /// `double-precision`).
+        readback: Box<CharacterReadback>,
+        /// The new offset was refused; the shape was tested and set at the old one.
+        offset_error: Option<CharacterError>,
+        /// The inner body refused the shape although the pre-check accepted it (unreachable for
+        /// the shapes the pre-check passes): the inner body keeps its old shape.
+        inner_error: Option<CharacterError>,
+    },
+    /// The shape penetrates something too deeply at the character's pose: shape and offset are
+    /// as before.
+    DidNotFit {
+        offset_error: Option<CharacterError>,
+    },
+    /// oxijolt refused the shape change (its filter or a value): shape and offset are as before.
+    Refused {
+        error: CharacterError,
+        offset_error: Option<CharacterError>,
+    },
 }
 
 /// Owned characters by raw id, by owner, and by the raw id of their inner body.
@@ -418,6 +468,8 @@ impl Engine {
             spawn: request.spawn,
             inner,
             state: SlotState::Live,
+            shape: Arc::clone(&request.shape),
+            inner_layer: request.spec.inner_body,
         });
         let refresh_error = self.refresh(id, &request.scope).err();
         let readback = self.readback(id, (request.position, request.rotation));
@@ -522,9 +574,39 @@ impl Engine {
             let Some(input) = inputs.get(&owner) else {
                 continue;
             };
-            results.push((owner, self.update_one(id, dt, gravity, input)));
+            let result = self.update_one(id, dt, gravity, input);
+            if result.is_ok() {
+                self.updated_characters.push(owner);
+            }
+            results.push((owner, result));
         }
         results
+    }
+
+    /// Forgets the characters updated so far: called before a tick's updates, so a list left by a
+    /// tick whose step did not run is never refreshed later.
+    pub(crate) fn clear_updated_characters(&mut self) {
+        self.updated_characters.clear();
+    }
+
+    /// Recomputes the ground velocity of every character updated since the last clear that is
+    /// still live, in update order (`(key, spawn)`), from its ground body's current velocity, and
+    /// returns `(owner, ground velocity)`. Empties the list. Reads bodies only.
+    pub(crate) fn refresh_ground_velocities(&mut self) -> Vec<(u64, Vec3)> {
+        let mut refreshed = Vec::new();
+        for owner in mem::take(&mut self.updated_characters) {
+            let Some(id) = self.character_of(owner) else {
+                continue;
+            };
+            let Ok(mut character) = self.world.character_mut(id) else {
+                continue;
+            };
+            character.update_ground_velocity();
+            if let Ok(character) = self.world.character(id) {
+                refreshed.push((owner, character.ground_velocity()));
+            }
+        }
+        refreshed
     }
 
     fn update_one(
@@ -632,6 +714,155 @@ impl Engine {
                 .character_mut(id)
                 .and_then(|mut character| character.set_penetration_recovery_speed(value)),
         )
+    }
+
+    /// Applies one live setting to the live character of `owner`; nothing changes on failure.
+    /// `None` when `owner` has no live character.
+    pub(crate) fn set_character_setting(
+        &mut self,
+        owner: u64,
+        setting: LiveSetting,
+    ) -> Option<Result<(), CharacterError>> {
+        let id = self.character_of(owner)?;
+        Some(
+            self.world
+                .character_mut(id)
+                .and_then(|mut character| match setting {
+                    LiveSetting::MaxSlopeAngle(radians) => character.set_max_slope_angle(radians),
+                    LiveSetting::Mass(kg) => character.set_mass(kg),
+                    LiveSetting::MaxStrength(newtons) => character.set_max_strength(newtons),
+                    LiveSetting::EnhancedInternalEdgeRemoval(value) => {
+                        character.set_enhanced_internal_edge_removal(value);
+                        Ok(())
+                    }
+                    LiveSetting::MaxNumHits(hits) => character.set_max_num_hits(hits),
+                    LiveSetting::HitReductionCosMaxAngle(cos) => {
+                        character.set_hit_reduction_cos_max_angle(cos)
+                    }
+                    LiveSetting::SupportingVolume(normal, constant) => {
+                        character.set_supporting_volume(normal, constant)
+                    }
+                    LiveSetting::ShapeOffset(offset) => character.set_shape_offset(offset),
+                }),
+        )
+    }
+
+    /// Whether `shape` is the shape the live character of `owner` has (the same `Arc`). Setting it
+    /// again would change nothing but make earlier `WorldState`s unrestorable.
+    pub(crate) fn same_character_shape(&self, owner: u64, shape: &Arc<Shape>) -> bool {
+        self.characters
+            .live_of(owner)
+            .is_some_and(|record| Arc::ptr_eq(&record.shape, shape))
+    }
+
+    /// Whether the inner body of the live character of `owner` can take `shape`; `Ok` without an
+    /// inner body. `None` when `owner` has no live character.
+    ///
+    /// oxijolt's `InnerBody::shape` rule is "must suit a kinematic body", and
+    /// `CharacterMut::set_inner_body_shape` checks it only after `set_shape` accepted the shape.
+    /// For shapes that are not static-only, `check_body` with a kinematic body runs exactly the
+    /// same test, `has_finite_inverse(mass_properties(shape, None))` (oxijolt d4c8f89
+    /// `body/structure.rs` 41-60, `character/settings.rs` 505-516). Its verdict depends only on
+    /// the shape and the world's object layer count.
+    pub(crate) fn check_inner_body_shape(
+        &self,
+        owner: u64,
+        shape: &Shape,
+    ) -> Option<Result<(), CharacterError>> {
+        let record = self.characters.live_of(owner)?;
+        let Some(layer) = record.inner_layer else {
+            return Some(Ok(()));
+        };
+        let settings = BodySettings::new_kinematic().object_layer(layer);
+        Some(match self.world.check_body(shape, &settings) {
+            Ok(()) => Ok(()),
+            Err(BodyError::InvalidValue(rule)) => Err(CharacterError::InvalidValue(rule)),
+            // Unreachable: the layer is the one the inner body was created in.
+            Err(_) => Err(CharacterError::InvalidValue("inner body shape refused")),
+        })
+    }
+
+    /// Gives the live character of `owner` the convex `shape` if it fits at its pose: no contact
+    /// deeper than [`SHAPE_CHANGE_SLOP_FACTOR`] times the world's penetration slop with what
+    /// `scope` selects. `offset` is `(new, old)` when the shape offset changes with the shape: the
+    /// new one is set first, so the fit is tested where the shape will be, and the old one comes
+    /// back when the shape does not land. With an inner body it takes the shape too; the caller
+    /// has checked it with [`check_inner_body_shape`](Self::check_inner_body_shape). `None` when
+    /// `owner` has no live character.
+    pub(crate) fn set_character_geometry(
+        &mut self,
+        owner: u64,
+        shape: &Arc<Shape>,
+        offset: Option<(Vec3, Vec3)>,
+        scope: &CharacterScope,
+    ) -> Option<GeometryOutcome> {
+        let id = self.character_of(owner)?;
+        let mut offset_error = None;
+        let mut restore = None;
+        if let Some((new, old)) = offset {
+            match self
+                .world
+                .character_mut(id)
+                .and_then(|mut character| character.set_shape_offset(new))
+            {
+                Ok(()) => restore = Some(old),
+                Err(error) => offset_error = Some(error),
+            }
+        }
+        let depth = SHAPE_CHANGE_SLOP_FACTOR * self.world.penetration_slop();
+        let Self {
+            world,
+            bodies,
+            characters,
+            ..
+        } = self;
+        let fitted = with_filter(world, bodies, characters, scope, |world, filter| {
+            world
+                .character_mut(id)
+                .and_then(|mut character| character.set_shape(shape, depth, filter))
+        });
+        if !matches!(fitted, Ok(true))
+            && let Some(old) = restore
+        {
+            // Accepted before, so it cannot fail; it moves the inner body back too.
+            let _ = self
+                .world
+                .character_mut(id)
+                .and_then(|mut character| character.set_shape_offset(old));
+        }
+        Some(match fitted {
+            Ok(true) => {
+                let has_inner = self
+                    .characters
+                    .get(id)
+                    .is_some_and(|record| record.inner.is_some());
+                let inner_error = if has_inner {
+                    self.world
+                        .character_mut(id)
+                        .and_then(|mut character| character.set_inner_body_shape(shape))
+                        .err()
+                } else {
+                    None
+                };
+                debug_assert!(
+                    inner_error.is_none(),
+                    "the inner body refused a checked shape: {inner_error:?}"
+                );
+                if let Some(record) = self.characters.records.get_mut(&id.to_raw()) {
+                    record.shape = Arc::clone(shape);
+                }
+                GeometryOutcome::Fitted {
+                    readback: Box::new(self.readback(id, (RVec3::ZERO, Quat::IDENTITY))),
+                    offset_error,
+                    inner_error,
+                }
+            }
+            Ok(false) => GeometryOutcome::DidNotFit { offset_error },
+            Err(error) => GeometryOutcome::Refused {
+                error,
+                offset_error,
+            },
+        })
     }
 
     /// The character part of the ownership check: inner bodies of recorded characters are not

@@ -594,7 +594,9 @@ impl Plugin for JoltPlugin {
             .add_observer(property_removed::<Mass>);
         #[cfg(feature = "character")]
         {
-            use crate::character::sync::{sync_characters, update_characters};
+            use crate::character::sync::{
+                refresh_ground_velocities, sync_characters, update_characters,
+            };
             app.add_message::<crate::CharacterCreationFailed>()
                 .add_message::<crate::CharacterInputRejected>()
                 .add_message::<crate::CharacterLiveChangeUnsupported>()
@@ -607,6 +609,11 @@ impl Plugin for JoltPlugin {
                             .in_set(PhysicsSystems::Characters)
                             .after(sync_characters)
                             .run_if(tick_steps),
+                        // After the step: the ground velocity from the ground's new velocity.
+                        refresh_ground_velocities
+                            .in_set(PhysicsSystems::SyncFromPhysics)
+                            .after(sync_from_physics)
+                            .run_if(step_executed),
                     ),
                 );
         }

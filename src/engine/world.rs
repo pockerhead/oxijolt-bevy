@@ -71,6 +71,9 @@ pub(crate) struct Engine {
     /// Raw ids of the characters waiting for native removal.
     #[cfg(feature = "character")]
     pub(super) character_removals: BTreeSet<u32>,
+    /// The owners of the characters updated since the last clear, in update order.
+    #[cfg(feature = "character")]
+    pub(super) updated_characters: Vec<u64>,
 }
 
 impl Engine {
@@ -112,6 +115,8 @@ impl Engine {
             character_queue: Vec::new(),
             #[cfg(feature = "character")]
             character_removals: BTreeSet::new(),
+            #[cfg(feature = "character")]
+            updated_characters: Vec::new(),
         }
     }
 

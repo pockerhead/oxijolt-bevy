@@ -1,6 +1,7 @@
 //! `PhysicsSystems::Characters`: the inputs of live characters on every tick (holds, live changes,
-//! the penetration recovery speed, teleports), then the update of every character on ticks that
-//! step, written back to `Transform` and `CharacterStatus`.
+//! live settings, teleports, new colliders), then the update of every character on ticks that
+//! step, written back to `Transform` and `CharacterStatus`; after the step, the ground velocity of
+//! the characters updated on the tick.
 
 use std::collections::BTreeMap;
 
@@ -16,17 +17,19 @@ use oxijolt::{CharacterError, ExtendedUpdateSettings};
 
 use super::components::{
     CharacterController, CharacterFilter, CharacterHandle, CharacterHold, CharacterStatus,
-    CharacterSync, CharacterUpdateSettings, CharacterVelocity, UpdateRejection,
+    CharacterSync, CharacterUpdateSettings, CharacterVelocity, ColliderRefusal,
+    ColliderRefusalKind, UpdateRejection,
 };
 use super::errors::{
     CharacterChange, CharacterInputError, CharacterInputRejected, CharacterLiveChangeUnsupported,
 };
 use super::prepare::{scope_of, status_of};
-use crate::components::{Collider, Teleport};
+use crate::components::{Collider, ShapeRef, Teleport};
 use crate::convert::{
-    quat_from_jolt, quat_to_jolt, translation_from_jolt, translation_to_jolt, vec3_to_jolt,
+    quat_from_jolt, quat_to_jolt, translation_from_jolt, translation_to_jolt, vec3_from_jolt,
+    vec3_to_jolt,
 };
-use crate::engine::{CharacterInput, CharacterUpdateError};
+use crate::engine::{CharacterInput, CharacterUpdateError, Engine, GeometryOutcome, LiveSetting};
 use crate::ownership::ColliderGeneration;
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsStep, TickPlan};
@@ -86,8 +89,135 @@ type UpdateQuery<'w, 's> = Query<
     ),
 >;
 
+/// The settings applied live, by live index: the value settings in declaration order of
+/// [`CharacterChange`], then the shape offset, which is applied with the geometry.
+const LIVE: [CharacterChange; 8] = [
+    CharacterChange::MaxSlopeAngle,
+    CharacterChange::Mass,
+    CharacterChange::MaxStrength,
+    CharacterChange::EnhancedInternalEdgeRemoval,
+    CharacterChange::MaxNumHits,
+    CharacterChange::HitReductionCosMaxAngle,
+    CharacterChange::SupportingVolume,
+    CharacterChange::ShapeOffset,
+];
+
+/// The live index of the shape offset.
+const OFFSET: usize = 7;
+
+/// Whether Jolt changes `change` live (it is then never reported as unsupported).
+fn is_live(change: CharacterChange) -> bool {
+    LIVE.contains(&change)
+}
+
+/// The bits and the native setting of the live setting `change` of `controller`; `None` for a
+/// setting that is not live.
+fn live_value(
+    controller: &CharacterController,
+    change: CharacterChange,
+) -> Option<(Vec<u32>, LiveSetting)> {
+    let one = |x: f32| vec![x.to_bits()];
+    Some(match change {
+        CharacterChange::MaxSlopeAngle => (
+            one(controller.max_slope_angle()),
+            LiveSetting::MaxSlopeAngle(controller.max_slope_angle()),
+        ),
+        CharacterChange::Mass => (one(controller.mass()), LiveSetting::Mass(controller.mass())),
+        CharacterChange::MaxStrength => (
+            one(controller.max_strength()),
+            LiveSetting::MaxStrength(controller.max_strength()),
+        ),
+        CharacterChange::EnhancedInternalEdgeRemoval => (
+            vec![u32::from(controller.enhanced_internal_edge_removal())],
+            LiveSetting::EnhancedInternalEdgeRemoval(controller.enhanced_internal_edge_removal()),
+        ),
+        CharacterChange::MaxNumHits => (
+            vec![controller.max_num_hits()],
+            LiveSetting::MaxNumHits(controller.max_num_hits()),
+        ),
+        CharacterChange::HitReductionCosMaxAngle => (
+            one(controller.hit_reduction_cos_max_angle()),
+            LiveSetting::HitReductionCosMaxAngle(controller.hit_reduction_cos_max_angle()),
+        ),
+        CharacterChange::SupportingVolume => {
+            let (normal, constant) = controller.supporting_volume();
+            let mut bits = bits3(normal).to_vec();
+            bits.push(constant.to_bits());
+            (
+                bits,
+                LiveSetting::SupportingVolume(vec3_to_jolt(normal), constant),
+            )
+        }
+        CharacterChange::ShapeOffset => (
+            bits3(controller.shape_offset()).to_vec(),
+            LiveSetting::ShapeOffset(vec3_to_jolt(controller.shape_offset())),
+        ),
+        _ => return None,
+    })
+}
+
+/// `applied` with the live setting `change` taken from `controller`.
+fn adopt(
+    applied: CharacterController,
+    controller: &CharacterController,
+    change: CharacterChange,
+) -> CharacterController {
+    match change {
+        CharacterChange::MaxSlopeAngle => {
+            applied.with_max_slope_angle(controller.max_slope_angle())
+        }
+        CharacterChange::Mass => applied.with_mass(controller.mass()),
+        CharacterChange::MaxStrength => applied.with_max_strength(controller.max_strength()),
+        CharacterChange::EnhancedInternalEdgeRemoval => {
+            applied.with_enhanced_internal_edge_removal(controller.enhanced_internal_edge_removal())
+        }
+        CharacterChange::MaxNumHits => applied.with_max_num_hits(controller.max_num_hits()),
+        CharacterChange::HitReductionCosMaxAngle => {
+            applied.with_hit_reduction_cos_max_angle(controller.hit_reduction_cos_max_angle())
+        }
+        CharacterChange::SupportingVolume => {
+            applied.with_supporting_volume(controller.supporting_volume())
+        }
+        CharacterChange::ShapeOffset => applied.with_shape_offset(controller.shape_offset()),
+        _ => applied,
+    }
+}
+
+/// Writes every live value setting (not the offset) of `controller` that differs from what Jolt
+/// has and was not refused with this value, in live index order. A refusal is reported once per
+/// value. These are member writes: nothing moves and no contact is collected.
+fn apply_value_settings(
+    engine: &mut Engine,
+    owner: u64,
+    controller: &CharacterController,
+    sync: &mut CharacterSync,
+    reject: &mut impl FnMut(CharacterInputError),
+) {
+    for (index, change) in LIVE.into_iter().enumerate().take(OFFSET) {
+        let Some((bits, setting)) = live_value(controller, change) else {
+            continue;
+        };
+        let applied = live_value(&sync.applied, change).map(|(bits, _)| bits);
+        if applied.as_ref() == Some(&bits) || sync.rejected.settings[index].as_ref() == Some(&bits)
+        {
+            continue;
+        }
+        match engine.set_character_setting(owner, setting) {
+            Some(Ok(())) => {
+                sync.applied = adopt(sync.applied, controller, change);
+                sync.rejected.settings[index] = None;
+            }
+            Some(Err(error)) => {
+                reject(CharacterInputError::Setting(change, error));
+                sync.rejected.settings[index] = Some(bits);
+            }
+            None => {}
+        }
+    }
+}
+
 /// The creation-only settings of a controller that differ between `a` and `b`, in declaration
-/// order of [`CharacterChange`].
+/// order of [`CharacterChange`]; the settings applied live are left out.
 fn changed_settings(a: &CharacterController, b: &CharacterController) -> Vec<CharacterChange> {
     let f = |x: f32, y: f32| x.to_bits() != y.to_bits();
     let v = |x: Vec3, y: Vec3| bits3(x) != bits3(y);
@@ -159,17 +289,17 @@ fn changed_settings(a: &CharacterController, b: &CharacterController) -> Vec<Cha
         (a.inner_body() != b.inner_body(), CharacterChange::InnerBody),
     ]
     .into_iter()
-    .filter_map(|(changed, change)| changed.then_some(change))
+    .filter_map(|(changed, change)| (changed && !is_live(change)).then_some(change))
     .collect()
 }
 
-/// The live changes of one character not reported yet: creation-only settings, the collider and
-/// the scale, each once per new value that differs from the creation value; then entries into a
-/// hold. Updates the memory in `sync`.
+/// The live changes of one character not reported yet: creation-only settings and the scale, each
+/// once per new value that differs from the creation value, a convex hull collider once per
+/// collider; then entries into a hold. Updates the memory in `sync`.
 fn live_changes(
     sync: &mut CharacterSync,
     controller: &CharacterController,
-    generation: Option<u64>,
+    (collider, generation): (Option<&Collider>, Option<u64>),
     transform: Option<&Transform>,
     hold: CharacterHold,
 ) -> Vec<CharacterChange> {
@@ -188,7 +318,7 @@ fn live_changes(
         && generation != sync.seen_generation
     {
         sync.seen_generation = generation;
-        if generation != sync.generation {
+        if collider.is_some_and(|collider| matches!(collider.shape_ref(), ShapeRef::Hull(_))) {
             changes.push(CharacterChange::Collider);
         }
     }
@@ -217,11 +347,14 @@ fn live_changes(
 
 /// `PhysicsSystems::Characters`, every tick (also a paused one), per live character in
 /// `(key, spawn)` order: reports live changes and entries into a hold, applies a changed
-/// penetration recovery speed, then, unless held, a teleport (a changed translation or a
-/// [`Teleport`]) with a contact refresh and a new status, or a turn without refresh. Every refusal
-/// is reported once per value; a refused pose keeps `Teleport` and is retried once the
-/// `Transform` changes, a teleport refused by its filter (`CharacterError::Query`) also once the
-/// [`CharacterFilter`] changes.
+/// penetration recovery speed and the changed live value settings, then, unless held, a teleport
+/// (a changed translation or a [`Teleport`]) with a contact refresh and a new status, or a turn
+/// without refresh, and last the geometry: a new primitive collider (with a changed shape offset)
+/// that fits at the native pose, or a changed shape offset alone. Every refusal is reported once
+/// per value; a refused pose keeps `Teleport` and is retried once the `Transform` changes, a
+/// teleport refused by its filter (`CharacterError::Query`) also once the [`CharacterFilter`]
+/// changes. A collider that does not fit is retried on every tick that is not held, one refused
+/// for its filter once the filter changes.
 pub(crate) fn sync_characters(
     mut jolt: ResMut<JoltWorld>,
     step: Res<PhysicsStep>,
@@ -271,7 +404,13 @@ pub(crate) fn sync_characters(
             collider: collider.is_none(),
         };
         let generation = collider.and(generation).map(|generation| generation.0);
-        for change in live_changes(&mut sync, controller, generation, transform, hold) {
+        for change in live_changes(
+            &mut sync,
+            controller,
+            (collider, generation),
+            transform,
+            hold,
+        ) {
             warn!("character {id:?} of {entity} cannot follow {change:?}");
             changes.write(CharacterLiveChangeUnsupported {
                 entity,
@@ -295,60 +434,200 @@ pub(crate) fn sync_characters(
                 None => {}
             }
         }
+        apply_value_settings(engine, owner, controller, &mut sync, &mut reject);
 
         let Some(transform) = transform.filter(|_| !hold.any()) else {
             continue;
         };
-        let pose = (bits3(transform.translation), bits4(transform.rotation));
         let scope = scope_of(filter);
-        if sync.rejected.pose == Some(pose)
-            && sync
-                .rejected
-                .pose_scope
-                .as_ref()
-                .is_none_or(|refused| *refused == scope)
-        {
-            continue;
+        'pose: {
+            let pose = (bits3(transform.translation), bits4(transform.rotation));
+            if sync.rejected.pose == Some(pose)
+                && sync
+                    .rejected
+                    .pose_scope
+                    .as_ref()
+                    .is_none_or(|refused| *refused == scope)
+            {
+                break 'pose;
+            }
+            let moved = pose.0 != sync.translation;
+            let turned = pose.1 != sync.rotation;
+            if teleport || moved {
+                let position = translation_to_jolt(transform.translation);
+                let rotation = quat_to_jolt(transform.rotation);
+                match engine.teleport_character(owner, position, rotation, &scope) {
+                    Some(Ok(readback)) => {
+                        (sync.translation, sync.rotation) = pose;
+                        sync.pose_generation = sync.pose_generation.wrapping_add(1);
+                        sync.rejected.pose = None;
+                        sync.rejected.pose_scope = None;
+                        *status = status_of(entities, id, step.get(), &readback);
+                        if teleport {
+                            commands.entity(entity).try_remove::<Teleport>();
+                        }
+                    }
+                    Some(Err(error)) => {
+                        // Only a refusal for the filter can be lifted by a new filter.
+                        let for_filter = matches!(error, CharacterError::Query(_));
+                        reject(CharacterInputError::Teleport(error));
+                        sync.rejected.pose = Some(pose);
+                        sync.rejected.pose_scope = for_filter.then(|| scope.clone());
+                    }
+                    None => {}
+                }
+            } else if turned {
+                match engine.set_character_rotation(owner, quat_to_jolt(transform.rotation)) {
+                    Some(Ok(())) => {
+                        // A turn is an input, not a teleport: the interpolation history is kept.
+                        sync.rotation = pose.1;
+                        sync.rejected.pose = None;
+                        sync.rejected.pose_scope = None;
+                    }
+                    Some(Err(error)) => {
+                        reject(CharacterInputError::Teleport(error));
+                        sync.rejected.pose = Some(pose);
+                        sync.rejected.pose_scope = None;
+                    }
+                    None => {}
+                }
+            }
         }
-        let moved = pose.0 != sync.translation;
-        let turned = pose.1 != sync.rotation;
-        if teleport || moved {
-            let position = translation_to_jolt(transform.translation);
-            let rotation = quat_to_jolt(transform.rotation);
-            match engine.teleport_character(owner, position, rotation, &scope) {
-                Some(Ok(readback)) => {
-                    (sync.translation, sync.rotation) = pose;
-                    sync.pose_generation = sync.pose_generation.wrapping_add(1);
-                    sync.rejected.pose = None;
-                    sync.rejected.pose_scope = None;
-                    *status = status_of(entities, id, step.get(), &readback);
-                    if teleport {
-                        commands.entity(entity).try_remove::<Teleport>();
+
+        // Geometry, at the native pose this tick's update starts from.
+        let offset = controller.shape_offset();
+        let offset_bits = bits3(offset).to_vec();
+        let offset_changed = offset_bits != bits3(sync.applied.shape_offset()).to_vec()
+            && sync.rejected.settings[OFFSET].as_ref() != Some(&offset_bits);
+        let mut candidate = match (collider.map(Collider::shape_ref), generation) {
+            (Some(ShapeRef::Ready(shape)), Some(generation)) if generation != sync.generation => {
+                Some((shape, generation))
+            }
+            _ => None,
+        };
+        if let Some((shape, generation)) = candidate {
+            let refused = sync
+                .rejected
+                .collider
+                .as_ref()
+                .filter(|refusal| refusal.generation == generation)
+                .map(|refusal| &refusal.kind);
+            if engine.same_character_shape(owner, shape) {
+                // Jolt has this shape already: setting it again would change nothing.
+                sync.generation = generation;
+                sync.rejected.collider = None;
+                candidate = None;
+            } else {
+                match refused {
+                    // A value refusal never lands; the offset does not wait for it.
+                    Some(ColliderRefusalKind::Value) => candidate = None,
+                    // Nothing changed that could lift it; the offset waits with the collider.
+                    Some(ColliderRefusalKind::Filter(refused)) if *refused == scope => continue,
+                    Some(_) => {}
+                    None => {
+                        if let Some(Err(error)) = engine.check_inner_body_shape(owner, shape) {
+                            reject(CharacterInputError::Setting(
+                                CharacterChange::Collider,
+                                error,
+                            ));
+                            sync.rejected.collider = Some(ColliderRefusal {
+                                generation,
+                                kind: ColliderRefusalKind::Value,
+                            });
+                            candidate = None;
+                        }
                     }
                 }
-                Some(Err(error)) => {
-                    // Only a refusal for the filter can be lifted by a new filter.
-                    let for_filter = matches!(error, CharacterError::Query(_));
-                    reject(CharacterInputError::Teleport(error));
-                    sync.rejected.pose = Some(pose);
-                    sync.rejected.pose_scope = for_filter.then_some(scope);
-                }
-                None => {}
             }
-        } else if turned {
-            match engine.set_character_rotation(owner, quat_to_jolt(transform.rotation)) {
-                Some(Ok(())) => {
-                    // A turn is an input, not a teleport: the interpolation history is kept.
-                    sync.rotation = pose.1;
-                    sync.rejected.pose = None;
-                    sync.rejected.pose_scope = None;
+        }
+        let Some((shape, generation)) = candidate else {
+            if offset_changed {
+                match engine
+                    .set_character_setting(owner, LiveSetting::ShapeOffset(vec3_to_jolt(offset)))
+                {
+                    Some(Ok(())) => {
+                        sync.applied = sync.applied.with_shape_offset(offset);
+                        sync.rejected.settings[OFFSET] = None;
+                    }
+                    Some(Err(error)) => {
+                        reject(CharacterInputError::Setting(
+                            CharacterChange::ShapeOffset,
+                            error,
+                        ));
+                        sync.rejected.settings[OFFSET] = Some(offset_bits);
+                    }
+                    None => {}
                 }
-                Some(Err(error)) => {
-                    reject(CharacterInputError::Teleport(error));
-                    sync.rejected.pose = Some(pose);
-                    sync.rejected.pose_scope = None;
+            }
+            continue;
+        };
+        let offsets = offset_changed.then(|| {
+            (
+                vec3_to_jolt(offset),
+                vec3_to_jolt(sync.applied.shape_offset()),
+            )
+        });
+        let Some(outcome) = engine.set_character_geometry(owner, shape, offsets, &scope) else {
+            continue;
+        };
+        let offset_error = match &outcome {
+            GeometryOutcome::Fitted { offset_error, .. }
+            | GeometryOutcome::DidNotFit { offset_error }
+            | GeometryOutcome::Refused { offset_error, .. } => *offset_error,
+        };
+        if let Some(error) = offset_error {
+            reject(CharacterInputError::Setting(
+                CharacterChange::ShapeOffset,
+                error,
+            ));
+            sync.rejected.settings[OFFSET] = Some(offset_bits);
+        }
+        let mut refuse = |kind: ColliderRefusalKind, error: CharacterInputError| {
+            let refusal = Some(ColliderRefusal { generation, kind });
+            let reported = match &refusal {
+                // Once per generation, whatever filter refusals came in between.
+                Some(ColliderRefusal {
+                    kind: ColliderRefusalKind::DidNotFit,
+                    ..
+                }) => sync.rejected.did_not_fit.replace(generation) == Some(generation),
+                _ => sync.rejected.collider == refusal,
+            };
+            if !reported {
+                reject(error);
+            }
+            sync.rejected.collider = refusal;
+        };
+        match outcome {
+            GeometryOutcome::Fitted {
+                readback,
+                inner_error,
+                ..
+            } => {
+                if let Some(error) = inner_error {
+                    // Unreachable after the pre-check.
+                    error!("inner body of character {id:?} of {entity} kept its shape: {error}");
                 }
-                None => {}
+                if offset_changed && offset_error.is_none() {
+                    sync.applied = sync.applied.with_shape_offset(offset);
+                    sync.rejected.settings[OFFSET] = None;
+                }
+                sync.generation = generation;
+                sync.rejected.collider = None;
+                *status = status_of(entities, id, step.get(), &readback);
+            }
+            GeometryOutcome::DidNotFit { .. } => refuse(
+                ColliderRefusalKind::DidNotFit,
+                CharacterInputError::ColliderDidNotFit,
+            ),
+            GeometryOutcome::Refused { error, .. } => {
+                let kind = match error {
+                    CharacterError::Query(_) => ColliderRefusalKind::Filter(scope),
+                    _ => ColliderRefusalKind::Value,
+                };
+                refuse(
+                    kind,
+                    CharacterInputError::Setting(CharacterChange::Collider, error),
+                );
             }
         }
     }
@@ -368,6 +647,8 @@ pub(crate) fn update_characters(
     mut rejected: MessageWriter<CharacterInputRejected>,
 ) {
     let _span = info_span!("oxijolt_bevy_characters_update").entered();
+    // Before any early return: a list left by a tick whose step did not run is never refreshed.
+    jolt.engine_mut().clear_updated_characters();
     let mut inputs = BTreeMap::new();
     for (entity, _, velocity, settings, filter, transform, sync, _) in &characters {
         // Held, or waiting for a pose that replaces a refused one: not updated.
@@ -417,7 +698,7 @@ pub(crate) fn update_characters(
                 let Some(input) = inputs.get(&owner) else {
                     continue;
                 };
-                let rejection = UpdateRejection::new(error, input);
+                let rejection = UpdateRejection::new(error, input, sync.applied.mass());
                 if sync.rejected.update.as_ref() != Some(&rejection) {
                     warn!(
                         "update of character {:?} of {entity} rejected: {error}",
@@ -427,6 +708,28 @@ pub(crate) fn update_characters(
                     sync.rejected.update = Some(rejection);
                 }
             }
+        }
+    }
+}
+
+/// `PhysicsSystems::SyncFromPhysics`, on ticks whose step ran, after `sync_from_physics`: the
+/// ground velocity of every character updated on this tick, read from its ground body after the
+/// step, goes to its [`CharacterStatus`]. Nothing else in the status changes.
+pub(crate) fn refresh_ground_velocities(
+    mut jolt: ResMut<JoltWorld>,
+    mut statuses: Query<&mut CharacterStatus>,
+) {
+    let _span = info_span!("oxijolt_bevy_characters_ground_velocity").entered();
+    for (owner, velocity) in jolt.engine_mut().refresh_ground_velocities() {
+        let Some(entity) = Entity::try_from_bits(owner) else {
+            continue;
+        };
+        let Ok(mut status) = statuses.get_mut(entity) else {
+            continue;
+        };
+        let velocity = vec3_from_jolt(velocity);
+        if bits3(status.ground_velocity) != bits3(velocity) {
+            status.ground_velocity = velocity;
         }
     }
 }

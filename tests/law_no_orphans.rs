@@ -785,8 +785,9 @@ fn missing_creation_inputs_follow_both_pauses() -> TestResult {
 }
 
 /// Characters in seeded sequences: spawn (with and without an inner body), despawn, controller
-/// removal and re-add, a `RigidBody` taking over, both pauses. After every update D5 holds with
-/// the character clauses, and the native characters are exactly the live handles.
+/// removal and re-add, a `RigidBody` taking over, a live collider swap and a live setting edit,
+/// both pauses. After every update D5 holds with the character clauses, and the native characters
+/// are exactly the live handles.
 #[cfg(feature = "character")]
 #[test]
 fn seeded_character_sequences_keep_the_no_orphans_law() {
@@ -819,6 +820,24 @@ fn seeded_character_sequences_keep_the_no_orphans_law() {
         let mut virtual_paused = false;
         let mut physics_paused = false;
         for i in 0..80u32 {
+            // A live collider swap and a live setting edit at fixed op indices, before the seeded
+            // op: no draw from `rng`, so the seeded sequences stay as they were.
+            if i >= 4 && !entities.is_empty() {
+                let entity = entities[i as usize % entities.len()];
+                let mut entity = app.world_mut().entity_mut(entity);
+                if i % 7 == 5 {
+                    // Applied, or refused where it does not fit.
+                    let radius = [0.25, 0.3, 0.4][i as usize % 3];
+                    entity.insert(Collider::capsule(0.5, radius).expect("valid capsule"));
+                }
+                if i % 11 == 6
+                    && let Some(edited) = entity
+                        .get::<CharacterController>()
+                        .map(|c| c.with_mass(50.0 + i as f32))
+                {
+                    entity.insert(edited);
+                }
+            }
             let op = if i < 4 { i as usize } else { rng.below(10) };
             match op {
                 0..=2 => {

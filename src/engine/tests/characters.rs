@@ -24,20 +24,20 @@ use crate::engine::order::SpawnSeq;
 use crate::engine::report::PrepareReport;
 
 /// The fixed timestep of the updates, seconds.
-const DT: f32 = 1.0 / 60.0;
+pub(super) const DT: f32 = 1.0 / 60.0;
 /// Capsule half height and radius; the shape offset puts the character's position at its feet.
-const HALF_HEIGHT: f32 = 0.5;
-const RADIUS: f32 = 0.3;
+pub(super) const HALF_HEIGHT: f32 = 0.5;
+pub(super) const RADIUS: f32 = 0.3;
 
-fn at(x: Real, y: Real, z: Real) -> RVec3 {
+pub(super) fn at(x: Real, y: Real, z: Real) -> RVec3 {
     RVec3::new(x, y, z)
 }
 
-fn capsule() -> Result<Arc<Shape>, Box<dyn Error>> {
+pub(super) fn capsule() -> Result<Arc<Shape>, Box<dyn Error>> {
     Ok(Arc::new(Shape::new_capsule(HALF_HEIGHT, RADIUS)?))
 }
 
-fn spec(inner_body: Option<ObjectLayer>) -> CharacterSpec {
+pub(super) fn spec(inner_body: Option<ObjectLayer>) -> CharacterSpec {
     CharacterSpec {
         shape_offset: Vec3::new(0.0, HALF_HEIGHT + RADIUS, 0.0),
         inner_body,
@@ -46,7 +46,7 @@ fn spec(inner_body: Option<ObjectLayer>) -> CharacterSpec {
 }
 
 /// A character request of `owner` created in `spawn` order at `position`.
-fn character(
+pub(super) fn character(
     owner: u64,
     spawn: u64,
     position: RVec3,
@@ -65,7 +65,7 @@ fn character(
 }
 
 /// A static ground slab whose top is at y = 0, owned by `owner`.
-fn ground(engine: &mut Engine, owner: u64) -> Result<(), Box<dyn Error>> {
+pub(super) fn ground(engine: &mut Engine, owner: u64) -> Result<(), Box<dyn Error>> {
     let slab = Arc::new(Shape::new_box(Vec3::new(20.0, 0.5, 20.0))?);
     let settings = BodySettings::new_static().position(at(0.0, -0.5, 0.0));
     engine.queue_body(body(&slab, owner, None, owner, settings));
@@ -80,7 +80,7 @@ fn wall(engine: &mut Engine, owner: u64, x: Real) -> Result<(), Box<dyn Error>> 
 }
 
 /// Runs a prepare that must create everything queued.
-fn prepare(engine: &mut Engine) -> Result<PrepareReport, Box<dyn Error>> {
+pub(super) fn prepare(engine: &mut Engine) -> Result<PrepareReport, Box<dyn Error>> {
     let report = engine.prepare();
     if !report.creation_failures.is_empty() || !report.character_failures.is_empty() {
         return Err(format!(
@@ -93,7 +93,7 @@ fn prepare(engine: &mut Engine) -> Result<PrepareReport, Box<dyn Error>> {
 }
 
 /// Moves `owner` with `velocity` for `ticks` updates against `scope`; returns the last readback.
-fn walk(
+pub(super) fn walk(
     engine: &mut Engine,
     owner: u64,
     velocity: Vec3,

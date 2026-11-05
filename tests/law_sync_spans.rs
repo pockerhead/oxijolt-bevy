@@ -134,6 +134,7 @@ fn every_pre_and_post_step_system_has_its_span() {
         names.extend([
             "oxijolt_bevy_characters_sync",
             "oxijolt_bevy_characters_update",
+            "oxijolt_bevy_characters_ground_velocity",
         ]);
     }
     let closed = this_thread().closed;

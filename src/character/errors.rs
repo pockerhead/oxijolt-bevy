@@ -110,6 +110,18 @@ pub enum CharacterInputError {
     /// the [`CharacterFilter`](crate::CharacterFilter) (an object layer the world does not have
     /// gives [`CharacterError::Query`]), or the weight impulse of mass, gravity and timestep.
     Update(CharacterError),
+    /// A setting of the [`CharacterController`](crate::CharacterController) applied live, or a new
+    /// [`Collider`](crate::Collider), that oxijolt refused: a value out of range
+    /// ([`CharacterError::InvalidValue`], for a collider also a shape the inner body cannot take)
+    /// or, for a collider, the [`CharacterFilter`](crate::CharacterFilter)
+    /// ([`CharacterError::Query`]). The character keeps the value it has. Reported once per value;
+    /// a collider refused for its filter is retried once the filter changes.
+    Setting(CharacterChange, CharacterError),
+    /// The new [`Collider`](crate::Collider) penetrates something deeper than 1.5 times the
+    /// world's penetration slop at the character's pose. The character keeps its shape (and its
+    /// shape offset, if that changed with the collider); the change is retried on every tick the
+    /// character is not held, and lands once there is room. Reported once per collider.
+    ColliderDidNotFit,
 }
 
 impl fmt::Display for CharacterInputError {
@@ -121,6 +133,10 @@ impl fmt::Display for CharacterInputError {
                 write!(f, "penetration recovery speed refused: {error}")
             }
             Self::Update(error) => write!(f, "update refused: {error}"),
+            Self::Setting(change, error) => write!(f, "{change:?} refused: {error}"),
+            Self::ColliderDidNotFit => f.write_str(
+                "the new collider does not fit at the character's pose; the old shape is kept",
+            ),
         }
     }
 }
@@ -129,6 +145,13 @@ impl std::error::Error for CharacterInputError {}
 
 /// A change to a live character that Jolt cannot apply; the character keeps its creation value.
 /// Remove [`CharacterController`](crate::CharacterController) and add it again for a new character.
+///
+/// Reported for the creation-only settings (`PredictiveContactDistance`, `CharacterPadding`,
+/// `CollisionTolerance`, `BackFaceCollision`, `MaxCollisionIterations`, `MaxConstraintIterations`,
+/// `MinTimeRemaining`, `InnerBody`), a convex hull [`Collider`](crate::Collider), a scale other
+/// than `Vec3::ONE`, and the entries into a hold (`Parent`, `TransformRemoved`,
+/// `ColliderRemoved`). The other settings and primitive colliders are applied live; their
+/// refusals are [`CharacterInputError::Setting`] and [`CharacterInputError::ColliderDidNotFit`].
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct CharacterLiveChangeUnsupported {
@@ -140,8 +163,15 @@ pub struct CharacterLiveChangeUnsupported {
     pub change: CharacterChange,
 }
 
-/// What changed on a live character. One variant per creation-only field of
-/// [`CharacterController`](crate::CharacterController), plus the inputs a character cannot follow.
+/// What changed on a live character. One variant per field of
+/// [`CharacterController`](crate::CharacterController) except the penetration recovery speed, plus
+/// the collider and the inputs a character cannot follow.
+///
+/// [`CharacterLiveChangeUnsupported`] carries the creation-only fields, a hull `Collider`,
+/// `Scale` and the holds. `MaxSlopeAngle`, `Mass`, `MaxStrength`, `ShapeOffset`,
+/// `EnhancedInternalEdgeRemoval`, `MaxNumHits`, `HitReductionCosMaxAngle`, `SupportingVolume`
+/// and a primitive `Collider` are applied live: they only name a refused change inside
+/// [`CharacterInputError::Setting`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum CharacterChange {
