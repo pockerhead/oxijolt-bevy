@@ -919,7 +919,9 @@ jobs:
             enhanced_internal_edge_removal_is_applied_live max_num_hits_is_applied_live \
             hit_reduction_cos_max_angle_is_applied_live supporting_volume_is_applied_live shape_offset_is_applied_live \
             a_creation_with_too_many_hits_fails a_refused_setting_is_kept_apart_per_field \
-            a_value_setting_applies_while_held a_second_mass_that_fails_the_weight_check_is_reported             a_refused_value_sent_again_after_a_valid_one_is_reported_again; do
+            a_value_setting_applies_while_held a_second_mass_that_fails_the_weight_check_is_reported             a_refused_value_sent_again_after_a_valid_one_is_reported_again \
+            a_refused_value_sent_again_after_the_applied_one_is_reported_again \
+            a_refused_offset_sent_again_after_the_applied_one_while_held_is_reported_again; do
             bash ci/exact-test.sh "$name" --test law_characters_live --features character || exit 1
           done
           for name in a_new_collider_is_applied_live_with_its_inner_body \

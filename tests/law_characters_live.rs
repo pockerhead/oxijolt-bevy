@@ -519,3 +519,178 @@ fn a_second_mass_that_fails_the_weight_check_is_reported() -> TestResult {
     }
     Ok(())
 }
+
+/// One live input that can be refused: an edit oxijolt refuses, a valid edit, the error it is
+/// reported with and the value the hatch getter reads.
+struct Refusable {
+    what: &'static str,
+    refused: CharacterController,
+    valid: CharacterController,
+    reported: fn(&CharacterInputError) -> bool,
+    read: fn(&CharacterRef<'_>) -> Vec<f32>,
+}
+
+fn is_setting(error: &CharacterInputError, change: CharacterChange) -> bool {
+    matches!(error, CharacterInputError::Setting(c, _) if *c == change)
+}
+
+fn refusables() -> [Refusable; 8] {
+    let c = controller();
+    [
+        Refusable {
+            what: "max_slope_angle",
+            refused: c.with_max_slope_angle(2.0),
+            valid: c.with_max_slope_angle(30.0_f32.to_radians()),
+            reported: |e| is_setting(e, CharacterChange::MaxSlopeAngle),
+            read: |c| vec![c.cos_max_slope_angle()],
+        },
+        Refusable {
+            what: "mass",
+            refused: c.with_mass(-1.0),
+            valid: c.with_mass(80.0),
+            reported: |e| is_setting(e, CharacterChange::Mass),
+            read: |c| vec![c.mass()],
+        },
+        Refusable {
+            what: "max_strength",
+            refused: c.with_max_strength(-1.0),
+            valid: c.with_max_strength(600.0),
+            reported: |e| is_setting(e, CharacterChange::MaxStrength),
+            read: |c| vec![c.max_strength()],
+        },
+        Refusable {
+            what: "max_num_hits",
+            refused: c.with_max_num_hits(MAX_CHARACTER_HITS + 1),
+            valid: c.with_max_num_hits(MAX_CHARACTER_HITS),
+            reported: |e| is_setting(e, CharacterChange::MaxNumHits),
+            read: |c| vec![c.max_num_hits() as f32],
+        },
+        Refusable {
+            what: "hit_reduction_cos_max_angle",
+            refused: c.with_hit_reduction_cos_max_angle(f32::NAN),
+            valid: c.with_hit_reduction_cos_max_angle(0.9),
+            reported: |e| is_setting(e, CharacterChange::HitReductionCosMaxAngle),
+            read: |c| vec![c.hit_reduction_cos_max_angle()],
+        },
+        Refusable {
+            what: "supporting_volume",
+            refused: c.with_supporting_volume((Vec3::new(0.0, 2.0, 0.0), -0.5)),
+            valid: c.with_supporting_volume((Vec3::Y, -0.5)),
+            reported: |e| is_setting(e, CharacterChange::SupportingVolume),
+            read: |c| {
+                let (normal, constant) = c.supporting_volume();
+                vec![normal.x, normal.y, normal.z, constant]
+            },
+        },
+        Refusable {
+            what: "shape_offset",
+            refused: c.with_shape_offset(Vec3::new(0.0, 3000.0, 0.0)),
+            valid: c.with_shape_offset(Vec3::new(0.0, 0.9, 0.0)),
+            reported: |e| is_setting(e, CharacterChange::ShapeOffset),
+            read: |c| {
+                let offset = c.shape_offset();
+                vec![offset.x, offset.y, offset.z]
+            },
+        },
+        Refusable {
+            what: "penetration_recovery_speed",
+            refused: c.with_penetration_recovery_speed(2.0),
+            valid: c.with_penetration_recovery_speed(0.5),
+            reported: |e| matches!(e, CharacterInputError::PenetrationRecoverySpeed(_)),
+            read: |c| vec![c.penetration_recovery_speed()],
+        },
+    ]
+}
+
+#[test]
+fn a_refused_value_sent_again_after_the_applied_one_is_reported_again() -> TestResult {
+    // Every row runs; the failing ones are listed together.
+    let mut failures = Vec::new();
+    for substeps in [1, 2] {
+        for case in refusables() {
+            let what = format!("{}, substeps {substeps}", case.what);
+            let (mut app, _) = scene(settings(substeps));
+            let entity = spawn_character(&mut app, Vec3::ZERO, ());
+            tick(&mut app);
+            let created = native(&mut app, entity, case.read);
+            // Refused X, back to the applied value, X; then a valid Y and X again. Y is held for
+            // one tick only: a second tick at the applied Y would clear the refusal of X anyway.
+            let steps = [
+                (case.refused, 1, 2),
+                (controller(), 0, 2),
+                (case.refused, 1, 2),
+                (case.valid, 0, 1),
+                (case.refused, 1, 2),
+            ];
+            let mut reports = 0;
+            let mut held = created.clone();
+            let before = failures.len();
+            for (i, (edit, more, ticks)) in steps.into_iter().enumerate() {
+                app.world_mut().entity_mut(entity).insert(edit);
+                run(&mut app, ticks);
+                reports += more;
+                let errors = errors_of(&app, entity);
+                if errors.len() != reports || !errors.iter().all(case.reported) {
+                    failures.push(format!("{what}, step {i}: {errors:?}"));
+                    break;
+                }
+                let now = native(&mut app, entity, case.read);
+                if more == 0 {
+                    held = now;
+                } else if !close(&now, &held) {
+                    // A refused value leaves the native one as it was.
+                    failures.push(format!("{what}, step {i}: {now:?}, held {held:?}"));
+                    break;
+                }
+            }
+            assert!(
+                failures.len() > before || !close(&held, &created),
+                "GATE broken: {what}: Y is the creation value"
+            );
+            assert!(changes_of(&app, entity).is_empty(), "{what}");
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+#[test]
+fn a_refused_offset_sent_again_after_the_applied_one_while_held_is_reported_again() -> TestResult {
+    for substeps in [1, 2] {
+        let (mut app, _) = scene(settings(substeps));
+        let entity = spawn_character(&mut app, Vec3::ZERO, ());
+        tick(&mut app);
+        let refused = controller().with_shape_offset(Vec3::new(0.0, 3000.0, 0.0));
+        app.world_mut().entity_mut(entity).insert(refused);
+        run(&mut app, 2);
+        // Held: the geometry waits, the offset goes back to the applied one and to X again.
+        let parent = app.world_mut().spawn(Transform::default()).id();
+        app.world_mut().entity_mut(entity).insert(ChildOf(parent));
+        tick(&mut app);
+        app.world_mut().entity_mut(entity).insert(controller());
+        tick(&mut app);
+        app.world_mut().entity_mut(entity).insert(refused);
+        tick(&mut app);
+        app.world_mut().entity_mut(entity).remove::<ChildOf>();
+        run(&mut app, 2);
+        let errors = errors_of(&app, entity);
+        assert!(
+            matches!(
+                errors[..],
+                [
+                    CharacterInputError::Setting(CharacterChange::ShapeOffset, _),
+                    CharacterInputError::Setting(CharacterChange::ShapeOffset, _),
+                ]
+            ),
+            "substeps {substeps}: {errors:?}"
+        );
+        assert_eq!(changes_of(&app, entity), [CharacterChange::Parent]);
+        let offset = native(&mut app, entity, |c| c.shape_offset());
+        let applied = controller().shape_offset();
+        assert!(
+            close(&[offset.x, offset.y, offset.z], &applied.to_array()),
+            "substeps {substeps}: {offset:?}"
+        );
+    }
+    Ok(())
+}

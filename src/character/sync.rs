@@ -198,8 +198,12 @@ fn apply_value_settings(
             continue;
         };
         let applied = live_value(&sync.applied, change).map(|(bits, _)| bits);
-        if applied.as_ref() == Some(&bits) || sync.rejected.settings[index].as_ref() == Some(&bits)
-        {
+        if applied.as_ref() == Some(&bits) {
+            // Back at the applied value: a refused value sent again is reported again.
+            sync.rejected.settings[index] = None;
+            continue;
+        }
+        if sync.rejected.settings[index].as_ref() == Some(&bits) {
             continue;
         }
         match engine.set_character_setting(owner, setting) {
@@ -421,7 +425,9 @@ pub(crate) fn sync_characters(
 
         let recovery = controller.penetration_recovery_speed();
         let bits = recovery.to_bits();
-        if bits != sync.recovery && sync.rejected.recovery != Some(bits) {
+        if bits == sync.recovery {
+            sync.rejected.recovery = None;
+        } else if sync.rejected.recovery != Some(bits) {
             match engine.set_penetration_recovery_speed(owner, recovery) {
                 Some(Ok(())) => {
                     sync.recovery = bits;
@@ -435,6 +441,10 @@ pub(crate) fn sync_characters(
             }
         }
         apply_value_settings(engine, owner, controller, &mut sync, &mut reject);
+        // Before the hold: a held character skips the geometry, which applies the offset.
+        if bits3(controller.shape_offset()) == bits3(sync.applied.shape_offset()) {
+            sync.rejected.settings[OFFSET] = None;
+        }
 
         let Some(transform) = transform.filter(|_| !hold.any()) else {
             continue;
