@@ -55,6 +55,10 @@ creations and removals counted by the profile, and one optimization in the thres
     `optimize_broad_phase`, and the leaf candidate scan with the budget's walk). In the results table creation
     is one `create_body` per body and removal one `remove_body` per body; in the "after" column of the before /
     after table creation is detached creation plus one `add_bodies`, and removal is one `remove_bodies`.
+    The event also carries `create_native_ns` and `remove_native_ns` (the native calls inside `create_ns`
+    and `remove_ns`), `closure_ns` (the removal closure) and `commit_ns` (the compound shape commits), and
+    it is written by every `Prepare` that optimized, also one whose only static change is a shape commit.
+    The phases of `Prepare` have their own spans inside `oxijolt_bevy_prepare` (ADR 0001 D2).
   - step: `JoltDiagnostics::last_step_duration`.
 - "worst tick" is the largest Prepare + step over the measured ticks, "sum" their total; creations, removals and
   optimize are sums, gather is the largest. Median and max of the five repetitions, in milliseconds.

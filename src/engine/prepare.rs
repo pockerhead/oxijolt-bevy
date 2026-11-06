@@ -111,12 +111,19 @@ impl Engine {
         let mut report = PrepareReport::default();
         self.created_this_prepare = 0;
 
+        // Each profile timer is set only when its phase has work, so an empty prepare reports the
+        // default profile.
+        let queued = !self.body_removals.is_empty() || !self.joint_removals.is_empty();
+        let start = Instant::now();
         let plan = removal_closure(
             &self.world,
             &self.joints,
             &self.body_removals,
             &self.joint_removals,
         );
+        if queued {
+            report.body_profile.closure = start.elapsed();
+        }
         for &id in plan.couplings.iter().chain(&plan.constraints) {
             if let Some(slot) = self.joints.get_mut(id) {
                 slot.state = SlotState::PendingRemoval;
@@ -151,7 +158,11 @@ impl Engine {
             report.body_profile.created = count(report.created_bodies.len());
         }
 
-        self.commit_shapes(&mut report);
+        if !self.shape_commits.is_empty() {
+            let start = Instant::now();
+            self.commit_shapes(&mut report);
+            report.body_profile.commit = start.elapsed();
+        }
         self.run_detaches(&mut report);
         #[cfg(feature = "character")]
         self.create_characters(&mut report);
@@ -291,7 +302,10 @@ impl Engine {
         else {
             return;
         };
-        match self.world.remove_body(id) {
+        let start = Instant::now();
+        let removed = self.world.remove_body(id);
+        report.body_profile.remove_native += start.elapsed();
+        match removed {
             Ok(()) => self.forget_removed(id, owner, is_static, report),
             Err(error) => report.removal_failures.push(RemovalFailure {
                 owner,
@@ -310,7 +324,10 @@ impl Engine {
             .filter_map(|&id| self.bodies.get(id).map(|s| (id, s.owner, s.is_static)))
             .collect();
         let native: Vec<BodyId> = owned.iter().map(|&(id, ..)| id).collect();
-        match self.world.remove_bodies(&native) {
+        let start = Instant::now();
+        let removed = self.world.remove_bodies(&native);
+        report.body_profile.remove_native += start.elapsed();
+        match removed {
             Ok(()) => {
                 for (id, owner, is_static) in owned {
                     self.forget_removed(id, owner, is_static, report);
@@ -345,6 +362,7 @@ impl Engine {
     fn create_bodies(&mut self, batch: Vec<BodyRequest>, report: &mut PrepareReport) {
         let mut owners = BTreeSet::new();
         let mut detached = Vec::with_capacity(batch.len());
+        let start = Instant::now();
         for request in batch {
             let owner = request.owner;
             if self.bodies.is_reserved(owner) || owners.contains(&owner) {
@@ -375,10 +393,13 @@ impl Engine {
             }
         }
         if detached.is_empty() {
+            report.body_profile.create_native = start.elapsed();
             return;
         }
         let ids: Vec<BodyId> = detached.iter().map(|body| body.id).collect();
-        if let Err(error) = self.world.add_bodies(&ids, Activation::Activate) {
+        let added = self.world.add_bodies(&ids, Activation::Activate);
+        report.body_profile.create_native = start.elapsed();
+        if let Err(error) = added {
             self.contain_failed_add(detached, error, report);
             return;
         }

@@ -221,6 +221,14 @@ pub(crate) struct BodyProfile {
     pub(crate) optimized: bool,
     /// The broad-phase optimization.
     pub(crate) optimize: Duration,
+    /// The native calls of the body batch: its detached creations and its one `add_bodies`.
+    pub(crate) create_native: Duration,
+    /// The native removal calls: the one `remove_bodies`, and the per-body fallback when refused.
+    pub(crate) remove_native: Duration,
+    /// The removal closure of the queued bodies and joints.
+    pub(crate) closure: Duration,
+    /// The compound shape commits.
+    pub(crate) commit: Duration,
 }
 
 /// The ownership tables compared with the native world. Every list is ascending by raw id.

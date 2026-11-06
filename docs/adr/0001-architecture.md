@@ -111,7 +111,14 @@ it, so a profile can split the window between two sets: `oxijolt_bevy_prepare`, 
 `oxijolt_bevy_sync_to`, `oxijolt_bevy_characters_sync`, `oxijolt_bevy_characters_update`, `oxijolt_bevy_step`,
 `oxijolt_bevy_sync_from`, `oxijolt_bevy_interpolation_reconcile`, `oxijolt_bevy_events` and
 `oxijolt_bevy_breakables` (plus `oxijolt_bevy_compound_build` and the interpolation restore and ease around
-the fixed loop). The names are documented strings on `PhysicsSystems`, not a typed API.
+the fixed loop). Inside `oxijolt_bevy_prepare` each phase has its own span, never one per entity:
+`oxijolt_bevy_prepare_compounds` (with `_compounds_scan`, `_compounds_validate`, `_compounds_request`,
+`_compounds_admit` and `_compounds_reconcile` inside), `oxijolt_bevy_prepare_ledgers`,
+`oxijolt_bevy_prepare_gather`, `oxijolt_bevy_prepare_records`, `oxijolt_bevy_prepare_joints_gather`,
+`oxijolt_bevy_prepare_native`, `oxijolt_bevy_prepare_apply`, `oxijolt_bevy_prepare_compound_outcomes` (with
+`oxijolt_bevy_prepare_detach_apply` inside), `oxijolt_bevy_prepare_outcomes`,
+`oxijolt_bevy_prepare_joints_apply` and `oxijolt_bevy_prepare_messages`; a phase's self time is its busy time
+minus its children's. The names are documented strings on `PhysicsSystems`, not a typed API.
 The plugin alone is ambiguity-free: `MinimalPlugins` plus `JoltPlugin` builds every schedule with ambiguity
 detection at `Error`, and a conflict with a Bevy system whose order cannot change any result is marked
 `ambiguous_with` on that pair with the reason, never ignored per resource or per schedule.
@@ -610,6 +617,12 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
     parents also `check_ns` / `checks` of the remainder checks, `body_check_ns` / `body_checks` of the
     settings checks, and `fallback_commits` / `fallback_outputs`). `JoltDiagnostics::detach_fallback_commits`
     counts the commits that entered the fallback, `detach_fallback_outputs` the outputs it examined.
+    The `oxijolt_bevy::body_profile` debug event is written by every `Prepare` that created or removed a
+    leaf or root body, has requests waiting under the creation budget, or optimized the broad phase. Its
+    last four fields split the native work: `create_native_ns` (the detached creations and the one
+    `add_bodies` of the body batch, inside `create_ns`), `remove_native_ns` (the native removal calls,
+    inside `remove_ns`), `closure_ns` (the removal closure) and `commit_ns` (the compound shape commits).
+    Its `optimize_ns` is the same call as the `detach_profile` one: the two are never summed.
 - **Moving parents (amended; uses pockerhead/oxijolt#12, #15, #16, #19).** A detach from a dynamic or
   kinematic parent commits; `DetachError::MovingParent` of the first M10 version is removed. Poses and
   velocities come from the native state at the commit `Prepare`: the parent's centre of mass `c0`, `v`, `ω`

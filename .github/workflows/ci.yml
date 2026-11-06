@@ -330,7 +330,7 @@ jobs:
             bash ci/exact-test.sh "$name" --test law_sync_properties || exit 1
           done
           for name in every_pre_and_post_step_system_has_its_span stale_recheck_entries_log_nothing \
-            a_full_walk_logs_nothing_for_a_disabled_body; do
+            a_full_walk_logs_nothing_for_a_disabled_body prepare_phases_have_spans; do
             bash ci/exact-test.sh "$name" --test law_sync_spans || exit 1
           done
           for name in engine::tests::kinematic_set::kinematic_set_follows_the_table \

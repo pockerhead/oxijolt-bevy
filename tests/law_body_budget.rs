@@ -6,7 +6,7 @@
 //! `PhysicsPaused`, not under a paused `Time<Virtual>`), and rejections use no budget. Compound
 //! roots and detach outputs are never budgeted; a deferred leaf merged into an inline static root
 //! never gets a body. The optimize interval and threshold run as configured, and the
-//! `body_profile` debug event reports creation and removal.
+//! `body_profile` debug event reports creation, removal and every `Prepare` that optimized.
 //!
 //! The inputs that can change while a request waits are in `law_body_budget_lifecycle.rs`.
 
@@ -625,8 +625,7 @@ fn body_profile_event_is_written() {
     tick(&mut app); // two removed
     tick(&mut app); // nothing: no event
 
-    let captured = captured.lock().expect("capture");
-    let events = &captured.0;
+    let events = captured.lock().expect("capture").0.clone();
     assert_eq!(events.len(), 3, "{events:?}");
     let counts = [
         "candidates",
@@ -652,6 +651,10 @@ fn body_profile_event_is_written() {
         events[0]["create_ns"] > 0 && events[2]["remove_ns"] > 0,
         "{events:?}"
     );
+    assert!(
+        events[0]["create_native_ns"] > 0 && events[2]["remove_native_ns"] > 0,
+        "{events:?}"
+    );
     assert_eq!(events[2]["create_ns"], 0, "no body batch: {events:?}");
     let mut names: Vec<&str> = counts.to_vec();
     names.extend([
@@ -660,10 +663,55 @@ fn body_profile_event_is_written() {
         "create_ns",
         "remove_ns",
         "optimize_ns",
+        "create_native_ns",
+        "remove_native_ns",
+        "closure_ns",
+        "commit_ns",
     ]);
     names.sort_unstable();
-    for event in events {
+    for event in &events {
         let fields: Vec<&str> = event.keys().map(String::as_str).collect();
         assert_eq!(fields, names, "the event's field list");
+        assert!(
+            event["create_native_ns"] <= event["create_ns"]
+                && event["remove_native_ns"] <= event["remove_ns"],
+            "native time inside the outer timer: {event:?}"
+        );
     }
+
+    // A `Prepare` whose only static change is a shape commit optimizes and is reported.
+    let (parent, _) = inline_parent(&mut app, 20.0, 2);
+    tick(&mut app);
+    assert!(
+        support::body_of(&mut app, parent).is_some(),
+        "GATE broken: no root body"
+    );
+    app.world_mut().spawn((
+        cube(0.2),
+        Transform::from_xyz(0.0, 0.0, 2.0),
+        ChildOf(parent),
+    ));
+    let rebuilds = diagnostics(&app).compound_rebuilds();
+    let mut commit = None;
+    for _ in 0..4 {
+        let before = captured.lock().expect("capture").0.len();
+        tick(&mut app);
+        if diagnostics(&app).compound_rebuilds() > rebuilds {
+            let captured = captured.lock().expect("capture");
+            commit = Some(captured.0[before..].to_vec());
+            break;
+        }
+    }
+    let commit = commit.expect("GATE broken: no commit");
+    assert_eq!(commit.len(), 1, "one event in the commit tick: {commit:?}");
+    let event = &commit[0];
+    for (field, value) in [
+        ("created", 0),
+        ("removed", 0),
+        ("optimized", 1),
+        ("deferred", 0),
+    ] {
+        assert_eq!(event.get(field), Some(&value), "{field}: {event:?}");
+    }
+    assert!(event["commit_ns"] > 0, "{event:?}");
 }

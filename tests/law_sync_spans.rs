@@ -1,22 +1,25 @@
 //! What the pre- and post-step systems tell a tracing subscriber: one span per plugin system of
-//! the pre- and post-step windows, and no error for body entities that are gone. One process-wide subscriber records closed span names and `ERROR`
+//! the pre- and post-step windows, one span per `Prepare` phase nested in `oxijolt_bevy_prepare`,
+//! and no error for body entities that are gone. One process-wide subscriber records closed span names and `ERROR`
 //! events per thread; every app here runs its schedules on the test's own thread.
 
 mod support;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use bevy::ecs::entity_disabling::Disabled;
 use bevy::ecs::schedule::Schedules;
 use bevy::ecs::schedule::SingleThreadedExecutor;
-use bevy::log::tracing::span::Id;
+use bevy::log::tracing::span::{Attributes, Id};
 use bevy::log::tracing::{Event, Level, Subscriber};
 use bevy::log::tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use bevy::log::tracing_subscriber::registry::LookupSpan;
 use bevy::prelude::*;
-use oxijolt_bevy::{Collider, Friction, JoltSettings, RigidBody};
+use oxijolt_bevy::{
+    Collider, DetachIsland, Friction, InlineCompoundBuilds, JoltSettings, RigidBody,
+};
 use support::{body_of, update};
 
 /// What one thread saw.
@@ -26,6 +29,8 @@ struct Seen {
     closed: BTreeSet<String>,
     /// `ERROR` events with an `oxijolt_bevy` target, as their target and fields.
     errors: Vec<String>,
+    /// For each span name opened on the thread, the names of its ancestors.
+    ancestors: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn seen() -> &'static Mutex<HashMap<ThreadId, Seen>> {
@@ -36,6 +41,20 @@ fn seen() -> &'static Mutex<HashMap<ThreadId, Seen>> {
 struct Capture;
 
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
+    fn on_new_span(&self, _: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            let thread = std::thread::current().id();
+            let mut seen = seen().lock().expect("capture");
+            let ancestors = seen
+                .entry(thread)
+                .or_default()
+                .ancestors
+                .entry(span.name().to_owned())
+                .or_default();
+            ancestors.extend(span.scope().skip(1).map(|a| a.name().to_owned()));
+        }
+    }
+
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(&id) {
             let thread = std::thread::current().id();
@@ -216,4 +235,94 @@ fn a_full_walk_logs_nothing_for_a_disabled_body() {
         "GATE broken: the subscriber saw no plugin span on this thread"
     );
     assert_eq!(seen.errors, Vec::<String>::new());
+}
+
+/// One `Prepare` that creates a leaf, removes a leaf and commits a detach from an inline static
+/// compound opens every phase span, nested under `oxijolt_bevy_prepare`.
+#[test]
+fn prepare_phases_have_spans() {
+    let mut app = app();
+    let removed = cube(&mut app, 0.0, ());
+    let parent = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Transform::from_xyz(20.0, 0.0, 0.0),
+            InlineCompoundBuilds,
+        ))
+        .id();
+    let children: Vec<Entity> = (0..3)
+        .map(|i| {
+            app.world_mut()
+                .spawn((
+                    Collider::cuboid(Vec3::splat(0.25)).expect("valid cube"),
+                    Transform::from_xyz(0.0, 0.0, i as f32),
+                    ChildOf(parent),
+                ))
+                .id()
+        })
+        .collect();
+    update(&mut app, 1, 1);
+    assert!(
+        body_of(&mut app, removed).is_some() && body_of(&mut app, parent).is_some(),
+        "GATE broken: bodies not created"
+    );
+
+    app.world_mut().despawn(removed);
+    let created = cube(&mut app, 5.0, ());
+    let destination = app.world_mut().spawn_empty().id();
+    app.world_mut()
+        .commands()
+        .entity(destination)
+        .queue(DetachIsland {
+            children: children[..2].to_vec(),
+            motion: RigidBody::Static,
+        });
+    reset();
+    update(&mut app, 1, 1);
+    assert!(
+        body_of(&mut app, created).is_some() && body_of(&mut app, destination).is_some(),
+        "GATE broken: the leaf or the detach did not land in this Prepare"
+    );
+
+    let seen = this_thread();
+    let names = [
+        "oxijolt_bevy_prepare_compounds",
+        "oxijolt_bevy_prepare_compounds_scan",
+        "oxijolt_bevy_prepare_compounds_validate",
+        "oxijolt_bevy_prepare_compounds_request",
+        "oxijolt_bevy_prepare_compounds_admit",
+        "oxijolt_bevy_prepare_compounds_reconcile",
+        "oxijolt_bevy_prepare_ledgers",
+        "oxijolt_bevy_prepare_gather",
+        "oxijolt_bevy_prepare_records",
+        "oxijolt_bevy_prepare_joints_gather",
+        "oxijolt_bevy_prepare_native",
+        "oxijolt_bevy_prepare_apply",
+        "oxijolt_bevy_prepare_compound_outcomes",
+        "oxijolt_bevy_prepare_detach_apply",
+        "oxijolt_bevy_prepare_outcomes",
+        "oxijolt_bevy_prepare_joints_apply",
+        "oxijolt_bevy_prepare_messages",
+    ];
+    let missing: Vec<&str> = names
+        .into_iter()
+        .filter(|name| !seen.closed.contains(*name))
+        .collect();
+    assert_eq!(
+        missing,
+        Vec::<&str>::new(),
+        "closed spans: {:?}",
+        seen.closed
+    );
+    for name in [
+        "oxijolt_bevy_prepare_detach_apply",
+        "oxijolt_bevy_prepare_compounds_scan",
+    ] {
+        let ancestors = seen.ancestors.get(name);
+        assert!(
+            ancestors.is_some_and(|a| a.contains("oxijolt_bevy_prepare")),
+            "{name} ancestors: {ancestors:?}"
+        );
+    }
 }

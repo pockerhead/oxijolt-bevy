@@ -52,7 +52,8 @@ use crate::systems::prepare_joints::{
 };
 
 /// Writes where this `Prepare`'s detach transactions spent their time, as one debug event of
-/// target `oxijolt_bevy::detach_profile` (durations in nanoseconds), when any ran.
+/// target `oxijolt_bevy::detach_profile` (durations in nanoseconds), when any ran. Its
+/// `optimize_ns` is the same call as `optimize_ns` of the `body_profile` event: never sum the two.
 fn log_detach_profile(report: &PrepareReport) {
     let profile = &report.detach_profile;
     if profile.batches == 0 {
@@ -269,7 +270,10 @@ pub(crate) fn prepare(
     };
     world.resource_mut::<JoltDiagnostics>().step_error = check.err();
 
-    let mut compound = prepare_compounds(world, compound_queries, physics_step, latency);
+    let mut compound = {
+        let _s = info_span!("oxijolt_bevy_prepare_compounds").entered();
+        prepare_compounds(world, compound_queries, physics_step, latency)
+    };
 
     // Iteration order does not matter: the engine sorts by `(OrderKey, SpawnSeq)`, never by entity.
     let mut leaves = LeafGather {
@@ -284,8 +288,11 @@ pub(crate) fn prepare(
         admitted: 0,
     };
     let compound_rejections = leaves.rejections.len();
+    let _s = info_span!("oxijolt_bevy_prepare_ledgers").entered();
     let mut invalidated = admit_and_reconcile(world, physics_step);
     invalidated.extend(reconcile_deferred(world));
+    drop(_s);
+    let _s = info_span!("oxijolt_bevy_prepare_gather").entered();
     let gather_start = Instant::now();
     let mut gather = GatherProfile::default();
     let admission = {
@@ -304,6 +311,7 @@ pub(crate) fn prepare(
     gather.gather = gather_start.elapsed();
     gather.admitted = leaves.admitted;
     gather.rejected = count(leaves.rejections.len() - compound_rejections);
+    drop(_s);
     let LeafGather {
         owners,
         requests,
@@ -311,14 +319,19 @@ pub(crate) fn prepare(
         waiting,
         ..
     } = leaves;
+    let _s = info_span!("oxijolt_bevy_prepare_records").entered();
     record_waiting(world, waiting, physics_step, latency);
     record_deferred(world, admission.deferred);
+    drop(_s);
 
+    let _s = info_span!("oxijolt_bevy_prepare_joints_gather").entered();
     let mut joints = gather_joints(world, joint_candidates, &compound.incoming);
     #[cfg(feature = "character")]
     let characters = queue_characters(world, character_queries);
+    drop(_s);
 
     let (report, optimizations) = {
+        let _s = info_span!("oxijolt_bevy_prepare_native").entered();
         let mut jolt = world.resource_mut::<JoltWorld>();
         let engine = jolt.engine_mut();
         for request in requests {
@@ -341,6 +354,7 @@ pub(crate) fn prepare(
     };
     log_detach_profile(&report);
 
+    let _s = info_span!("oxijolt_bevy_prepare_apply").entered();
     let apply_start = Instant::now();
     let mut ended = Vec::new();
     for &(owner, id) in &report.created_bodies {
@@ -369,12 +383,16 @@ pub(crate) fn prepare(
         }
     }
     gather.apply = apply_start.elapsed();
+    drop(_s);
 
+    let _s = info_span!("oxijolt_bevy_prepare_compound_outcomes").entered();
     #[cfg(feature = "character")]
     apply_characters(world, characters, &report, physics_step);
 
     let compound_messages = apply_compound_outcomes(world, compound, &report);
+    drop(_s);
 
+    let _s = info_span!("oxijolt_bevy_prepare_outcomes").entered();
     let mut creation_failed = invalidated;
     let mut owner_taken = Vec::new();
     for failure in &report.creation_failures {
@@ -416,6 +434,7 @@ pub(crate) fn prepare(
     end_deferred(world, &ended);
     let deferred = world.resource::<JoltWorld>().budget().len();
     log_body_profile(&report, &gather, deferred);
+    drop(_s);
 
     let failures: Vec<BodyRemovalFailure> = report
         .removal_failures
@@ -465,12 +484,15 @@ pub(crate) fn prepare(
         new
     };
 
+    let _s = info_span!("oxijolt_bevy_prepare_joints_apply").entered();
     let (joint_orphaned, joint_creation_failed) = apply_joint_outcomes(world, joints, &report);
     let joint_removal_failed = record_joint_diagnostics(world, &report);
     let joint_live_changes = sync_live_joints(world, live_joints);
     sync_joint_solver(world, solver_joints, stale_solver);
     let breakable_messages = sync_breakables(world, breakables, stale_breakables);
+    drop(_s);
 
+    let _s = info_span!("oxijolt_bevy_prepare_messages").entered();
     for message in removal_failed {
         warn!(
             "native removal of body {:?} of {} fails: {}",
@@ -500,6 +522,7 @@ pub(crate) fn prepare(
         world.write_message(message);
     }
     compound_messages.write(world);
+    drop(_s);
     Ok(())
 }
 

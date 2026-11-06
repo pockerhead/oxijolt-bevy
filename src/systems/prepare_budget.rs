@@ -246,10 +246,12 @@ pub(crate) fn count(len: usize) -> u32 {
 
 /// Writes where this `Prepare` spent its time on bodies outside detach transactions, as one debug
 /// event of target `oxijolt_bevy::body_profile` (durations in nanoseconds), when it created or
-/// removed any such body or requests wait under the creation budget. Diagnostics only.
+/// removed any such body, requests wait under the creation budget, or it optimized the broad
+/// phase. Diagnostics only. `optimize_ns` is the same call as `optimize_ns` of the
+/// `detach_profile` event: the two must not be summed.
 pub(crate) fn log_body_profile(report: &PrepareReport, gather: &GatherProfile, deferred: usize) {
     let profile = &report.body_profile;
-    if profile.created == 0 && profile.removed == 0 && deferred == 0 {
+    if profile.created == 0 && profile.removed == 0 && deferred == 0 && !profile.optimized {
         return;
     }
     let nanos = |duration: Duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
@@ -268,6 +270,10 @@ pub(crate) fn log_body_profile(report: &PrepareReport, gather: &GatherProfile, d
         created_native = profile.created_native,
         optimized = profile.optimized,
         optimize_ns = nanos(profile.optimize),
+        create_native_ns = nanos(profile.create_native),
+        remove_native_ns = nanos(profile.remove_native),
+        closure_ns = nanos(profile.closure),
+        commit_ns = nanos(profile.commit),
         "bodies"
     );
 }

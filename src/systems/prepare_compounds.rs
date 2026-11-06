@@ -38,7 +38,7 @@ use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::query::{Changed, Has, QueryState, With, Without};
 use bevy::ecs::world::World;
-use bevy::log::error;
+use bevy::log::{error, info_span};
 use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures::check_ready;
 use bevy::transform::components::Transform;
@@ -159,6 +159,7 @@ pub(crate) fn prepare_compounds(
     latency: u64,
 ) -> CompoundBatch {
     let mut batch = CompoundBatch::default();
+    let _s = info_span!("oxijolt_bevy_prepare_compounds_scan").entered();
     let mut touched = mem::take(&mut world.resource_mut::<DirtyCompounds>().0);
     changes.update_archetypes(world);
     // Candidate rows before the change filter: the work of the detector, not what it yields.
@@ -179,6 +180,8 @@ pub(crate) fn prepare_compounds(
     for &root in &touched {
         refresh(world, root, &mut scanned);
     }
+    drop(_s);
+    let _s = info_span!("oxijolt_bevy_prepare_compounds_validate").entered();
     // Detaches of roots despawned or removed since the last `Prepare`, or just now by `refresh`.
     let orphaned = mem::take(&mut world.resource_mut::<DetachQueue>().orphaned);
     batch.detach_failed.extend(orphaned);
@@ -190,17 +193,24 @@ pub(crate) fn prepare_compounds(
             touched.insert(root);
         }
     }
+    drop(_s);
+    let _s = info_span!("oxijolt_bevy_prepare_compounds_request").entered();
     for &root in &touched {
         request(world, root, step, latency, &mut batch);
     }
+    drop(_s);
 
+    let _s = info_span!("oxijolt_bevy_prepare_compounds_admit").entered();
     let mut ordered: Vec<((OrderKey, SpawnSeq), Entity)> = roots
         .iter(world)
         .map(|root| (order_of(world, root), root))
         .collect();
     ordered.sort();
     admit(world, &ordered, step, &mut batch);
+    drop(_s);
+    let _s = info_span!("oxijolt_bevy_prepare_compounds_reconcile").entered();
     reconcile(world, &ordered, candidates, &mut batch);
+    drop(_s);
 
     let mut diagnostics = world.resource_mut::<JoltDiagnostics>();
     diagnostics.stale_compound_builds += batch.stale;
@@ -924,6 +934,7 @@ pub(crate) fn apply_compound_outcomes(
     }
 
     // One publication per parent: a detach batch counts once.
+    let _s = info_span!("oxijolt_bevy_prepare_detach_apply").entered();
     for outcome in &report.detach_batches {
         if outcome.published.is_some() {
             rebuilds += 1;
@@ -933,6 +944,7 @@ pub(crate) fn apply_compound_outcomes(
         };
         apply_batch(world, detach, outcome, &mut detach_failed);
     }
+    drop(_s);
 
     let profile = &report.detach_profile;
     let mut diagnostics = world.resource_mut::<JoltDiagnostics>();

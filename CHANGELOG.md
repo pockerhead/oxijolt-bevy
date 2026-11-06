@@ -315,6 +315,9 @@ All notable changes to this crate are documented here. The format follows
 
 ### Changed
 
+- Diagnostics: each phase of `Prepare` has its own tracing span inside `oxijolt_bevy_prepare` (ADR 0001 D2), and
+  the `body_profile` debug event gains `create_native_ns`, `remove_native_ns`, `closure_ns` and `commit_ns` and
+  is also written by every `Prepare` that optimized the broad phase.
 - During a run of compound edits at least every `compound_latency` steps, the body is republished about every
   second step at latency 1 (each publication of a static body wakes its neighbours, as any rebuild does), the
   published geometry can hold a despawned child for up to `2 * compound_latency` steps,
