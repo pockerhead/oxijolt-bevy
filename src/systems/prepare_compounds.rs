@@ -18,10 +18,13 @@
 //!    detaches requests one batch build for all of them, keyed by each target's `(key, spawn)`
 //!    read now; a detach accepted while that build is in flight waits for the next batch, unless
 //!    the members change or a request of the batch is refused, which replaces the build;
-//! 4. builds at their eligibility tick are applied in root `(key, spawn)` order if their
-//!    `(incarnation, revision)` is still the wanted one; an unfinished task is replaced by the
-//!    same pure build run inline, so the outcome never depends on thread timing. A detach batch
-//!    build refuses the commands it could not build and queues one transaction per parent;
+//! 4. builds at their eligibility tick are taken in root `(key, spawn)` order: the newest eligible
+//!    build of the current incarnation is applied if it is still the wanted one, or if the
+//!    previous pass dropped one for a newer request and it is newer than the root's geometry
+//!    (applied as superseded, exact for a detach batch), so continuous edits still publish; an
+//!    unfinished task is replaced by the same pure build run inline, so the outcome never depends
+//!    on thread timing. A detach batch build refuses the commands it could not build and queues
+//!    one transaction per parent;
 //! 5. roots whose body lacks the newest geometry queue a shape commit, roots without a body a
 //!    creation request; the waiting detaches of a root without a body that cannot get one (its
 //!    creation refused, or its geometry not built) are refused.
@@ -64,6 +67,10 @@ use crate::systems::prepare_detach::{
 };
 use crate::systems::prepare_hulls::mark_built_ready;
 use crate::systems::prepare_inline::{independent_edit, publish_edits, published_revision};
+
+use admission::{batch_inputs_current, batch_outcome_current, batch_still_queued, select};
+
+pub(super) mod admission;
 
 /// Watched members whose `Transform` changed since the last `Prepare`. Every other compound input
 /// is pushed into [`DirtyCompounds`] by hooks and observers.
@@ -224,6 +231,7 @@ fn lifecycle(world: &mut World, root: Entity) -> bool {
     };
     if state.has_body && !has_handle {
         state.incarnation += 1;
+        state.overtaken = false;
         state.has_body = false;
         state.latest = None;
         state.wanted = None;
@@ -503,14 +511,9 @@ fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut
         && wanted.snapshot.same(&state.snapshot)
     {
         let unchanged = wanted.batch == requests;
-        let in_flight = !wanted.resolved && !wanted.batch.is_empty() && {
-            let queued: BTreeMap<Entity, &DetachRequest> =
-                state.detaches.iter().map(|r| (r.target(), r)).collect();
-            wanted
-                .batch
-                .iter()
-                .all(|r| queued.get(&r.target()) == Some(&r))
-        };
+        let in_flight = !wanted.resolved
+            && !wanted.batch.is_empty()
+            && batch_still_queued(&wanted.batch, &state.detaches);
         if unchanged || in_flight {
             return;
         }
@@ -560,9 +563,11 @@ fn request(world: &mut World, root: Entity, step: u64, latency: u64, batch: &mut
     });
 }
 
-/// Takes the builds at their eligibility tick, in root order: the wanted one is applied (its
-/// task's result, or the same build inline when the task has not finished), the others are
-/// dropped as stale.
+/// Takes the builds at their eligibility tick, in root order: the newest eligible build is
+/// applied if it is still the wanted one, or if the previous pass dropped one for a newer request
+/// and it is newer than the root's geometry (applied as superseded, exact for a detach batch);
+/// either way its task's result, or the same build inline when the task has not finished. The
+/// others are dropped as stale.
 fn admit(
     world: &mut World,
     ordered: &[((OrderKey, SpawnSeq), Entity)],
@@ -596,18 +601,30 @@ fn admit(
             .into_iter()
             .partition(|b| b.eligible <= step);
         state.builds = waiting;
+        let latest = state.latest.as_ref().map(|(_, revision)| revision.revision);
+        let selection = select(&eligible, incarnation, wanted, latest, state.overtaken);
         let mut chosen = None;
-        for candidate in eligible {
-            if candidate.incarnation == incarnation && Some(candidate.revision) == wanted {
+        for (index, candidate) in eligible.into_iter().enumerate() {
+            if Some(index) == selection.chosen {
                 chosen = Some(candidate);
             } else {
                 batch.stale += 1;
             }
         }
+        if let Some(newest) = selection.newest {
+            state.overtaken = chosen.is_none() && wanted.is_some_and(|wanted| wanted > newest);
+        }
         let Some(mut chosen) = chosen else {
             continue;
         };
-        sources.extend(hull_sources(&chosen.inputs.snapshot).cloned());
+        // A superseded detach batch lands only with the outcome the current state would give;
+        // otherwise it is dropped like any stale build.
+        let superseded_batch = selection.superseded && !chosen.inputs.batch.is_empty();
+        if superseded_batch && !batch_inputs_current(&chosen.inputs, &state) {
+            batch.stale += 1;
+            state.overtaken = true;
+            continue;
+        }
         let result = if chosen.inline {
             batch.inline += 1;
             let start = Instant::now();
@@ -625,11 +642,19 @@ fn admit(
                 build(&chosen.inputs)
             })
         };
+        if superseded_batch && !batch_outcome_current(&result, &state.snapshot) {
+            batch.stale += 1;
+            state.overtaken = true;
+            continue;
+        }
+        sources.extend(hull_sources(&chosen.inputs.snapshot).cloned());
         let inline_edit = independent_edit(&chosen, published);
         if inline_edit {
             fallback.push((root, Arc::clone(&chosen.inputs)));
         }
-        if let Some(wanted) = state.wanted.as_mut() {
+        if !selection.superseded
+            && let Some(wanted) = state.wanted.as_mut()
+        {
             wanted.resolved = true;
         }
         let batch_requests = &chosen.inputs.batch;

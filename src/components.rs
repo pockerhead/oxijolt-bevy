@@ -108,7 +108,8 @@ pub enum RigidBody {
 /// (through any clone), its body is created
 /// [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) physics steps later,
 /// whether or not another world or [`cook`](Self::cook) already cooked it (a compound build that
-/// holds the hull counts as that wait, and makes the hull ready for later bodies; on a root with
+/// holds the hull counts as that wait once it is applied, and makes the hull ready for later
+/// bodies; on a root with
 /// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) that build, and so the hull, is ready in
 /// the `Prepare` that requests it); a cook that
 /// has not finished by then runs inside `Prepare` instead, so creation never depends on thread
@@ -134,7 +135,9 @@ pub enum RigidBody {
 /// child; the compound body itself stays unit-scale). A hull child is cooked inside the
 /// compound's build, so it appears with that build. Adding, removing, moving or replacing a child
 /// rebuilds the compound after
-/// [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps; a body whose
+/// [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency) steps (within twice
+/// that while the children change every step, see
+/// [`JoltSettings::with_compound_latency`](crate::JoltSettings::with_compound_latency)); a body whose
 /// first geometry is a compound is created then too. A root with
 /// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) does both in the `Prepare` of the edit. A child that cannot be built refuses the
 /// whole geometry with [`CompoundRebuildFailed`](crate::CompoundRebuildFailed), and the body keeps

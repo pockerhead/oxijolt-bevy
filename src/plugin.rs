@@ -225,14 +225,29 @@ impl JoltSettings {
     /// A compound body's geometry (its children, and the remainder and new body of a detach) is
     /// built on Bevy's `AsyncComputeTaskPool` from a snapshot of its children. The build requested
     /// at [`PhysicsStep`](crate::PhysicsStep) `n` is applied in the `Prepare` of the first tick at
-    /// `n + latency` or later, if the children did not change meanwhile (a newer request replaces
-    /// it). A build that has not finished by then is completed in that `Prepare`, so the result and
-    /// the tick it lands on depend only on the inputs, never on thread timing. A longer latency
-    /// gives the pool more time; with 1, a compound body appears, and an edit reaches Jolt, one
-    /// step after it was made. Without Bevy's `multi_threaded` feature the task pool runs a task
-    /// inside `spawn`, so the build happens in the `Prepare` that requests it. A root with
-    /// [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) does not wait: each of its builds runs
-    /// synchronously in the `Prepare` that requests it and is published there.
+    /// `n + latency` or later; a newer request made meanwhile replaces it, except under continuous
+    /// edits (below). A build that has not finished by then is completed in that `Prepare`, so the
+    /// result and the tick it lands on depend only on the inputs, never on thread timing. A longer
+    /// latency gives the pool more time; with 1, a compound body appears, and an isolated edit
+    /// reaches Jolt, one step after it was made. Without Bevy's `multi_threaded` feature the task
+    /// pool runs a task inside `spawn`, so the build happens in the `Prepare` that requests it. A
+    /// root with [`InlineCompoundBuilds`](crate::InlineCompoundBuilds) does not wait: each of its
+    /// builds runs synchronously in the `Prepare` that requests it and is published there.
+    ///
+    /// Under continuous edits a newer request does not hold a build back forever: an edit reaches
+    /// Jolt (or is reported as a failure) within `2 * latency` steps, except that each detach batch
+    /// of the root that publishes no remainder adds up to `latency + 1` steps, and a root with a
+    /// queued detach batch can publish nothing until its members stop changing every step (the
+    /// detach's own children or, for a root without a collider of its own, its member count; a
+    /// known limit). With edits less often than every `latency` steps, an edit lands after
+    /// `latency` steps. Outside the exceptions, the published geometry can therefore lack the
+    /// edits of up to `2 * latency` steps and still hold a despawned child that long. During such
+    /// a run a geometry is applied about every second step at latency 1, and failures are reported
+    /// per applied geometry: one
+    /// [`CompoundRebuildFailed`](crate::CompoundRebuildFailed) per revision and error, and, for a
+    /// root without a body whose creation is refused, one
+    /// [`BodyCreationFailed`](crate::BodyCreationFailed) per applied revision (the geometry is a
+    /// creation input; an unchanged one is not reported again).
     ///
     /// ```
     /// use std::num::NonZeroU32;

@@ -711,6 +711,10 @@ pub(crate) struct CompoundRoot {
     pub(crate) detaches: VecDeque<DetachRequest>,
     /// The last reported failure, `(revision, error)`, so each is reported once.
     pub(crate) reported: Option<(u64, CompoundError)>,
+    /// The newest current build taken at the last admission pass with eligible builds was dropped
+    /// for a newer wanted build: the next pass applies its newest eligible build instead (bounds
+    /// the publication delay at 2 x latency).
+    pub(crate) overtaken: bool,
 }
 
 /// `on_remove` of [`CompoundRoot`]: every detach still waiting on the root is refused with

@@ -557,6 +557,12 @@ jobs:
             systems::compound_tests::a_root_with_children_becomes_a_compound_body_at_its_eligibility_tick \
             systems::compound_tests::a_child_edit_publishes_one_rebuild_after_the_latency \
             systems::compound_tests::a_build_overtaken_at_its_eligibility_tick_is_dropped \
+            systems::compound_tests::a_second_overtaken_build_in_a_row_is_applied \
+            systems::compound_tests::a_single_overtake_after_a_drop_with_nothing_wanted_is_still_dropped \
+            systems::compound_tests::an_overtaken_build_never_replaces_newer_geometry \
+            systems::compound_tests::a_root_that_lost_its_body_drops_its_first_overtaken_build \
+            systems::compound_tests::a_superseded_build_does_not_resolve_the_request \
+            systems::compound_tests::select_applies_the_wanted_build_or_a_second_overtaken_one_newer_than_the_geometry \
             systems::compound_tests::an_unfinished_build_is_completed_inline_at_its_eligibility_tick \
             systems::compound_tests::detach_collider_creates_a_body_at_the_child_world_pose \
             systems::compound_tests::detach_island_moves_children_into_one_new_compound_body \
@@ -688,6 +694,28 @@ jobs:
             law_8_a_refused_command_queued_again_at_once_ends_again \
             detach_profile_event_reports_the_batch; do
             bash ci/exact-test.sh "$name" --test law_compounds_batch || exit 1
+          done
+          for name in law_8_an_unmarked_root_edited_every_tick_publishes_within_two_ticks \
+            law_8_continuous_edits_with_gaps_publish_within_two_ticks \
+            law_8_an_unmarked_root_without_a_body_is_created_under_continuous_edits \
+            law_8_at_latency_two_edits_publish_within_two_latencies \
+            law_8_a_root_held_during_an_edit_run_publishes_within_two_ticks_after_release \
+            law_8_an_invalid_child_under_continuous_edits_is_reported \
+            law_8_a_scaled_root_under_continuous_edits_reports_once \
+            law_8_a_refused_creation_under_continuous_edits_is_reported_once_per_revision; do
+            bash ci/exact-test.sh "$name" --test law_compounds_continuous || exit 1
+          done
+          for name in law_8_a_detach_on_a_root_edited_every_tick_ends_once \
+            law_8_a_command_refused_while_waiting_is_not_served_by_an_older_build \
+            law_8_a_dropped_superseded_batch_marks_no_hull_ready \
+            law_8_a_superseded_batch_uses_the_current_pose_of_its_children \
+            law_8_a_superseded_batch_never_refuses_for_a_stale_member_count \
+            law_8_a_superseded_batch_refuses_on_the_current_member_count \
+            law_8_evictions_beside_a_queued_detach_do_not_starve_the_root \
+            law_8_a_detach_whose_children_change_every_tick_waits_for_a_pause \
+            law_8_a_batch_that_publishes_nothing_delays_the_merges_once \
+            law_8_a_root_whose_member_count_alternates_beside_a_queued_detach_waits_for_a_pause; do
+            bash ci/exact-test.sh "$name" --test law_compounds_continuous_detach || exit 1
           done
           bash ci/exact-test.sh law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once --test law_compounds_corpus || exit 1
           bash ci/exact-test.sh law_8_every_detach_in_the_seeded_lifecycle_corpus_ends_once_at_two_substeps --test law_compounds_corpus || exit 1

@@ -421,6 +421,56 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
   root per tick. Paused or invalid-dt ticks do not advance `PhysicsStep`, so nothing becomes eligible on them.
   A compound root's body is created at its first eligible build. Without Bevy's `multi_threaded` feature the
   task pool runs a spawned task inside `spawn`, so the build happens in `Prepare` there.
+  - *Continuous edits (amended).* A root edited at least every `latency` steps published nothing while
+    the edits lasted: each `Prepare` requested a newer build before the older one was eligible, and only the
+    wanted build was applied. Builds of another incarnation are never candidates, and only the newest eligible
+    build of the current incarnation is one. It is applied if it is the wanted revision, or, as *superseded*,
+    if the root's previous admission pass with eligible builds dropped one for a newer wanted build (a per-root
+    flag, recomputed on every such pass and reset with the incarnation), a newer build is wanted, and it is
+    newer than the root's latest built geometry (an inline build applied meanwhile is never replaced by older
+    geometry). Every other eligible build is stale. A single overtake still drops exactly as before, so a root
+    edited less often than every `latency` steps behaves as before; only a second overtake in a row applies. A
+    superseded build does not resolve the request, so the wanted build still lands at its own eligibility
+    tick. The bound is a public contract (`JoltSettings::with_compound_latency`): an edit reaches Jolt, or is
+    reported as a failure, within `2 * latency` steps, except that (a) each detach batch of the root that
+    publishes no remainder adds up to `latency + 1` steps, and (b) a root with a queued detach batch can
+    publish nothing until its members stop changing every step: the detach's own children or, for a parent
+    without a collider of its own, its member count (*Known limit* below). For (a) at latency 1 an edit made
+    right before such a batch waits `2L + L + 1` = 4 steps: the application of a rebuild clears the flag, the
+    next build is dropped, the batch is applied and publishes nothing, the build after it still carries the
+    ended command and is dropped, and the rebuild after that lands. Accepted side effects: during
+    an edit run the body is republished about every second step at latency 1 (with the neighbour wakes of
+    `set_shape`), the published geometry can hold a despawned child for up to `2 * latency` steps, and
+    `CompoundRebuildFailed` and, for a root without a body, `BodyCreationFailed` are reported per applied
+    revision (creation failures stay once per creation signature, which holds the geometry revision).
+  - *Superseded detach batches.* A superseded build that carries a detach batch is applied only when its
+    outcome is the one the current state gives, so each command still ends in exactly one outcome. (B1) Every
+    command of the batch is still queued unchanged; every command end removes it from the queue, so this
+    covers commits, refusals and orphaning. (B2) The children the commands take are bit-equal (entity, order,
+    descriptor and pose) in the current members. (B3) After the build: the result is a detach build that
+    refused no command with `EmptyParent`, and, for a parent without a collider of its own, its outputs take
+    fewer children than the parent has now. With no such refusal on the older members, the batch walk refuses
+    one on the current members exactly when they take them all, so the `EmptyParent` decision is the current
+    one, while members joining or leaving elsewhere do not block. A failed check drops the build as stale (B1
+    and B2 before its build runs, B3 after it), reports nothing, marks no hull ready and leaves the flag set.
+    Refusals of single outputs depend only on the commands' own children and are applied. Accepted
+    differences from a build on the current
+    members: the extent certificate and the planned remainder come from the older snapshot (a geometry Jolt
+    built; newer members follow with the next rebuild), and a whole failure caused by a member that is valid
+    now, or a commit while a newly joined invalid member would make the current build fail whole, is possible.
+    Rejected: always applying the newest eligible build (changes every single overtake, so every root edited
+    at the latency cadence); coalescing requests after admission (a request captured after admission holds
+    commands already committed); exactness on the commands' children only (a wrong `EmptyParent` decision when
+    the member count changed); exactness on the whole snapshot or on the presence of every other member (both
+    starve a root whose other members change every step while a detach waits).
+  - *Known limit.* A root with a queued detach batch publishes nothing, rebuild or detach, while either of two
+    inputs changes every step. The detach's own children (pose, collider) never pass B2. For a parent without
+    a collider of its own, a member count that alternates between the number of children the batch takes and
+    a larger one fails B3 in every pass: each superseded build is checked against the next step's count, so a
+    build on the smaller count refused `EmptyParent` and a build on the larger one meets the smaller count
+    now. When the input pauses, the detach ends once (it commits, or is refused with `EmptyParent` when the
+    batch takes every member then) and the edits land within `2L + L + 1` steps. Fixable if a game edits a
+    root while its detaches are queued (§7, *Later*).
 - **Inline builds (amended; alternative (d) accepted as opt-in per root).** A build requested for a root that
   has `InlineCompoundBuilds` at request time is eligible at the same `PhysicsStep`, spawns no task and runs the
   same pure build in that `Prepare`, in the compound pass before the native pass. This covers every build the
@@ -510,7 +560,8 @@ compound to separate bodies. Bevy's transform propagation does not run inside th
   EmptyParent choice, the single-command fallback, native creation, capacity, outcomes, ECS application and
   the key the new body is recorded with (a destination `StableId` changed later does not change it). A
   request accepted while a batch build is in flight waits for the next batch; a member change, an incarnation
-  change or the refusal of a request of the frozen batch replaces the build. One geometry publication per
+  change or the refusal of a request of the frozen batch replaces the build, unless it is applied as
+  superseded (B1-B3 under *Deterministic readiness*). One geometry publication per
   parent per tick still holds: a batch with at least one commit publishes once and counts one
   `compound_rebuilds`.
   - *Extent certificate.* A subset of a valid compound can fail `Shape::new_compound`, because Jolt moves the
@@ -654,7 +705,8 @@ different non-uniform scales.
   the cook to the end inside `Prepare`; creation steps do not change.
 - *Hull children* are cooked inside the compound build (the build resolves every hull of its snapshot, in
   order, before `parts_of`), so they appear at request + latency like any build; admission marks the hulls of
-  the chosen build ready for later leaf bodies, a stale build marks nothing. Rejected: a separate hull
+  the chosen build (including one applied as superseded) ready for later leaf bodies, a stale build marks
+  nothing. Rejected: a separate hull
   admission before the build (twice the latency, and a root with `FixedChildPoses` that no edit re-dirties
   would wait forever).
 - *Extent certificate.* A hull child's radius is the norm of the corner of its input points' bounding box,
@@ -1597,6 +1649,10 @@ Each milestone lists what it depends on and an acceptance sketch. Law numbers re
 - **Later, outside 0.1**: contact hooks (immutable step snapshot), owner extension and adoption,
   soft body (kinematic-vertex pins until #6), ragdoll, vehicles, wider hierarchy and scale, breaking for more
   joint kinds, floating origin, a wasm spike after #5.
+- **Later, compound detach under edits**: a root with a queued detach waits for a pause while the detach's own
+  children change every step, or, for a root without a collider of its own, while its member count alternates
+  between what the detach takes and more (D6 known limit); fixable if a game edits a root while its detaches
+  are queued.
 
 ## Source files
 

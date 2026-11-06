@@ -315,6 +315,11 @@ All notable changes to this crate are documented here. The format follows
 
 ### Changed
 
+- During a run of compound edits at least every `compound_latency` steps, the body is republished about every
+  second step at latency 1 (each publication of a static body wakes its neighbours, as any rebuild does), the
+  published geometry can hold a despawned child for up to `2 * compound_latency` steps,
+  `JoltDiagnostics::stale_compound_builds` counts fewer builds, and `CompoundRebuildFailed` and, for a root
+  without a body whose creation is refused, `BodyCreationFailed` are reported once per applied revision.
 - Performance: the two pre-step systems no longer visit every live body on every tick. The input sync
   visits the bodies with a changed `Transform`, `LinearVelocity`, `AngularVelocity` or `ExternalImpulse`, a
   pending `Teleport`, a missing synced component, a nonzero `ExternalForce` or `ExternalTorque`, every
@@ -457,6 +462,12 @@ All notable changes to this crate are documented here. The format follows
 
 ### Fixed
 
+- A compound root without `InlineCompoundBuilds` edited at least every `compound_latency` steps published no
+  geometry, and a root without a body was not created, while the edits continued. Every edit now reaches Jolt
+  (or is reported as a failure) within `2 * compound_latency` steps; see
+  `JoltSettings::with_compound_latency` for the two exceptions (a detach batch that publishes no remainder,
+  and a root with a queued detach whose own children, or, without a collider of its own, whose member count,
+  change every step).
 - A `DetachCollider` or `DetachIsland` queued again right after its refusal by the build (`EmptyParent`, or a
   geometry that cannot be built), before the next `Prepare`, waited until the parent's geometry changed. It
   now gets its own outcome.

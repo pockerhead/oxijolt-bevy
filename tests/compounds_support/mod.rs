@@ -3,6 +3,7 @@
 
 #![allow(dead_code, reason = "each law-8 file uses a subset of the helpers")]
 
+pub mod continuous;
 pub mod moving;
 
 use std::num::NonZeroU32;

@@ -4,6 +4,7 @@
 
 use std::error::Error;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
@@ -11,8 +12,10 @@ use bevy::time::TimeUpdateStrategy;
 use oxijolt::{BodyId, FixedConstraintSettings, WorldSettings};
 
 use crate::components::{AngularVelocity, Collider, LinearVelocity, RigidBody, StableId};
-use crate::compound_sync::{Built, CompoundMember, CompoundRoot};
-use crate::compounds::{CompoundError, DetachCollider, DetachFailed, DetachIsland};
+use crate::compound_sync::{Build, BuildInputs, Built, CompoundMember, CompoundRoot, Snapshot};
+use crate::compounds::{
+    CompoundError, DetachCollider, DetachFailed, DetachIsland, InlineCompoundBuilds,
+};
 use crate::convert::translation_to_jolt;
 use crate::diagnostics::JoltDiagnostics;
 use crate::joint_ownership::JointHandle;
@@ -21,6 +24,7 @@ use crate::ownership::BodyHandle;
 use crate::plugin::{JoltPlugin, JoltSettings};
 use crate::resource::JoltWorld;
 use crate::schedule::{PhysicsStep, PhysicsSystems};
+use crate::systems::prepare_compounds::admission::{Selection, select};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -236,6 +240,296 @@ fn a_build_overtaken_at_its_eligibility_tick_is_dropped() -> TestResult {
     assert!(revision(&app, id) > created);
     assert_eq!(diagnostics(&app).compound_rebuilds(), 1);
     Ok(())
+}
+
+/// Ticks until the next tick's `Prepare` runs at step `target`.
+fn run_to(app: &mut App, target: u64) {
+    assert!(
+        step(app) <= target,
+        "GATE broken: already past step {target}"
+    );
+    while step(app) < target {
+        tick(app);
+    }
+}
+
+/// Moves `child` to height `y`: an edit of its root.
+fn lift(app: &mut App, child: Entity, y: f32) -> TestResult {
+    app.world_mut()
+        .get_mut::<Transform>(child)
+        .ok_or("no transform")?
+        .translation
+        .y = y;
+    Ok(())
+}
+
+/// A static root with two cube children at `latency`, its body created and nothing waiting:
+/// the app, the root, the children, the body and its revision.
+type Settled = (App, Entity, Vec<Entity>, BodyId, u64);
+
+fn settled(latency: u32) -> Result<Settled, Box<dyn Error>> {
+    let mut app = app(latency)?;
+    let (root, children) = compound(
+        &mut app,
+        RigidBody::Static,
+        Transform::IDENTITY,
+        &[Vec3::X, -Vec3::X],
+    )?;
+    for _ in 0..latency + 2 {
+        tick(&mut app);
+    }
+    let id = body(&app, root).ok_or("no compound body")?;
+    let created = revision(&app, id).ok_or("no revision")?;
+    Ok((app, root, children, id, created))
+}
+
+#[test]
+fn a_second_overtaken_build_in_a_row_is_applied() -> TestResult {
+    let (mut app, _, children, id, created) = settled(3)?;
+    let stale = diagnostics(&app).stale_compound_builds();
+    let s = step(&app);
+    lift(&mut app, children[0], 1.0)?;
+    run_to(&mut app, s + 3);
+    // Requested in the Prepare that drops the first build.
+    lift(&mut app, children[0], 2.0)?;
+    tick(&mut app);
+    assert_eq!(revision(&app, id), Some(created), "one overtake drops");
+    run_to(&mut app, s + 6);
+    lift(&mut app, children[0], 3.0)?;
+    tick(&mut app);
+    assert_eq!(
+        revision(&app, id),
+        Some(created + 2),
+        "the second build overtaken in a row is applied at its eligibility tick"
+    );
+    run_to(&mut app, s + 9);
+    tick(&mut app);
+    assert_eq!(revision(&app, id), Some(created + 3));
+    assert_eq!(diagnostics(&app).stale_compound_builds() - stale, 1);
+    assert_eq!(diagnostics(&app).compound_rebuilds(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_single_overtake_after_a_drop_with_nothing_wanted_is_still_dropped() -> TestResult {
+    let (mut app, _, children, id, created) = settled(3)?;
+    let s = step(&app);
+    lift(&mut app, children[0], 1.0)?;
+    run_to(&mut app, s + 3);
+    lift(&mut app, children[0], 2.0)?;
+    tick(&mut app);
+    // Back to the published pose: nothing is wanted, so the second build is dropped at s + 6.
+    lift(&mut app, children[0], 0.0)?;
+    run_to(&mut app, s + 7);
+    assert_eq!(revision(&app, id), Some(created), "nothing to publish");
+    let t = s + 10;
+    run_to(&mut app, t);
+    lift(&mut app, children[0], 4.0)?;
+    run_to(&mut app, t + 3);
+    lift(&mut app, children[0], 5.0)?;
+    let stale = diagnostics(&app).stale_compound_builds();
+    tick(&mut app);
+    assert_eq!(
+        revision(&app, id),
+        Some(created),
+        "a single overtake after a drop with nothing wanted still drops"
+    );
+    assert_eq!(diagnostics(&app).stale_compound_builds() - stale, 1);
+    run_to(&mut app, t + 6);
+    tick(&mut app);
+    assert_eq!(revision(&app, id), Some(created + 4));
+    Ok(())
+}
+
+#[test]
+fn an_overtaken_build_never_replaces_newer_geometry() -> TestResult {
+    let (mut app, root, children, id, created) = settled(3)?;
+    let s = step(&app);
+    let mut published = Vec::new();
+    let mut newest = Vec::new();
+    for k in 0..8 {
+        run_to(&mut app, s + k);
+        if k <= 6 {
+            lift(&mut app, children[0], k as f32 + 1.0)?;
+        }
+        if k == 2 {
+            app.world_mut()
+                .entity_mut(root)
+                .insert(InlineCompoundBuilds);
+        }
+        if k == 3 {
+            app.world_mut()
+                .entity_mut(root)
+                .remove::<InlineCompoundBuilds>();
+        }
+        tick(&mut app);
+        published.push(revision(&app, id).ok_or("no revision")?);
+        let state = app
+            .world()
+            .get::<CompoundRoot>(root)
+            .ok_or("no compound root")?;
+        newest.push(state.latest.as_ref().map(|(_, latest)| latest.revision));
+    }
+    // Revisions: R1 (k 0), R2 (k 1), the inline I3 (k 2), R4 (k 3) ... R7 (k 6). The engine
+    // refuses an older revision on its own, so the root's newest geometry is checked too.
+    let inline = created + 3;
+    assert!(
+        published[2..].iter().all(|&revision| revision >= inline)
+            && newest[2..].iter().all(|&latest| latest >= Some(inline))
+            && published[6] == created + 4,
+        "the geometry went back behind the inline edit or R4 was not applied at 6: \
+         published {published:?}, newest {newest:?}"
+    );
+    assert_eq!(
+        published[2..6],
+        [inline; 4],
+        "GATE broken: the inline edit is not what R2 is guarded against"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_superseded_build_does_not_resolve_the_request() -> TestResult {
+    let (mut app, root, children, id, _) = settled(1)?;
+    let mut edits = 0;
+    // Edit every tick until a tick applies a build while a newer one is wanted.
+    loop {
+        let before = revision(&app, id);
+        edits += 1;
+        lift(&mut app, children[0], edits as f32)?;
+        tick(&mut app);
+        if edits >= 3 && revision(&app, id) != before {
+            break;
+        }
+        assert!(
+            edits < 20,
+            "GATE broken: no publication while the edits go on"
+        );
+    }
+    let last = app
+        .world()
+        .get::<CompoundRoot>(root)
+        .ok_or("no compound root")?
+        .revision;
+    tick(&mut app);
+    assert_eq!(
+        revision(&app, id),
+        Some(last),
+        "the last wanted build lands at its eligibility tick"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_root_that_lost_its_body_drops_its_first_overtaken_build() -> TestResult {
+    let (mut app, root, children, _, _) = settled(3)?;
+    let s = step(&app);
+    lift(&mut app, children[0], 1.0)?;
+    run_to(&mut app, s + 3);
+    lift(&mut app, children[0], 2.0)?;
+    tick(&mut app);
+    let incarnation = |app: &App| {
+        app.world()
+            .get::<CompoundRoot>(root)
+            .map(|state| (state.incarnation, state.overtaken))
+    };
+    let before = incarnation(&app);
+    // The body goes and the root stays a root: the next `Prepare` starts a new incarnation.
+    app.world_mut()
+        .entity_mut(root)
+        .remove::<RigidBody>()
+        .insert(RigidBody::Static);
+    app.world_mut().flush();
+    let lost = body(&app, root).is_none();
+    let t = step(&app);
+    tick(&mut app);
+    let after = incarnation(&app);
+    run_to(&mut app, t + 3);
+    // Overtakes the new incarnation's first build at its eligibility tick.
+    lift(&mut app, children[0], 3.0)?;
+    tick(&mut app);
+    assert!(
+        body(&app, root).is_none(),
+        "a single overtake after the body was lost drops: the flag of the old body is reset"
+    );
+    run_to(&mut app, t + 6);
+    tick(&mut app);
+    assert!(
+        body(&app, root).is_some(),
+        "the wanted build creates the body"
+    );
+    assert!(
+        lost && before.is_some_and(|(_, overtaken)| overtaken)
+            && after.map(|(incarnation, _)| incarnation) == before.map(|(i, _)| i + 1),
+        "GATE broken: no new incarnation of a root whose flag was set (lost {lost}, before \
+         {before:?}, after {after:?})"
+    );
+    Ok(())
+}
+
+/// An eligible build of `incarnation` and `revision`, for [`select`].
+fn candidate(incarnation: u64, revision: u64) -> Build {
+    Build {
+        incarnation,
+        revision,
+        eligible: 0,
+        inputs: Arc::new(BuildInputs {
+            revision,
+            snapshot: Snapshot::default(),
+            latest: None,
+            batch: Vec::new(),
+        }),
+        task: None,
+        inline: false,
+    }
+}
+
+#[test]
+fn select_applies_the_wanted_build_or_a_second_overtaken_one_newer_than_the_geometry() {
+    type Row = (
+        &'static [(u64, u64)],
+        u64,
+        Option<u64>,
+        Option<u64>,
+        bool,
+        (Option<usize>, bool, Option<u64>),
+    );
+    // (eligible (incarnation, revision), incarnation, wanted, latest, overtaken) ->
+    // (chosen, superseded, newest)
+    #[rustfmt::skip]
+    let rows: [Row; 12] = [
+        (&[], 0, Some(1), None, true, (None, false, None)),
+        (&[(0, 1)], 0, Some(1), None, false, (Some(0), false, Some(1))),
+        (&[(0, 1)], 0, Some(1), None, true, (Some(0), false, Some(1))),
+        (&[(0, 1)], 0, Some(2), None, false, (None, false, Some(1))),
+        (&[(0, 1)], 0, Some(2), None, true, (Some(0), true, Some(1))),
+        (&[(0, 1)], 0, None, None, true, (None, false, Some(1))),
+        // The inline edit of `an_overtaken_build_never_replaces_newer_geometry`, k = 4.
+        (&[(0, 2)], 0, Some(5), Some(3), true, (None, false, Some(2))),
+        (&[(0, 3)], 0, Some(5), Some(3), true, (None, false, Some(3))),
+        (&[(0, 4)], 0, Some(7), Some(3), true, (Some(0), true, Some(4))),
+        // Builds of an earlier incarnation are never candidates.
+        (&[(0, 4)], 1, Some(4), None, true, (None, false, None)),
+        (&[(0, 7), (1, 2), (1, 3)], 1, Some(3), None, false, (Some(2), false, Some(3))),
+        // Only the newest is a candidate.
+        (&[(0, 2), (0, 1)], 0, Some(3), Some(1), true, (Some(0), true, Some(2))),
+    ];
+    for (eligible, incarnation, wanted, latest, overtaken, (chosen, superseded, newest)) in rows {
+        let builds: Vec<Build> = eligible
+            .iter()
+            .map(|&(incarnation, revision)| candidate(incarnation, revision))
+            .collect();
+        assert_eq!(
+            select(&builds, incarnation, wanted, latest, overtaken),
+            Selection {
+                chosen,
+                superseded,
+                newest
+            },
+            "{eligible:?} incarnation {incarnation} wanted {wanted:?} latest {latest:?} \
+             overtaken {overtaken}"
+        );
+    }
 }
 
 #[test]

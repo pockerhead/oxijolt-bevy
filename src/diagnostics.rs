@@ -83,7 +83,12 @@ impl JoltDiagnostics {
     }
 
     /// How many compound builds were dropped at their eligibility tick because the children (or
-    /// the body) changed after the build was requested; a newer build replaces each.
+    /// the body) changed after the build was requested; a newer build replaces each. Under
+    /// continuous edits a build is applied although a newer one was requested (see
+    /// [`JoltSettings::with_compound_latency`](crate::JoltSettings::with_compound_latency)) and is
+    /// not counted; such a detach batch build that no longer matches the current children, queued
+    /// commands or member count is dropped (before its build runs, or after it for the member
+    /// count) and is counted.
     pub fn stale_compound_builds(&self) -> u64 {
         self.stale_compound_builds
     }

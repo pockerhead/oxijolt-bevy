@@ -28,8 +28,10 @@ use crate::hulls::ColliderError;
 /// removed, replaced, reparented, or a [`StableId`](crate::StableId) change. Inserting
 /// `FixedChildPoses` again (even when it is already present) requests that rescan too, so a moved
 /// child is published after [`JoltSettings::compound_latency`](crate::JoltSettings::compound_latency)
-/// steps (in that `Prepare` with [`InlineCompoundBuilds`], which changes when edits are published,
-/// never which edits are seen). Removing it restores in-place watching. A child without a `Transform` stays watched, so
+/// steps (within twice that under continuous edits, see
+/// [`JoltSettings::with_compound_latency`](crate::JoltSettings::with_compound_latency); in that
+/// `Prepare` with [`InlineCompoundBuilds`], which changes when edits are published, never which
+/// edits are seen). Removing it restores in-place watching. A child without a `Transform` stays watched, so
 /// inserting its `Transform` is seen. The body created by
 /// [`DetachIsland`] does not inherit it; put it on that body yourself.
 ///
